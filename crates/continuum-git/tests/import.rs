@@ -383,3 +383,20 @@ fn corrupt_objects_are_detected() {
         ));
     }
 }
+
+#[test]
+fn refuses_partial_clones_that_could_fetch_on_read() {
+    for key in ["extensions.partialClone", "remote.origin.promisor"] {
+        let s = scenario("sha1");
+        let value = if key.ends_with("promisor") {
+            "true"
+        } else {
+            "origin"
+        };
+        s.repo.git(&["config", key, value], b"");
+        assert!(
+            matches!(GitCli::open(s.repo.path()), Err(Error::Git(_))),
+            "{key}"
+        );
+    }
+}

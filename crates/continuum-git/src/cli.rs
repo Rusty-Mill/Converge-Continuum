@@ -19,7 +19,11 @@ pub struct GitCli {
 
 fn git(git_dir: Option<&Path>) -> Command {
     let mut command = Command::new("git");
+    // Exact bytes only: no replace refs, and no on-demand fetch (Git 2.44+) that
+    // would write promisor packs. Older Git ignores the latter; `open` rejects
+    // partial clones so the read-only guarantee does not depend on it.
     command.env("GIT_NO_REPLACE_OBJECTS", "1");
+    command.env("GIT_NO_LAZY_FETCH", "1");
     if let Some(dir) = git_dir {
         command.arg("--git-dir").arg(dir);
     }
@@ -42,6 +46,27 @@ fn protocol(detail: &str) -> Error {
     Error::Git(format!("cat-file protocol: {detail}"))
 }
 
+/// A partial clone can fetch missing objects on read, which writes packs.
+fn reject_partial_clone(git_dir: &Path) -> Result<(), Error> {
+    let mut query = git(Some(git_dir));
+    query.args([
+        "config",
+        "--get-regexp",
+        r"^(extensions\.partialclone|remote\..*\.promisor)$",
+    ]);
+    let output = query.stdin(Stdio::null()).output()?;
+    // Exit 1 means no matching key; any match, or any other failure, is refused.
+    match output.status.code() {
+        Some(1) => Ok(()),
+        Some(0) => Err(Error::Git(
+            "partial clones are not supported: lazy fetch writes objects".into(),
+        )),
+        _ => Err(Error::Git(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        )),
+    }
+}
+
 impl GitCli {
     /// Open the repository containing `path` (a work tree or a Git directory).
     pub fn open(path: &Path) -> Result<Self, Error> {
@@ -58,6 +83,7 @@ impl GitCli {
             "sha256" => ObjectFormat::Sha256,
             other => return Err(Error::Git(format!("unknown object format {other}"))),
         };
+        reject_partial_clone(&git_dir)?;
         let mut batch = git(Some(&git_dir));
         let mut child = batch
             .args(["cat-file", "--batch-command"])

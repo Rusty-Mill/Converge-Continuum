@@ -31,7 +31,10 @@ and every stored object before and after an import and require them unchanged.
 Every read goes through `read_verified`, which checks the expected kind and that
 the bytes hash to the requested ID (`<kind> <len>\0<bytes>`, SHA-1 or SHA-256), so
 corruption fails closed. `GitCli` also sets `GIT_NO_REPLACE_OBJECTS=1` so a
-replace ref cannot substitute bytes. Blob contents are never read: blobs are
+replace ref cannot substitute bytes, and `GIT_NO_LAZY_FETCH=1`. Because a
+partial clone can fetch missing objects on read and write packs, and older Git
+ignores that variable, `GitCli::open` refuses any repository configured with
+`extensions.partialClone` or a `remote.*.promisor`. Blob contents are never read: blobs are
 pinned by ID, and the adapter only checks that a new non-gitlink object exists
 and is a blob. Gitlinks name commits in another repository and are not checked.
 
@@ -84,7 +87,8 @@ first, so a file can become a directory and the reverse. Then:
   strings (`40000`, `100644`, `100755`, `120000`, `160000`).
 
 Input order does not matter. Trees Git would not write canonically (unknown or
-legacy modes such as `100664`, unsorted or duplicate entries, invalid names) are
+legacy modes such as `100664`, unsorted entries, a name used twice even when the
+two entries are not adjacent, invalid names) are
 rejected rather than normalized, because normalizing would change the bytes.
 
 ## Review patches

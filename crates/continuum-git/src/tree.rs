@@ -2,6 +2,7 @@
 use crate::{Error, ObjectFormat};
 use continuum_kernel::{FileMode, FileState, GitObjectId};
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EntryKind {
@@ -68,6 +69,8 @@ pub(crate) fn parse(
 ) -> Result<Vec<Entry>, Error> {
     let malformed = || Error::MalformedTree(id.clone());
     let mut entries: Vec<Entry> = Vec::new();
+    // Git order alone can admit a file `a` and a tree `a` apart (`a`, `a.b`, `a/`).
+    let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut rest = bytes;
     while !rest.is_empty() {
         let space = rest.iter().position(|b| *b == b' ').ok_or_else(malformed)?;
@@ -86,9 +89,10 @@ pub(crate) fn parse(
             name: name.to_vec(),
             kind: entry_kind(mode, object)?,
         };
-        if let Some(previous) = entries.last()
-            && (previous.name == entry.name || git_order(previous, &entry) != Ordering::Less)
-        {
+        let out_of_order = entries
+            .last()
+            .is_some_and(|previous| git_order(previous, &entry) != Ordering::Less);
+        if out_of_order || !names.insert(entry.name.clone()) {
             return Err(malformed());
         }
         entries.push(entry);
@@ -162,7 +166,11 @@ mod tests {
         swapped.extend_from_slice(&good[..good.len() / 2]);
         let mut duplicate = good[..good.len() / 2].to_vec();
         duplicate.extend_from_slice(&good[..good.len() / 2]);
+        let mut split = vec![leaf(b"a"), leaf(b"a.b")];
+        let mut split = serialize(&mut split);
+        split.extend_from_slice(&serialize(&mut [tree(b"a")]));
         let cases: Vec<Vec<u8>> = vec![
+            split,
             swapped,
             duplicate,
             good[..good.len() - 1].to_vec(),
