@@ -75,6 +75,7 @@ impl LocalChangeStore {
         for dir in [store.shard_root(), store.staging_dir()] {
             fs::create_dir_all(&dir).map_err(io_err("create directory", &dir))?;
         }
+        store.sync_layout()?;
         store.ensure_marker()?;
         Ok(store)
     }
@@ -127,6 +128,34 @@ impl LocalChangeStore {
         report.dangling.sort();
         report.stray.sort();
         Ok(report)
+    }
+
+    /// Persist every layout directory entry, from the root's own entry downwards,
+    /// so a power loss cannot orphan objects under a directory that was never synced.
+    fn sync_layout(&self) -> Result<(), StoreError> {
+        let parent = match self.root.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        for dir in [
+            parent,
+            self.root.clone(),
+            self.root.join("changes"),
+            self.shard_root(),
+        ] {
+            sync_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    /// Make an object observed on disk durable before relying on it. Another writer
+    /// may have linked it and stopped before its own directory sync.
+    fn ensure_durable(&self, id: &ChangeId) -> Result<(), StoreError> {
+        let path = self.object_path(id);
+        if let Some(fan) = path.parent() {
+            sync_dir(fan)?;
+        }
+        sync_dir(&self.shard_root())
     }
 
     fn shard_root(&self) -> PathBuf {
@@ -202,6 +231,7 @@ impl LocalChangeStore {
         if stored.canonical_bytes() != change.canonical_bytes() {
             return Err(StoreError::IdentityCollision { id: id.clone() });
         }
+        self.ensure_durable(id)?;
         Ok(Publication::AlreadyPresent)
     }
 }
@@ -215,6 +245,7 @@ impl ChangeStore for LocalChangeStore {
                     missing,
                 });
             }
+            self.ensure_durable(&missing)?;
         }
         let target = self.object_path(change.id());
         if target.exists() {
@@ -268,10 +299,27 @@ fn sync_dir(dir: &Path) -> Result<(), StoreError> {
         .map_err(io_err("sync directory", dir))
 }
 
-/// Windows cannot open a directory as a file; NTFS journals the metadata update.
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> Result<(), StoreError> {
-    Ok(())
+/// Flush a directory handle (`FlushFileBuffers`). Opening a directory needs
+/// `FILE_FLAG_BACKUP_SEMANTICS`; flushing needs write access. Fails closed.
+#[cfg(windows)]
+fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(io_err("sync directory", dir))
+}
+
+/// No known directory barrier: refuse rather than claim durability.
+#[cfg(not(any(unix, windows)))]
+fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    Err(io_err("sync directory", dir)(
+        io::ErrorKind::Unsupported.into(),
+    ))
 }
 
 fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {

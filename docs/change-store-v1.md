@@ -40,27 +40,31 @@ instances or processes may open one directory concurrently.
 The object path is the lowercase hex SHA-256 change digest, split 2/62. The
 schema and hash tags are fixed by the `changes/sha256` location and layout 1;
 another schema or hash needs a new location or layout version. `open` creates an
-empty store, and refuses a directory whose `FORMAT` differs (`UnsupportedLayout`).
+empty store, syncs every layout directory and the root's own entry in its parent,
+and refuses a directory whose `FORMAT` differs (`UnsupportedLayout`).
 
 ## Publish-once protocol
 
 1. Every parent and dependency must already be stored and verify. Otherwise
    `MissingReference` (or `Corrupt` for a damaged target), and nothing is written.
+   Each target's directory entries are synced before it is relied on, because a
+   concurrent writer may have linked it and stopped before its own sync.
 2. If the object exists, go to step 5.
 3. Write the bytes to a new uniquely named `tmp/` file (`create_new`), `fsync` it.
 4. `hard_link` it to the object path. Linking fails rather than replaces when the
    target exists, so a concurrent winner is never overwritten. Then `fsync` the
    containing directory (Unix) and remove the staging file.
 5. When the object already exists, read and verify it: same bytes give
-   `AlreadyPresent`; bytes that fail verification give `Corrupt`; verified but
+   `AlreadyPresent` after its directory entries are synced; bytes that fail verification give `Corrupt`; verified but
    different bytes give `IdentityCollision` (only possible with a SHA-256
    collision). An existing object is never rewritten or repaired.
 
 Readers see either no object or complete, synced bytes. A crash before step 4
 leaves only a staging file; after step 4 the object is complete. Fan-out
-directory creation is also synced before linking on Unix. On Windows a directory
-cannot be opened for `fsync`; the adapter relies on NTFS metadata journaling.
-Hard links are required, so FAT/exFAT volumes are unsupported.
+directory creation is also synced before linking. A directory sync is `fsync` on
+Unix and `FlushFileBuffers` on a directory handle on Windows; on any other
+platform, or when the flush fails, publication fails rather than claim
+durability. Hard links are required, so FAT/exFAT volumes are unsupported.
 
 ## Integrity scan
 
