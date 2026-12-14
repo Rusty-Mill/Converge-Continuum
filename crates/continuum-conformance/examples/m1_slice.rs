@@ -6,14 +6,16 @@
 //! ```
 //!
 //! The demo builds a small fixture repository with Git plumbing, imports two agent
-//! commits made on the same base, publishes them through the keyed Change API,
-//! restarts, replays the same commands, verifies, and then rebuilds each commit's
-//! tree from the stored manifest alone. It prints IDs, base/result/provenance,
-//! timings and sizes. See `docs/m1-slice-demo.md`.
+//! commits made on the same base and publishes them through the keyed Change API.
+//! It then drops every handle and draft, reopens the store, the command log and
+//! the Git reader, re-imports each commit from Git, replays the same commands,
+//! verifies, and rebuilds each commit's tree from the stored manifest alone. It
+//! prints IDs, base/result/provenance, timings and sizes. See
+//! `docs/m1-slice-demo.md`.
 
 use continuum_api::{ChangeApi, Command, IdempotencyKey, LocalCommandLog};
 use continuum_git::{GitCli, ImportedChange, ObjectReader, hex, import_commit, reconstruct_tree};
-use continuum_kernel::{ChangeId, GitObjectId};
+use continuum_kernel::{ChangeId, GitObjectId, PublishedChange};
 use continuum_store::{LocalChangeStore, Publication};
 use std::{
     collections::BTreeMap,
@@ -38,7 +40,7 @@ pub struct Outcome {
     pub id: ChangeId,
     pub base_revision: GitObjectId,
     pub base_tree: GitObjectId,
-    /// The commit's own tree, read from Git.
+    /// The commit's own tree, read from Git after the restart.
     pub result_tree: GitObjectId,
     /// The tree rebuilt from the stored manifest after restart; equals `result_tree`.
     pub rebuilt_tree: GitObjectId,
@@ -48,15 +50,27 @@ pub struct Outcome {
     pub manifest_bytes: usize,
     pub first: (Command, Publication),
     pub after_restart: (Command, Publication),
+    /// The change as read back and verified from the store after restart.
+    pub stored: PublishedChange,
 }
 
-/// Wall-clock cost of each stage, summed over both changes.
+/// Wall-clock cost of each stage, summed over both changes and both sessions.
 #[derive(Debug, Default)]
 pub struct Timings {
+    /// Starting the Git reader: `rev-parse`, a config check, and the persistent
+    /// `git cat-file --batch-command` process (session 1).
+    pub git_open: Duration,
+    /// Reopening the store, the command log and the Git reader (session 2).
+    pub reopen: Duration,
+    /// Commit imports, both sessions: requests over the open `cat-file` pipe.
     pub import: Duration,
+    /// First publishes: durable writes (fsync and directory sync).
     pub publish: Duration,
-    pub restart_replay: Duration,
+    /// Replays after restart: key lookups and existing-object checks.
+    pub replay: Duration,
+    /// Store reads, SHA-256 identity checks and reference checks.
     pub verify: Duration,
+    /// Tree rebuilds over the open `cat-file` pipe, hashed in memory.
     pub rebuild: Duration,
 }
 
@@ -64,6 +78,8 @@ pub struct Timings {
 pub struct Slice {
     pub changes: Vec<Outcome>,
     pub timings: Timings,
+    /// The fixture repository, left in place for inspection.
+    pub repo: PathBuf,
     /// Bytes on disk under the change store and the command log.
     pub store_bytes: u64,
     pub log_bytes: u64,
@@ -91,10 +107,17 @@ impl Git {
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.dir.join("no-global-config"))
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|e| format!("failed to run git: {e}"))?;
         child
             .stdin
             .take()
@@ -259,6 +282,11 @@ fn dir_bytes(dir: &Path) -> Result<u64> {
 }
 
 /// Run the slice in `workdir`, which must be new or empty.
+///
+/// The run has two sessions. The first imports and publishes, then drops every
+/// handle and in-memory draft. The second reopens the store, the command log and
+/// the Git reader, re-imports each commit from Git by its ID, replays the same
+/// commands, verifies, and rebuilds each tree from the stored manifest.
 pub fn run(workdir: &Path) -> Result<Slice> {
     if workdir.exists() && fs::read_dir(workdir)?.next().is_some() {
         return Err(format!("{} is not empty", workdir.display()).into());
@@ -268,52 +296,41 @@ pub fn run(workdir: &Path) -> Result<Slice> {
     let state = workdir.join("state");
     fs::create_dir_all(&state)?;
     let mut timings = Timings::default();
-    let mut reader = GitCli::open(&git.dir)?;
 
-    // 1. Import each agent's commit from Git: exact transitions, pinned base and result.
-    let mut imported: Vec<(&Agent, IdempotencyKey, ImportedChange)> = Vec::new();
-    for agent in &agents {
-        let commit = GitObjectId::from_hex(reader.format() as u8, &agent.commit)?;
-        let change = timed(&mut timings.import, || {
-            Ok(import_commit(
-                &mut reader,
-                REPOSITORY,
-                &commit,
-                &[agent.work_item.into()],
-            )?)
-        })?;
-        imported.push((agent, IdempotencyKey::new(agent.key)?, change));
-    }
+    // Session 1: import each commit from Git and publish it under the agent's key.
+    let first = {
+        let mut reader = timed(&mut timings.git_open, || Ok(GitCli::open(&git.dir)?))?;
+        let api = open_api(&state)?;
+        let mut first = Vec::new();
+        for agent in &agents {
+            let change = timed(&mut timings.import, || import(&mut reader, agent))?;
+            let key = IdempotencyKey::new(agent.key)?;
+            first.push(timed(&mut timings.publish, || {
+                Ok(api.publish(&key, &change.change)?)
+            })?);
+        }
+        first
+    }; // Store, log, Git reader and drafts are all dropped here.
 
-    // 2. Publish each under its agent's idempotency key.
+    // Session 2: reopen everything, then recover each change from Git and the store.
+    let start = Instant::now();
     let api = open_api(&state)?;
-    let mut first = Vec::new();
-    for (_, key, change) in &imported {
-        let receipt = timed(&mut timings.publish, || {
-            Ok(api.publish(key, &change.change)?)
-        })?;
-        first.push(receipt);
-    }
-    drop(api);
-
-    // 3. Restart and replay the same commands: same IDs, nothing rewritten.
-    let mut replays = Vec::new();
-    let api = timed(&mut timings.restart_replay, || open_api(&state))?;
-    for (_, key, change) in &imported {
-        let receipt = timed(&mut timings.restart_replay, || {
-            Ok(api.publish(key, &change.change)?)
-        })?;
-        replays.push(receipt);
-    }
-
-    // 4. Verify, then rebuild each result tree from the stored manifest alone.
+    let mut reader = GitCli::open(&git.dir)?;
+    timings.reopen += start.elapsed();
     let mut changes = Vec::new();
-    for (((agent, key, change), first), replay) in imported.iter().zip(first).zip(replays) {
-        if replay.id != first.id || api.lookup(key)?.as_ref() != Some(&first.id) {
-            return Err(format!("{}: replay named a different change", agent.name).into());
+    for (agent, first) in agents.iter().zip(first) {
+        let key = IdempotencyKey::new(agent.key)?;
+        let fresh = timed(&mut timings.import, || import(&mut reader, agent))?;
+        let replay = timed(
+            &mut timings.replay,
+            || Ok(api.publish(&key, &fresh.change)?),
+        )?;
+        if replay.id != first.id || api.lookup(&key)?.as_ref() != Some(&first.id) {
+            return Err(format!("{}: re-import named a different change", agent.name).into());
         }
         let verified = timed(&mut timings.verify, || Ok(api.verify(&first.id)?))?;
-        let manifest = verified.change().manifest();
+        let stored = verified.change();
+        let manifest = stored.manifest();
         let rebuilt = timed(&mut timings.rebuild, || {
             Ok(reconstruct_tree(
                 &mut reader,
@@ -321,12 +338,14 @@ pub fn run(workdir: &Path) -> Result<Slice> {
                 manifest.modifications(),
             )?)
         })?;
-        if rebuilt != change.source.result_tree {
+        // The commit's tree as Git reports it in this session, not a value carried over.
+        let result_tree = fresh.source.result_tree;
+        if rebuilt != result_tree {
             return Err(format!(
                 "{}: rebuilt tree {} != commit tree {}",
                 agent.name,
                 hex(&rebuilt),
-                hex(&change.source.result_tree)
+                hex(&result_tree)
             )
             .into());
         }
@@ -337,22 +356,34 @@ pub fn run(workdir: &Path) -> Result<Slice> {
             id: first.id.clone(),
             base_revision: verified.base().revision.clone(),
             base_tree: verified.base().tree.clone(),
-            result_tree: change.source.result_tree.clone(),
+            result_tree,
             rebuilt_tree: rebuilt,
             actor: verified.provenance().actor.clone(),
             work_items: verified.provenance().work_items.clone(),
             paths: manifest.modifications().len(),
-            manifest_bytes: verified.change().canonical_bytes().len(),
+            manifest_bytes: stored.canonical_bytes().len(),
             first: (first.command, first.publication),
             after_restart: (replay.command, replay.publication),
+            stored: stored.clone(),
         });
     }
     Ok(Slice {
         changes,
         timings,
+        repo: git.dir.clone(),
         store_bytes: dir_bytes(&state.join("store"))?,
         log_bytes: dir_bytes(&state.join("log"))?,
     })
+}
+
+fn import(reader: &mut GitCli, agent: &Agent) -> Result<ImportedChange> {
+    let commit = GitObjectId::from_hex(reader.format() as u8, &agent.commit)?;
+    Ok(import_commit(
+        reader,
+        REPOSITORY,
+        &commit,
+        &[agent.work_item.into()],
+    )?)
 }
 
 fn print(slice: &Slice, workdir: &Path) {
@@ -381,11 +412,13 @@ fn print(slice: &Slice, workdir: &Path) {
         );
     }
     let t = &slice.timings;
-    println!("\nCosts (wall clock, both changes)");
+    println!("\nCosts (wall clock, summed over both changes)");
     for (stage, d) in [
-        ("import", t.import),
+        ("git open", t.git_open),
+        ("reopen", t.reopen),
+        ("import (x4)", t.import),
         ("publish", t.publish),
-        ("restart+replay", t.restart_replay),
+        ("replay", t.replay),
         ("verify", t.verify),
         ("rebuild", t.rebuild),
     ] {
@@ -398,6 +431,7 @@ fn print(slice: &Slice, workdir: &Path) {
     println!(
         "\nImplemented: import, identity, durable publish, keyed replay, verify, exact rebuild."
     );
+    println!("Not durable: the commit-to-change mapping; the caller and Git hold it.");
     println!("Deferred: applying both changes together, dependency closure (#984), conflict");
     println!("classification (M2), integration and ref promotion (M3).");
 }
