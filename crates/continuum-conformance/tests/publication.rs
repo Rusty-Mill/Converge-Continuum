@@ -4,19 +4,25 @@
 
 mod support;
 
+use continuum_api::{
+    ApiError, Bound, ChangeApi, Command as ApiCommand, CommandLog, IdempotencyKey,
+};
 use continuum_kernel::{ChangeId, PublishedChange};
-use continuum_store::Publication;
+use continuum_store::{ChangeStore, Publication};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{BufRead, BufReader},
-    path::Path,
-    process::{Child, Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
     sync::{Arc, Barrier},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use support::{Publisher, ROUTES, Rejection, Route, Scratch, chain, draft, id_of, raw_store};
+use support::{
+    Publisher, ROUTES, Rejection, Route, Scratch, chain, draft, id_of, raw_log, raw_store,
+    route_key,
+};
 
 #[test]
 fn publish_is_exact_idempotent_and_survives_restart() {
@@ -85,10 +91,11 @@ fn references_must_be_durable_before_dependents() {
         let child = draft(3, &[&parent_id], &[&dep_id]);
         let child_id = id_of(&child);
 
-        let missing = publisher.publish(&child);
-        assert!(
-            matches!(&missing, Err(Rejection::Missing(m)) if *m == parent_id || *m == dep_id),
-            "{route:?}: {missing:?}"
+        // Parents are checked before dependencies.
+        assert_eq!(
+            publisher.publish(&child),
+            Err(Rejection::Missing(parent_id.clone())),
+            "{route:?}"
         );
         assert_eq!(publisher.get(&child_id), Ok(None), "nothing stored");
         publisher.publish(&parent).expect("parent");
@@ -204,10 +211,154 @@ fn concurrent_threads_publish_each_identity_exactly_once() {
             .into_iter()
             .map(|h| h.join().expect("writer"))
             .collect();
-        assert_created_once(&shared, route);
+        let created = shared
+            .iter()
+            .filter(|p| **p == Publication::Created)
+            .count();
+        assert_eq!(created, 1, "{route:?}: {shared:?}");
         let report = raw_store(&root).scan().expect("scan");
         assert!(report.is_clean(), "{report:?}");
         assert_eq!(report.verified.len(), WRITERS as usize + 1);
+    }
+}
+
+#[test]
+fn every_damaged_key_record_is_rejected_and_never_repaired() {
+    let scratch = Scratch::new("log-damage");
+    let publisher = Publisher::open(Route::Api, scratch.path());
+    let d = draft(1, &[], &[]);
+    let other = draft(2, &[], &[]);
+    publisher.publish(&d).expect("publish");
+    publisher.publish(&other).expect("publish");
+    let log = raw_log(scratch.path());
+    let path = log.record_path(&route_key(&id_of(&d)));
+    let good = fs::read(&path).expect("record");
+    // Another key's valid record stands in for "valid bytes, wrong identity".
+    let foreign = fs::read(log.record_path(&route_key(&id_of(&other)))).expect("record");
+    let mut variants: Vec<Vec<u8>> = (0..good.len()).map(|n| good[..n].to_vec()).collect();
+    for at in 0..good.len() {
+        let mut flipped = good.clone();
+        flipped[at] ^= 0x01;
+        variants.push(flipped);
+    }
+    variants.push([good.as_slice(), b"\0"].concat());
+    variants.push(foreign);
+    for (n, bytes) in variants.into_iter().enumerate() {
+        fs::write(&path, &bytes).expect("damage");
+        assert_eq!(
+            publisher.publish(&d),
+            Err(Rejection::LogCorrupt),
+            "variant {n}"
+        );
+        assert_eq!(fs::read(&path).expect("record"), bytes, "variant {n}");
+    }
+    fs::write(&path, &good).expect("restore");
+    assert_eq!(publisher.publish(&d), Ok(Publication::AlreadyPresent));
+}
+
+/// A client-chosen key names one command: a different draft under it is refused
+/// and stores nothing, while a draft differing only in annotations replays.
+#[test]
+fn client_keys_bind_exactly_one_change_across_restart() {
+    let scratch = Scratch::new("client-key");
+    let open = || ChangeApi::new(raw_store(scratch.path()), raw_log(scratch.path()));
+    let key = IdempotencyKey::new("client:cmd-1").expect("key");
+    let first = draft(1, &[], &[]);
+    let second = draft(2, &[], &[]);
+    let mut annotated = first.clone();
+    annotated.annotations.note = "retried by a different agent".into();
+
+    let receipt = open().publish(&key, &first).expect("publish");
+    assert_eq!(
+        (receipt.command, receipt.publication),
+        (ApiCommand::Accepted, Publication::Created)
+    );
+    for api in [open(), open()] {
+        assert!(matches!(
+            api.publish(&key, &second),
+            Err(ApiError::KeyConflict { ref bound, .. }) if *bound == id_of(&first)
+        ));
+        let replay = api.publish(&key, &annotated).expect("replay");
+        assert_eq!(
+            (replay.id, replay.command, replay.publication),
+            (
+                id_of(&first),
+                ApiCommand::Replayed,
+                Publication::AlreadyPresent
+            )
+        );
+    }
+    assert_eq!(
+        raw_store(scratch.path()).get(&id_of(&second)).expect("get"),
+        None
+    );
+}
+
+/// Every intermediate on-disk state a crashed writer can leave, built exactly,
+/// on every route: a restart must ignore leftovers, refuse damage, and finish.
+#[test]
+fn every_crash_state_is_recovered_or_refused_after_restart() {
+    for route in ROUTES {
+        let scratch = Scratch::new("crash-states");
+        let root = scratch.path();
+        drop(Publisher::open(route, root)); // lay out store (and log)
+        let store = raw_store(root);
+        let tmp = store.root().join("tmp");
+        let [partial, unlinked, leftover, bound, torn] =
+            [1, 2, 3, 4, 5].map(|seed| draft(seed, &[], &[]));
+        let bytes = |d: &continuum_kernel::WorkingChange| {
+            d.publish().expect("publish").canonical_bytes().to_vec()
+        };
+
+        // Crash while staging: a partial staging file.
+        fs::write(tmp.join("partial.tmp"), &bytes(&partial)[..7]).expect("stage");
+        // Crash after staging, before linking: complete bytes, never linked.
+        fs::write(tmp.join("unlinked.tmp"), bytes(&unlinked)).expect("stage");
+        // Crash after linking, before removing the staging file.
+        store
+            .publish(&leftover.publish().expect("publish"))
+            .expect("link");
+        fs::write(tmp.join("leftover.tmp"), bytes(&leftover)).expect("stage");
+        // API crash after binding the key, before the store write.
+        if route == Route::Api {
+            let id = id_of(&bound);
+            assert_eq!(
+                raw_log(root).bind(&route_key(&id), &id).expect("bind"),
+                Bound::New
+            );
+        }
+        // A torn object under its final name, as a non-atomic writer would leave.
+        let torn_id = id_of(&torn);
+        let torn_path = store.object_path(&torn_id);
+        fs::create_dir_all(torn_path.parent().expect("fan")).expect("fan dir");
+        fs::write(&torn_path, &bytes(&torn)[..20]).expect("tear");
+
+        let publisher = Publisher::open(route, root);
+        let report = store.scan().expect("scan");
+        assert_eq!(report.verified, vec![id_of(&leftover)], "{route:?}");
+        assert_eq!(report.corrupt.len(), 1, "{route:?}");
+        assert_eq!(report.pending_staging.len(), 3, "{route:?}");
+        for d in [&partial, &unlinked, &bound] {
+            assert_eq!(
+                publisher.get(&id_of(d)),
+                Ok(None),
+                "{route:?}: leftovers stay invisible"
+            );
+            assert_eq!(publisher.publish(d), Ok(Publication::Created), "{route:?}");
+        }
+        assert_eq!(
+            publisher.publish(&leftover),
+            Ok(Publication::AlreadyPresent)
+        );
+        assert_eq!(
+            publisher.publish(&torn),
+            Err(Rejection::Corrupt(torn_id.clone()))
+        );
+        assert_eq!(
+            fs::read(&torn_path).expect("torn"),
+            &bytes(&torn)[..20],
+            "no repair"
+        );
     }
 }
 
@@ -221,6 +372,18 @@ const ROUTE: &str = "CC_WORKER_ROUTE";
 const ROOT: &str = "CC_WORKER_ROOT";
 const SEED: &str = "CC_WORKER_SEED";
 const CHAIN_LEN: u32 = 5_000;
+/// Identities every racing worker publishes, so each race has many collisions.
+const SHARED: u32 = 16;
+/// Bound on every wait, so a stuck worker fails the run instead of hanging CI.
+const DEADLINE: Duration = Duration::from_secs(60);
+
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < DEADLINE, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
 
 #[test]
 fn worker() {
@@ -228,21 +391,22 @@ fn worker() {
         return;
     };
     let route = Route::parse(&env::var(ROUTE).expect("route")).expect("known route");
-    let root = env::var(ROOT).expect("root");
-    let root = Path::new(&root);
+    let root = PathBuf::from(env::var(ROOT).expect("root"));
+    let seed: u32 = env::var(SEED).expect("seed").parse().expect("seed");
     match mode.as_str() {
         "race" => {
-            let seed: u32 = env::var(SEED).expect("seed").parse().expect("seed");
-            while !root.join("go").exists() {
-                thread::sleep(Duration::from_millis(1));
+            let publisher = Publisher::open(route, &root);
+            fs::write(root.join(format!("ready-{seed}")), b"").expect("ready");
+            wait_until("go", || root.join("go").exists());
+            for n in 0..SHARED {
+                let outcome = publisher.publish(&draft(n, &[], &[])).expect("shared");
+                println!("outcome={n}:{outcome:?}");
             }
-            let publisher = Publisher::open(route, root);
-            let shared = publisher.publish(&draft(1, &[], &[])).expect("shared");
             let own = publisher.publish(&draft(seed, &[], &[])).expect("own");
-            println!("outcome={shared:?} own={own:?}");
+            assert_eq!(own, Publication::Created);
         }
         "chain" => {
-            let publisher = Publisher::open(route, root);
+            let publisher = Publisher::open(route, &root);
             for (n, d) in chain(CHAIN_LEN).iter().enumerate() {
                 publisher.publish(d).expect("chain");
                 println!("published={n}");
@@ -252,25 +416,46 @@ fn worker() {
     }
 }
 
-fn spawn_worker(mode: &str, route: Route, root: &Path, seed: u32) -> Child {
-    Command::new(env::current_exe().expect("test binary"))
-        .args(["--exact", "worker", "--nocapture", "--test-threads=1"])
-        .env(MODE, mode)
-        .env(ROUTE, route.name())
-        .env(ROOT, root)
-        .env(SEED, seed.to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn worker")
+/// A worker process that is killed and reaped if the parent stops caring about it,
+/// including when the parent test panics.
+struct Worker(Option<Child>);
+
+impl Worker {
+    fn spawn(mode: &str, route: Route, root: &Path, seed: u32) -> Self {
+        let child = Command::new(env::current_exe().expect("test binary"))
+            .args(["--exact", "worker", "--nocapture", "--test-threads=1"])
+            .env(MODE, mode)
+            .env(ROUTE, route.name())
+            .env(ROOT, root)
+            .env(SEED, seed.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn worker");
+        Self(Some(child))
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("live worker")
+    }
+
+    fn finish(mut self) -> Output {
+        self.0
+            .take()
+            .expect("live worker")
+            .wait_with_output()
+            .expect("worker")
+    }
 }
 
-fn assert_created_once(outcomes: &[Publication], route: Route) {
-    let created = outcomes
-        .iter()
-        .filter(|p| **p == Publication::Created)
-        .count();
-    assert_eq!(created, 1, "{route:?}: {outcomes:?}");
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            // Fails only if the worker already exited; reaping is all that is left.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 #[test]
@@ -279,41 +464,52 @@ fn concurrent_processes_publish_each_identity_exactly_once() {
     for route in ROUTES {
         let scratch = Scratch::new("processes");
         let root = scratch.path();
-        let workers: Vec<Child> = (0..WORKERS)
-            .map(|n| spawn_worker("race", route, root, 100 + n))
+        drop(Publisher::open(route, root)); // lay out the store before the race
+        let seeds: Vec<u32> = (0..WORKERS).map(|n| 100 + n).collect();
+        let workers: Vec<Worker> = seeds
+            .iter()
+            .map(|s| Worker::spawn("race", route, root, *s))
             .collect();
+        // A real barrier: every worker has opened its route and is polling.
+        wait_until("workers ready", || {
+            seeds
+                .iter()
+                .all(|s| root.join(format!("ready-{s}")).exists())
+        });
         fs::write(root.join("go"), b"").expect("start");
-        let mut shared = Vec::new();
+        let mut created: BTreeMap<String, usize> = BTreeMap::new();
         for worker in workers {
-            let output = worker.wait_with_output().expect("worker");
+            let output = worker.finish();
             assert!(output.status.success(), "{route:?} worker failed");
             let text = String::from_utf8(output.stdout).expect("utf-8");
-            let line = text
-                .lines()
+            for line in text.lines() {
                 // The harness may print its own text ahead of ours on the same line.
-                .find_map(|l| l.split_once("outcome=").map(|(_, rest)| rest))
-                .expect("outcome line");
-            assert!(line.ends_with("own=Created"), "{line}");
-            shared.push(if line.starts_with("Created") {
-                Publication::Created
-            } else {
-                Publication::AlreadyPresent
-            });
+                let Some((_, outcome)) = line.split_once("outcome=") else {
+                    continue;
+                };
+                let (n, result) = outcome.split_once(':').expect("outcome");
+                *created.entry(n.to_owned()).or_default() += usize::from(result == "Created");
+            }
         }
-        assert_created_once(&shared, route);
+        assert_eq!(
+            created.len(),
+            SHARED as usize,
+            "{route:?}: every identity reported"
+        );
+        assert!(created.values().all(|c| *c == 1), "{route:?}: {created:?}");
         let report = raw_store(root).scan().expect("scan");
         assert!(report.is_clean(), "{report:?}");
-        assert_eq!(report.verified.len(), WORKERS as usize + 1);
+        assert_eq!(report.verified.len(), (SHARED + WORKERS) as usize);
     }
 }
 
-/// Run a chain worker and kill it once it has reported `seen` publications, so it
-/// dies wherever it happens to be inside the next one.
-fn kill_chain_worker(route: Route, root: &Path, seen: usize) {
-    let mut worker = spawn_worker("chain", route, root, 0);
+/// Run a chain worker and kill it `jitter` after it has reported `seen`
+/// publications, so successive kills land at different points of a publish.
+fn kill_chain_worker(route: Route, root: &Path, seen: usize, jitter: Duration) {
+    let mut worker = Worker::spawn("chain", route, root, 0);
     // Keep the pipe open until the kill, so the worker dies mid-publish rather
     // than at a failed print between publishes.
-    let mut lines = BufReader::new(worker.stdout.take().expect("stdout")).lines();
+    let mut lines = BufReader::new(worker.child().stdout.take().expect("stdout")).lines();
     let mut count = 0;
     while count < seen {
         let Some(line) = lines.next() else { break };
@@ -321,28 +517,32 @@ fn kill_chain_worker(route: Route, root: &Path, seen: usize) {
             count += 1;
         }
     }
-    // `kill` fails only if the worker already exited, which would mean it
-    // finished the whole chain; the caller's checks hold either way.
-    let _ = worker.kill();
-    worker.wait().expect("reap worker");
+    let start = Instant::now();
+    while start.elapsed() < jitter {
+        std::hint::spin_loop();
+    }
+    drop(worker); // kill and reap
     drop(lines);
     assert_eq!(count, seen, "{route:?}: worker stopped early");
 }
 
-/// Kill writers repeatedly on one store: after every crash the store must hold a
-/// verifiable, reference-closed prefix of the chain, each restarted writer must
-/// resume over it, and a final publisher must complete the rest without rewriting.
+/// Kill writers repeatedly on one store, at varying points: after every crash the
+/// store must hold a verifiable, reference-closed prefix of the chain, each
+/// restarted writer must resume over it, and a final replay must complete it.
+/// Exact crash states are covered deterministically above; this checks that real
+/// kills produce nothing outside them.
 #[test]
 fn killed_writers_leave_a_verifiable_prefix_and_replay_completes() {
-    const ROUNDS: usize = 4;
-    const STEP: usize = 25;
+    const ROUNDS: usize = 8;
+    const STEP: usize = 20;
     for route in ROUTES {
         let scratch = Scratch::new("killed");
         let root = scratch.path();
         let mut stored = 0;
         for round in 1..=ROUNDS {
             // Each worker re-reports the prefix already stored, then extends it.
-            kill_chain_worker(route, root, round * STEP);
+            let jitter = Duration::from_micros(150 * (round as u64 - 1));
+            kill_chain_worker(route, root, round * STEP, jitter);
             let report = raw_store(root).scan().expect("scan");
             assert!(report.is_clean(), "{route:?} round {round}: {report:?}");
             stored = report.verified.len();

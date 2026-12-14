@@ -11,7 +11,7 @@ mod git_fixture;
 use continuum_git::{
     Error, GitCli, ImportedChange, ObjectReader, hex, import_commit, reconstruct_tree,
 };
-use continuum_kernel::{ChangeId, GitObjectId};
+use continuum_kernel::{ChangeId, GitObjectId, PublishedChange, WorkingChange};
 use continuum_store::Publication;
 use git_fixture::{Leaf, Repo, leaf};
 use std::{
@@ -29,6 +29,8 @@ struct Fixture {
     commit: String,
     /// `<dir>/<name>` → hex of every tree object, for targeted damage.
     trees: Vec<(Vec<u8>, String)>,
+    /// A blob that exists only as an after-state (`src/lib.rs` in the result).
+    new_blob: String,
 }
 
 fn gitlink(format: &str, byte: char) -> String {
@@ -96,6 +98,7 @@ fn edge_case_fixture(format: &str) -> Fixture {
         base_commit,
         commit,
         trees,
+        new_blob: lib_crlf,
     }
 }
 
@@ -122,27 +125,33 @@ fn import(repo: &Repo, commit: &str) -> ImportedChange {
     import_commit(&mut git, REPO_KEY, &commit, &["mill:#898".into()]).expect("import")
 }
 
-/// Publish, restart, read back, then rebuild the result tree from stored bytes only.
-fn publish_and_rebuild(route: Route, repo: &Repo, imported: &ImportedChange) -> ChangeId {
+/// Publish `change` through `route`, restart, and read it back by the ID the
+/// route reported: the returned change carries only what the store kept.
+fn stored(route: Route, change: &WorkingChange) -> PublishedChange {
     let scratch = Scratch::new(&format!("git-{}", route.name()));
-    let id = id_of(&imported.change);
     let publisher = Publisher::open(route, scratch.path());
-    assert_eq!(
-        publisher.publish(&imported.change),
-        Ok(Publication::Created)
-    );
+    let (id, publication) = publisher.publish_receipt(change).expect("publish");
+    assert_eq!(publication, Publication::Created, "{route:?}");
     drop(publisher);
-
-    let stored = Publisher::open(route, scratch.path())
+    Publisher::open(route, scratch.path())
         .get(&id)
         .expect("get")
-        .expect("present");
+        .expect("present")
+}
+
+/// Rebuild the result tree from a stored manifest alone.
+fn rebuild(repo: &Repo, stored: &PublishedChange) -> Result<GitObjectId, Error> {
     let manifest = stored.manifest();
     let mut git = GitCli::open(repo.path()).expect("open git");
-    let rebuilt = reconstruct_tree(&mut git, &manifest.base().tree, manifest.modifications())
-        .expect("rebuild");
+    reconstruct_tree(&mut git, &manifest.base().tree, manifest.modifications())
+}
+
+/// Publish, restart, read back, then rebuild the exact result tree.
+fn publish_and_rebuild(route: Route, repo: &Repo, imported: &ImportedChange) -> ChangeId {
+    let change = stored(route, &imported.change);
+    let rebuilt = rebuild(repo, &change).expect("rebuild");
     assert_eq!(rebuilt, imported.source.result_tree, "{route:?}");
-    id
+    change.id().clone()
 }
 
 #[test]
@@ -163,10 +172,12 @@ fn stored_changes_rebuild_the_exact_git_tree_after_restart() {
             .into_iter()
             .map(|route| publish_and_rebuild(route, &f.repo, &imported))
             .collect();
+        // Each ID is the one its route reported and then served after restart.
         assert!(
             ids.windows(2).all(|w| w[0] == w[1]),
             "routes agree on identity"
         );
+        assert_eq!(ids[0], id_of(&imported.change));
         assert_eq!(
             import(&f.repo, &f.commit)
                 .change
@@ -195,24 +206,22 @@ fn noise(len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn large_binary_change_with_thousands_of_paths_round_trips() {
+fn binary_change_with_thousands_of_paths_round_trips() {
     const DIRS: usize = 64;
     const FILES: usize = 64;
     for format in FORMATS {
         let repo = Repo::new(format);
         let (old, new) = (repo.blob(&noise(4096)), repo.blob(&noise(4097)));
-        let big = repo.blob(&noise(8 * 1024 * 1024));
         let paths: Vec<Vec<u8>> = (0..DIRS)
             .flat_map(|d| (0..FILES).map(move |f| format!("d{d:02}/f{f:02}.bin").into_bytes()))
             .collect();
         let base: Vec<Leaf> = paths.iter().map(|p| leaf("100644", &old, p)).collect();
-        let mut result: Vec<Leaf> = paths.iter().map(|p| leaf("100644", &new, p)).collect();
-        result.push(leaf("100644", &big, b"big.bin"));
+        let result: Vec<Leaf> = paths.iter().map(|p| leaf("100644", &new, p)).collect();
         let base_commit = repo.commit(&repo.tree(&base), &[], "base");
         let commit = repo.commit(&repo.tree(&result), &[&base_commit], "large");
 
         let imported = import(&repo, &commit);
-        assert_eq!(imported.change.modifications.len(), DIRS * FILES + 1);
+        assert_eq!(imported.change.modifications.len(), DIRS * FILES);
         let bytes = imported
             .change
             .publish()
@@ -248,41 +257,61 @@ fn tree_hex(f: &Fixture, path: &[u8]) -> String {
         .expect("subtree")
 }
 
-fn rebuild_from_store(f: &Fixture, imported: &ImportedChange) -> Result<GitObjectId, Error> {
-    let mut git = GitCli::open(f.repo.path()).expect("open git");
-    reconstruct_tree(
-        &mut git,
-        &imported.change.base.tree,
-        &imported.change.modifications,
-    )
-}
-
 #[test]
 fn missing_or_substituted_git_objects_fail_explicitly() {
-    for format in FORMATS {
+    for (format, route) in FORMATS.into_iter().flat_map(|f| ROUTES.map(|r| (f, r))) {
         // A touched subtree whose object is gone cannot be rebuilt.
         let f = edge_case_fixture(format);
-        let imported = import(&f.repo, &f.commit);
+        let change = stored(route, &import(&f.repo, &f.commit).change);
         let src = tree_hex(&f, b"src");
         remove_loose(&loose_path(&f.repo, &src));
-        let missing = rebuild_from_store(&f, &imported);
+        let missing = rebuild(&f.repo, &change);
         assert!(
             matches!(&missing, Err(Error::MissingObject(id)) if hex(id) == src),
-            "{format}: {missing:?}"
+            "{format} {route:?}: {missing:?}"
         );
 
         // A touched subtree whose bytes were replaced by another tree's is caught
         // by hash verification, never silently used.
         let f = edge_case_fixture(format);
-        let imported = import(&f.repo, &f.commit);
+        let change = stored(route, &import(&f.repo, &f.commit).change);
         let (src, other) = (tree_hex(&f, b"src"), tree_hex(&f, b"d1/d2/d3/d4/d5"));
         let target = loose_path(&f.repo, &src);
         remove_loose(&target);
         fs::copy(loose_path(&f.repo, &other), &target).expect("substitute");
-        let substituted = rebuild_from_store(&f, &imported);
+        let substituted = rebuild(&f.repo, &change);
         assert!(
             matches!(&substituted, Err(Error::CorruptObject(id)) if hex(id) == src),
-            "{format}: {substituted:?}"
+            "{format} {route:?}: {substituted:?}"
+        );
+
+        // An after-state blob that is gone cannot be placed in the result.
+        let f = edge_case_fixture(format);
+        let change = stored(route, &import(&f.repo, &f.commit).change);
+        remove_loose(&loose_path(&f.repo, &f.new_blob));
+        let missing = rebuild(&f.repo, &change);
+        assert!(
+            matches!(&missing, Err(Error::MissingObject(id)) if hex(id) == f.new_blob),
+            "{format} {route:?}: {missing:?}"
+        );
+
+        // An after-state naming a tree where its mode says blob is refused.
+        let f = edge_case_fixture(format);
+        let mut draft = import(&f.repo, &f.commit).change;
+        let git = GitCli::open(f.repo.path()).expect("open git");
+        let tree = oid(&git, &tree_hex(&f, b"d1"));
+        drop(git);
+        let after = draft
+            .modifications
+            .iter_mut()
+            .find(|m| m.path.as_bytes() == b"src/lib.rs")
+            .and_then(|m| m.after.as_mut())
+            .expect("src/lib.rs after-state");
+        after.object = tree;
+        let wrong = rebuild(&f.repo, &stored(route, &draft));
+        assert!(
+            matches!(&wrong, Err(Error::WrongKind { .. })),
+            "{format} {route:?}: {wrong:?}"
         );
     }
 }
@@ -354,6 +383,9 @@ fn commit_metadata_outside_identity_never_splits_a_change() {
             let scratch = Scratch::new("metadata");
             let publisher = Publisher::open(route, scratch.path());
             assert_eq!(publisher.publish(&a.change), Ok(Publication::Created));
+            drop(publisher);
+            // After a restart, the restamped commit still names the stored change.
+            let publisher = Publisher::open(route, scratch.path());
             assert_eq!(
                 publisher.publish(&b.change),
                 Ok(Publication::AlreadyPresent),

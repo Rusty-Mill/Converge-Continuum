@@ -2,7 +2,7 @@
 //! every invariant runs through.
 #![allow(dead_code)]
 
-use continuum_api::{ApiError, ChangeApi, IdempotencyKey, LocalCommandLog};
+use continuum_api::{ApiError, ChangeApi, IdempotencyKey, LocalCommandLog, LogError};
 use continuum_kernel::{
     Annotations, ChangeId, Dependency, DependencyKind, FileMode, FileState, GitBase, GitObjectId,
     GitPath, Modification, Provenance, PublishedChange, WorkingChange,
@@ -72,6 +72,10 @@ pub enum Rejection {
     Missing(ChangeId),
     /// Stored bytes for this ID fail verification.
     Corrupt(ChangeId),
+    /// A command-log binding record fails verification (API route only).
+    LogCorrupt,
+    /// The idempotency key already names a different change (API route only).
+    KeyConflict,
     Other(String),
 }
 
@@ -86,6 +90,8 @@ fn classify_store(error: StoreError) -> Rejection {
 fn classify_api(error: ApiError) -> Rejection {
     match error {
         ApiError::Store(e) => classify_store(e),
+        ApiError::Log(LogError::Corrupt { .. }) => Rejection::LogCorrupt,
+        ApiError::KeyConflict { .. } => Rejection::KeyConflict,
         other => Rejection::Other(other.to_string()),
     }
 }
@@ -112,18 +118,25 @@ impl Publisher {
     /// Publish `draft`. The API route keys each command by the draft's identity,
     /// so a retry of the same content is a replay of the same command.
     pub fn publish(&self, draft: &WorkingChange) -> Result<Publication, Rejection> {
+        self.publish_receipt(draft)
+            .map(|(_, publication)| publication)
+    }
+
+    /// `publish`, also returning the ID the route itself reports.
+    pub fn publish_receipt(
+        &self,
+        draft: &WorkingChange,
+    ) -> Result<(ChangeId, Publication), Rejection> {
+        let change = draft.publish().expect("valid draft");
         match self {
-            Self::Store(store) => {
-                let change = draft.publish().expect("valid draft");
-                store.publish(&change).map_err(classify_store)
-            }
-            Self::Api(api) => {
-                let id = draft.publish().expect("valid draft").id().clone();
-                let key = IdempotencyKey::new(id.to_string()).expect("key");
-                api.publish(&key, draft)
-                    .map(|receipt| receipt.publication)
-                    .map_err(classify_api)
-            }
+            Self::Store(store) => store
+                .publish(&change)
+                .map(|publication| (change.id().clone(), publication))
+                .map_err(classify_store),
+            Self::Api(api) => api
+                .publish(&route_key(change.id()), draft)
+                .map(|receipt| (receipt.id, receipt.publication))
+                .map_err(classify_api),
         }
     }
 
@@ -138,6 +151,16 @@ impl Publisher {
             },
         }
     }
+}
+
+/// The idempotency key the API route uses for the change `id`.
+pub fn route_key(id: &ChangeId) -> IdempotencyKey {
+    IdempotencyKey::new(id.to_string()).expect("key")
+}
+
+/// A raw command-log view on the same directory as the API route's log.
+pub fn raw_log(root: &Path) -> LocalCommandLog {
+    LocalCommandLog::open(root.join("log")).expect("open log")
 }
 
 /// A raw store view on the same directory, for inspecting and damaging objects.
