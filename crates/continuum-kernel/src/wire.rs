@@ -3,26 +3,26 @@ use crate::*;
 
 const DOMAIN: &[u8] = b"converge.continuum/change\0";
 
-struct Writer(Vec<u8>);
+pub(crate) struct Writer(pub(crate) Vec<u8>);
 impl Writer {
-    fn raw(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub(crate) fn raw(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.len() > MAX_WIRE_BYTES.saturating_sub(self.0.len()) {
             return Err(Error::LimitExceeded);
         }
         self.0.extend_from_slice(bytes);
         Ok(())
     }
-    fn byte(&mut self, byte: u8) -> Result<(), Error> {
+    pub(crate) fn byte(&mut self, byte: u8) -> Result<(), Error> {
         self.raw(&[byte])
     }
-    fn count(&mut self, count: usize) -> Result<(), Error> {
+    pub(crate) fn count(&mut self, count: usize) -> Result<(), Error> {
         self.raw(
             &u32::try_from(count)
                 .map_err(|_| Error::LimitExceeded)?
                 .to_be_bytes(),
         )
     }
-    fn field(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub(crate) fn field(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.len() > MAX_FIELD_BYTES {
             return Err(Error::LimitExceeded);
         }
@@ -33,7 +33,7 @@ impl Writer {
         self.byte(object.format())?;
         self.raw(object.as_bytes())
     }
-    fn change(&mut self, id: &ChangeId) -> Result<(), Error> {
+    pub(crate) fn change(&mut self, id: &ChangeId) -> Result<(), Error> {
         self.raw(&id.schema_version().to_be_bytes())?;
         self.byte(id.hash_algorithm())?;
         self.raw(id.digest())
@@ -81,17 +81,17 @@ pub(super) fn encode(manifest: &Manifest) -> Result<Vec<u8>, Error> {
     Ok(w.0)
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 impl<'a> Reader<'a> {
-    fn raw(&mut self, len: usize) -> Result<&'a [u8], Error> {
+    pub(crate) fn raw(&mut self, len: usize) -> Result<&'a [u8], Error> {
         let result = self.0.get(..len).ok_or(Error::Truncated)?;
         self.0 = &self.0[len..];
         Ok(result)
     }
-    fn byte(&mut self) -> Result<u8, Error> {
+    pub(crate) fn byte(&mut self) -> Result<u8, Error> {
         Ok(self.raw(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16, Error> {
+    pub(crate) fn u16(&mut self) -> Result<u16, Error> {
         Ok(u16::from_be_bytes(
             self.raw(2)?.try_into().map_err(|_| Error::Truncated)?,
         ))
@@ -101,7 +101,7 @@ impl<'a> Reader<'a> {
             self.raw(4)?.try_into().map_err(|_| Error::Truncated)?,
         ))
     }
-    fn count(&mut self) -> Result<usize, Error> {
+    pub(crate) fn count(&mut self) -> Result<usize, Error> {
         let count = usize::try_from(self.u32()?).map_err(|_| Error::LimitExceeded)?;
         if count > MAX_ITEMS {
             return Err(Error::LimitExceeded);
@@ -115,7 +115,7 @@ impl<'a> Reader<'a> {
         }
         self.raw(len)
     }
-    fn text(&mut self) -> Result<String, Error> {
+    pub(crate) fn text(&mut self) -> Result<String, Error> {
         let text = std::str::from_utf8(self.field()?).map_err(|_| Error::InvalidText)?;
         validate_text(text)?;
         Ok(text.to_owned())
@@ -131,7 +131,7 @@ impl<'a> Reader<'a> {
             other => Err(Error::UnsupportedHash(other)),
         }
     }
-    fn change(&mut self) -> Result<ChangeId, Error> {
+    pub(crate) fn change(&mut self) -> Result<ChangeId, Error> {
         let schema = self.u16()?;
         let hash = self.byte()?;
         let digest = self.raw(32)?.try_into().map_err(|_| Error::Truncated)?;
