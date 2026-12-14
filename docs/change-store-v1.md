@@ -67,8 +67,8 @@ Unix and `FlushFileBuffers` on a directory handle on Windows; on any other
 platform, or when the flush fails, publication fails rather than claim
 durability. Hard links are required, so FAT/exFAT volumes are unsupported.
 
-Steps 3 and 4 and the directory sync live in one place, the public
-`continuum_store::durable` module (`Staging::publish`, `sync_dir`, `FsError`).
+Steps 3 and 4 live in one place, the public `continuum_store::durable`
+module (`Staging::publish`, `Linked`, `sync_dir`, `FsError`).
 The Change API's command log uses the same module, so a fix to the protocol
 reaches both. It is a building block for local adapters, not part of the
 `ChangeStore` port.

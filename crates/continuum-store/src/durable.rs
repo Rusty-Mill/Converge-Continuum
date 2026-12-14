@@ -86,7 +86,7 @@ impl Staging {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Linked::Exists,
             Err(e) => {
                 // The link error is the one to report; a leftover staging file
-                // is harmless (the change store's `scan` lists it as pending).
+                // is harmless because nothing reads staging files as targets.
                 let _ = fs::remove_file(&staged);
                 return Err(fs_err(self.link_op, target)(e));
             }
