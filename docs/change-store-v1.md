@@ -41,6 +41,7 @@ The object path is the lowercase hex SHA-256 change digest, split 2/62. The
 schema and hash tags are fixed by the `changes/sha256` location and layout 1;
 another schema or hash needs a new location or layout version. `open` creates an
 empty store, syncs every layout directory and the root's own entry in its parent,
+requires that parent to exist already (so no ancestor is created unsynced),
 and refuses a directory whose `FORMAT` differs (`UnsupportedLayout`).
 
 ## Publish-once protocol

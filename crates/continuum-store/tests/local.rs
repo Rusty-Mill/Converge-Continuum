@@ -319,3 +319,21 @@ fn foreign_layout_is_rejected() {
         Err(StoreError::UnsupportedLayout { .. })
     ));
 }
+
+#[test]
+fn missing_root_parent_is_rejected_without_creating_ancestors() {
+    let scratch = Scratch::new("nested");
+    let missing = scratch.path().join("a");
+    let root = missing.join("b").join("store");
+    assert!(matches!(
+        LocalChangeStore::open(&root),
+        Err(StoreError::Io { ref path, .. }) if path == &missing.join("b")
+    ));
+    assert!(!missing.exists(), "no ancestor may be created");
+    fs::create_dir_all(missing.join("b")).expect("caller-created parent");
+    let store = LocalChangeStore::open(&root).expect("open");
+    assert_eq!(
+        store.publish(&change(1, &[], &[])).expect("publish"),
+        Publication::Created
+    );
+}

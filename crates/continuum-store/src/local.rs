@@ -67,11 +67,27 @@ enum Linked {
 
 impl LocalChangeStore {
     /// Open the store at `root`, creating an empty one if the directory has none.
+    /// The root's parent must already exist: the store creates and syncs only
+    /// directories at or below `root`, so it never leaves an unsynced ancestor.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let store = Self {
             root: root.into(),
             staging_counter: AtomicU64::new(0),
         };
+        let parent = store.root_parent();
+        if !parent.is_dir() {
+            return Err(StoreError::Io {
+                op: "open store parent",
+                path: parent,
+                source: io::ErrorKind::NotFound.into(),
+            });
+        }
+        match fs::create_dir(&store.root) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(io_err("create directory", &store.root)(e));
+            }
+            _ => {}
+        }
         for dir in [store.shard_root(), store.staging_dir()] {
             fs::create_dir_all(&dir).map_err(io_err("create directory", &dir))?;
         }
@@ -133,12 +149,8 @@ impl LocalChangeStore {
     /// Persist every layout directory entry, from the root's own entry downwards,
     /// so a power loss cannot orphan objects under a directory that was never synced.
     fn sync_layout(&self) -> Result<(), StoreError> {
-        let parent = match self.root.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
         for dir in [
-            parent,
+            self.root_parent(),
             self.root.clone(),
             self.root.join("changes"),
             self.shard_root(),
@@ -156,6 +168,13 @@ impl LocalChangeStore {
             sync_dir(fan)?;
         }
         sync_dir(&self.shard_root())
+    }
+
+    fn root_parent(&self) -> PathBuf {
+        match self.root.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
     }
 
     fn shard_root(&self) -> PathBuf {
