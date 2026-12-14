@@ -4,7 +4,6 @@
 //! See `docs/change-api-v1.md` for the command and retry contract.
 #![forbid(unsafe_code)]
 
-mod durable;
 mod log;
 
 pub use log::{Bound, CommandLog, IdempotencyKey, InvalidKey, LocalCommandLog, LogError};
