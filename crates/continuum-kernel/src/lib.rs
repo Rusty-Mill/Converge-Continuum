@@ -3,7 +3,12 @@
 //! See `docs/canonical-change-v1.md` for the normative wire contract and limits.
 #![forbid(unsafe_code)]
 
+mod lineage;
 mod wire;
+
+pub use lineage::{
+    Disposition, Insertion, Lineage, LineageError, SupersessionId, SupersessionRecord,
+};
 
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -31,6 +36,8 @@ pub enum Error {
     TrailingBytes,
     NonCanonical,
     IdentityMismatch,
+    /// A lineage record names the same change as predecessor and replacement.
+    SelfReference,
 }
 
 impl fmt::Display for Error {
@@ -129,11 +136,12 @@ impl ChangeId {
 impl fmt::Display for ChangeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "cc-change:v{}:sha256:", SCHEMA_VERSION)?;
-        for byte in self.digest {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        write_hex(f, &self.digest)
     }
+}
+
+fn write_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+    bytes.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
 }
 
 /// Raw Git tree path bytes. No Unicode, case, separator or platform normalization.
@@ -223,7 +231,8 @@ pub struct Annotations {
 pub struct WorkingChange {
     pub base: GitBase,
     pub modifications: Vec<Modification>,
-    /// Lineage/supersession references, not integration membership or dependencies.
+    /// Ancestry (derived-from) references: a set, not an ordered or primary parent.
+    /// Supersession is a separate `SupersessionRecord`; dependencies are separate too.
     pub parents: Vec<ChangeId>,
     pub dependencies: Vec<Dependency>,
     pub provenance: Provenance,
@@ -315,14 +324,7 @@ impl Manifest {
         {
             return Err(Error::Duplicate);
         }
-        for item in &self.provenance.work_items {
-            validate_text(item)?;
-        }
-        self.provenance.work_items.sort();
-        if self.provenance.work_items.windows(2).any(|w| w[0] == w[1]) {
-            return Err(Error::Duplicate);
-        }
-        Ok(())
+        canonicalize_provenance(&mut self.provenance)
     }
     pub fn base(&self) -> &GitBase {
         &self.base
@@ -339,6 +341,21 @@ impl Manifest {
     pub fn provenance(&self) -> &Provenance {
         &self.provenance
     }
+}
+/// Validate the actor and sort work items; shared by changes and lineage records.
+fn canonicalize_provenance(provenance: &mut Provenance) -> Result<(), Error> {
+    validate_text(&provenance.actor)?;
+    if provenance.work_items.len() > MAX_ITEMS {
+        return Err(Error::LimitExceeded);
+    }
+    for item in &provenance.work_items {
+        validate_text(item)?;
+    }
+    provenance.work_items.sort();
+    if provenance.work_items.windows(2).any(|w| w[0] == w[1]) {
+        return Err(Error::Duplicate);
+    }
+    Ok(())
 }
 fn validate_text(text: &str) -> Result<(), Error> {
     if text.len() > MAX_FIELD_BYTES {
