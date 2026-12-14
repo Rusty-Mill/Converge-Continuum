@@ -47,15 +47,16 @@ Identity-bound fields are exactly:
 
 - Stable, opaque repository key; original base Git commit and tree object IDs.
 - Path transitions, with complete before/after modes and object IDs.
-- Published-change parent IDs for lineage/supersession and declared dependencies
+- Published-change parent IDs for ancestry and declared dependencies
   with required/optional classification.
 - Origin actor assertion and originating work-item references.
 
-Parents express lineage, not application attempts, transaction membership or
-ordering. Dependencies express declarations, not a resolved closure. Duplicate
-references are rejected, including the same dependency marked both required and
-optional. A parent may also be a dependency: the relationships have different
-meanings. Graph existence/cycle checks belong to dependency resolution.
+Parents express ancestry (derived-from), not application attempts, transaction
+membership or ordering. Replacement and withdrawal are separate records; see
+[lineage-v1.md](lineage-v1.md). Dependencies express declarations, not a
+resolved closure. Duplicate references are rejected, including the same
+dependency marked both required and optional. A parent may also be a
+dependency: the relationships have different meanings. Graph existence/cycle checks belong to dependency resolution.
 
 `Annotations` (workflow labels, notes and observed timestamps) never enter the
 manifest. Origin is an immutable assertion bound by identity, not authenticated
