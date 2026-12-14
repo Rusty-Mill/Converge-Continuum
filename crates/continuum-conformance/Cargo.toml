@@ -1,0 +1,11 @@
+[package]
+name = "continuum-conformance"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+continuum-api = { path = "../continuum-api" }
+continuum-git = { path = "../continuum-git" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-store = { path = "../continuum-store" }
