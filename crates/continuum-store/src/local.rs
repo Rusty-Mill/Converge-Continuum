@@ -9,19 +9,17 @@
 //! which fails rather than replaces when the target exists. Readers therefore see
 //! either no object or complete bytes, and an existing object is never rewritten.
 
-use crate::{ChangeStore, Publication, StoreError};
+use crate::{
+    ChangeStore, Publication, StoreError,
+    durable::{Linked, Staging, sync_dir},
+};
 use continuum_kernel::{ChangeId, HASH_SHA256, PublishedChange, SCHEMA_VERSION};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
-    process,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const FORMAT_MARKER: &[u8] = b"converge-continuum change store 1\n";
-const MAX_STAGING_ATTEMPTS: u32 = 16;
 
 /// A reference from a stored change to a parent or dependency.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,12 +55,7 @@ impl IntegrityReport {
 #[derive(Debug)]
 pub struct LocalChangeStore {
     root: PathBuf,
-    staging_counter: AtomicU64,
-}
-
-enum Linked {
-    Created,
-    Exists,
+    staging: Staging,
 }
 
 impl LocalChangeStore {
@@ -70,9 +63,10 @@ impl LocalChangeStore {
     /// The root's parent must already exist: the store creates and syncs only
     /// directories at or below `root`, so it never leaves an unsynced ancestor.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let root = root.into();
         let store = Self {
-            root: root.into(),
-            staging_counter: AtomicU64::new(0),
+            staging: Staging::new(root.join("tmp"), "link object"),
+            root,
         };
         let parent = store.root_parent();
         if !parent.is_dir() {
@@ -167,7 +161,7 @@ impl LocalChangeStore {
         if let Some(fan) = path.parent() {
             sync_dir(fan)?;
         }
-        sync_dir(&self.shard_root())
+        Ok(sync_dir(&self.shard_root())?)
     }
 
     fn root_parent(&self) -> PathBuf {
@@ -182,64 +176,18 @@ impl LocalChangeStore {
     }
 
     fn staging_dir(&self) -> PathBuf {
-        self.root.join("tmp")
+        self.staging.dir().to_path_buf()
     }
 
     fn ensure_marker(&self) -> Result<(), StoreError> {
         let marker = self.root.join("FORMAT");
-        if let Linked::Exists = self.publish_bytes(&marker, FORMAT_MARKER)? {
+        if let Linked::Exists = self.staging.publish(&marker, FORMAT_MARKER)? {
             let found = fs::read(&marker).map_err(io_err("read marker", &marker))?;
             if found != FORMAT_MARKER {
                 return Err(StoreError::UnsupportedLayout { path: marker });
             }
         }
         Ok(())
-    }
-
-    /// Stage `bytes` durably, then link them to `target` without replacing anything.
-    fn publish_bytes(&self, target: &Path, bytes: &[u8]) -> Result<Linked, StoreError> {
-        let (staged, mut file) = self.create_staging_file()?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(io_err("write staging file", &staged))?;
-        drop(file);
-        let linked = match fs::hard_link(&staged, target) {
-            Ok(()) => Linked::Created,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Linked::Exists,
-            Err(e) => {
-                // The link error is the one to report; a leftover staging file
-                // is harmless and surfaces in `scan` as pending staging.
-                let _ = fs::remove_file(&staged);
-                return Err(io_err("link object", target)(e));
-            }
-        };
-        if let Some(parent) = target.parent() {
-            sync_dir(parent)?;
-        }
-        fs::remove_file(&staged).map_err(io_err("remove staging file", &staged))?;
-        Ok(linked)
-    }
-
-    fn create_staging_file(&self) -> Result<(PathBuf, File), StoreError> {
-        let dir = self.staging_dir();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        for _ in 0..MAX_STAGING_ATTEMPTS {
-            let n = self.staging_counter.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("{}-{nanos}-{n}.tmp", process::id()));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((path, file)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(io_err("create staging file", &path)(e)),
-            }
-        }
-        Err(StoreError::Io {
-            op: "create staging file",
-            path: dir,
-            source: io::Error::from(io::ErrorKind::AlreadyExists),
-        })
     }
 
     fn verify_existing(&self, change: &PublishedChange) -> Result<Publication, StoreError> {
@@ -274,7 +222,7 @@ impl ChangeStore for LocalChangeStore {
             fs::create_dir_all(fan).map_err(io_err("create directory", fan))?;
             sync_dir(&self.shard_root())?;
         }
-        match self.publish_bytes(&target, change.canonical_bytes())? {
+        match self.staging.publish(&target, change.canonical_bytes())? {
             Linked::Created => Ok(Publication::Created),
             Linked::Exists => self.verify_existing(change),
         }
@@ -308,37 +256,6 @@ fn referenced(change: &PublishedChange) -> impl Iterator<Item = ChangeId> + '_ {
 fn io_err(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> StoreError {
     let path = path.to_path_buf();
     move |source| StoreError::Io { op, path, source }
-}
-
-/// Persist directory entries (new links and subdirectories) across power loss.
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> Result<(), StoreError> {
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(io_err("sync directory", dir))
-}
-
-/// Flush a directory handle (`FlushFileBuffers`). Opening a directory needs
-/// `FILE_FLAG_BACKUP_SEMANTICS`; flushing needs write access. Fails closed.
-#[cfg(windows)]
-fn sync_dir(dir: &Path) -> Result<(), StoreError> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(io_err("sync directory", dir))
-}
-
-/// No known directory barrier: refuse rather than claim durability.
-#[cfg(not(any(unix, windows)))]
-fn sync_dir(dir: &Path) -> Result<(), StoreError> {
-    Err(io_err("sync directory", dir)(
-        io::ErrorKind::Unsupported.into(),
-    ))
 }
 
 fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {

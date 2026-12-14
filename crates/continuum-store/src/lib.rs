@@ -4,6 +4,7 @@
 //! not the authoritative event/projection store. See `docs/change-store-v1.md`.
 #![forbid(unsafe_code)]
 
+pub mod durable;
 mod local;
 
 pub use local::{IntegrityReport, LocalChangeStore, Reference};
@@ -64,6 +65,13 @@ impl fmt::Display for StoreError {
                 write!(f, "change store: unsupported layout at {}", path.display())
             }
         }
+    }
+}
+
+impl From<durable::FsError> for StoreError {
+    fn from(e: durable::FsError) -> Self {
+        let durable::FsError { op, path, source } = e;
+        Self::Io { op, path, source }
     }
 }
 
