@@ -110,8 +110,9 @@ proven only against its own base.
 
 ## Limits
 
-- This is a fixture repository, not a live Rusty Mill checkout. Importing real
-  history with this code path is covered by the #897 tests.
+- This is a fixture repository, not a live Rusty Mill checkout. The #897
+  tests run the real Git adapter, but only on synthetic fixture history built
+  with Git plumbing. Importing an existing project's history is unproven.
 - Timings are wall-clock samples from one machine. They are not benchmarks.
 - Blob content never enters the kernel. Rebuilding checks that after-state
   objects exist and have the right kind, but does not read blob bytes (see
