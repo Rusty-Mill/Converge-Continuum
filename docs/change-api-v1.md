@@ -89,7 +89,8 @@ detects accidental damage and naive edits, not a deliberate forger who
 recomputes it: the log is a local trusted directory, not an authenticated record.
 
 Records are written with the change store's publish-once protocol: stage, fsync,
-hard-link without replacing, sync the directory. Directory entries of an observed
+hard-link without replacing, sync the directory, using the store's own
+implementation in `continuum_store::durable`. Directory entries of an observed
 record are synced before it is relied on. `open` requires the root's parent to
 exist and rejects a foreign `FORMAT`. There is no update, delete, expiry or
 garbage collection of bindings; a retention policy needs separate approval.
@@ -108,7 +109,4 @@ log layout and missing parent directory; 8 threads retrying one key (exactly one
 one binds). Unit tests check every record prefix, every single-bit flip,
 trailing bytes and key validation.
 
-Limitations: durability is tested by restart, not power-loss injection. The
-staging and directory-sync code duplicates the change store's private helpers;
-extracting a shared publish-once primitive would touch `continuum-store` and is
-left to a follow-up so this slice does not edit the #894 contract.
+Limitations: durability is tested by restart, not power-loss injection.

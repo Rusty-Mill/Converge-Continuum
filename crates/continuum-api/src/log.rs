@@ -7,8 +7,8 @@
 //!
 //! A binding is written once and never rewritten, so a key names exactly one command.
 
-use crate::durable::{Linked, Staging, io_err, sync_dir};
 use continuum_kernel::{ChangeId, HASH_SHA256, SCHEMA_VERSION};
+use continuum_store::durable::{FsError, Linked, Staging, sync_dir};
 use sha2::{Digest, Sha256};
 use std::{
     fmt, fs, io,
@@ -102,6 +102,18 @@ impl fmt::Display for LogError {
     }
 }
 
+impl From<FsError> for LogError {
+    fn from(e: FsError) -> Self {
+        let FsError { op, path, source } = e;
+        Self::Io { op, path, source }
+    }
+}
+
+fn io_err(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> LogError {
+    let path = path.to_path_buf();
+    move |source| LogError::Io { op, path, source }
+}
+
 impl std::error::Error for LogError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -124,7 +136,7 @@ impl LocalCommandLog {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, LogError> {
         let root = root.into();
         let log = Self {
-            staging: Staging::new(root.join("tmp")),
+            staging: Staging::new(root.join("tmp"), "link record"),
             root,
         };
         let parent = log.root_parent();
