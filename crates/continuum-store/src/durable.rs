@@ -41,12 +41,14 @@ fn fs_err(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> FsError {
     move |source| FsError { op, path, source }
 }
 
-/// Result of [`Staging::publish`]. Both mean `target` holds complete, synced bytes.
+/// Result of [`Staging::publish`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Linked {
-    /// This call linked the target.
+    /// This call linked the target: it holds exactly the published bytes, synced.
     Created,
-    /// The target already existed and was kept; its bytes are not checked here.
+    /// The target already existed and was kept unchanged. Its bytes are NOT
+    /// verified and may differ from the ones passed in, or be damaged; the caller
+    /// must read and check them before relying on them.
     Exists,
 }
 
@@ -74,7 +76,8 @@ impl Staging {
     }
 
     /// Durably write `bytes`, link them to `target` and sync its directory.
-    /// An existing target is never replaced.
+    /// An existing target is never replaced. A bare relative `target` such as
+    /// `record` lives in, and syncs, the current directory.
     pub fn publish(&self, target: &Path, bytes: &[u8]) -> Result<Linked, FsError> {
         let (staged, mut file) = self.create()?;
         file.write_all(bytes)
@@ -91,7 +94,7 @@ impl Staging {
                 return Err(fs_err(self.link_op, target)(e));
             }
         };
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = parent_dir(target) {
             sync_dir(parent)?;
         }
         fs::remove_file(&staged).map_err(fs_err("remove staging file", &staged))?;
@@ -115,6 +118,14 @@ impl Staging {
         Err(fs_err("create staging file", &self.dir)(
             io::ErrorKind::AlreadyExists.into(),
         ))
+    }
+}
+
+/// Directory holding `path`: `.` for a bare relative name, whose `parent()` is empty.
+fn parent_dir(path: &Path) -> Option<&Path> {
+    match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Some(Path::new(".")),
+        parent => parent,
     }
 }
 
@@ -188,6 +199,47 @@ mod tests {
         assert_eq!(err.path, target);
         assert_eq!(fs::read_dir(staging.dir()).expect("list").count(), 0);
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    const RELATIVE_CHILD_ENV: &str = "CONTINUUM_DURABLE_RELATIVE_CHILD";
+
+    #[test]
+    fn parent_dir_of_bare_name_is_current_dir() {
+        assert_eq!(parent_dir(Path::new("record")), Some(Path::new(".")));
+        assert_eq!(parent_dir(Path::new("a/record")), Some(Path::new("a")));
+    }
+
+    /// Runs `relative_target_child` in a child process inside a disposable
+    /// directory, so this process's working directory never changes.
+    #[test]
+    fn bare_relative_target_publishes_and_syncs() {
+        let dir = temp_dir("relative");
+        let exe = std::env::current_exe().expect("test binary path");
+        let status = std::process::Command::new(exe)
+            .args(["--exact", "durable::tests::relative_target_child"])
+            .args(["--ignored", "--test-threads=1"])
+            .current_dir(&dir)
+            .env(RELATIVE_CHILD_ENV, "1")
+            .status()
+            .expect("spawn child test");
+        assert!(status.success(), "child test failed: {status}");
+        assert_eq!(fs::read(dir.join("record")).expect("read"), b"relative");
+        assert_eq!(fs::read_dir(dir.join("tmp")).expect("list").count(), 0);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    #[ignore = "run only by bare_relative_target_publishes_and_syncs"]
+    fn relative_target_child() {
+        if std::env::var_os(RELATIVE_CHILD_ENV).is_none() {
+            return;
+        }
+        let staging = Staging::new(PathBuf::from("tmp"), "link test");
+        let linked = staging.publish(Path::new("record"), b"relative");
+        assert_eq!(
+            linked.expect("publish bare relative target"),
+            Linked::Created
+        );
     }
 
     #[test]
