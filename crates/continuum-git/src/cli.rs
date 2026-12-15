@@ -22,6 +22,7 @@ pub struct GitCli {
 /// Variables that redirect which repository, object store or index Git uses.
 /// A hook or linked worktree exports them, and they would override `-C path`
 /// discovery (and, for the object variables, even `--git-dir`).
+/// The test fixture keeps a copy in `tests/support/mod.rs`.
 const LOCATION_ENV: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",

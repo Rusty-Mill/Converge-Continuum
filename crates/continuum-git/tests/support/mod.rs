@@ -12,6 +12,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Repository-location variables an enclosing hook or worktree may export;
 /// cleared so fixture writes land only in the fixture's own directory.
+/// Keep in step with `LOCATION_ENV` in `src/cli.rs`.
 const LOCATION_ENV: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",

@@ -1,20 +1,28 @@
 //! Ambient repository-location variables (as a hook or linked worktree exports
 //! them) must not redirect the reader or the fixture. Its own test binary,
-//! holding one test, because it changes the process environment.
+//! holding one test, because it changes the process environment: do not add a
+//! second `#[test]` here.
 mod support;
 
 use continuum_git::{GitCli, ObjectFormat, ObjectReader, hex, import_commit};
+use continuum_kernel::GitObjectId;
 use support::{Repo, leaf};
 
-fn point_git_env_at(decoy: &Repo) {
+/// Point every location variable at `decoy`, except alternates, which point at
+/// `extra` so an object only it holds would become readable if they leaked.
+/// `GIT_WORK_TREE` and `GIT_INDEX_FILE` cannot change these bare, plumbing-only
+/// reads; they are set for completeness, not proven cleared.
+fn point_git_env_at(decoy: &Repo, extra: &Repo) {
     let dir = decoy.path();
-    let objects = dir.join("objects");
     let vars = [
         ("GIT_DIR", dir.to_path_buf()),
         ("GIT_WORK_TREE", dir.to_path_buf()),
         ("GIT_COMMON_DIR", dir.to_path_buf()),
-        ("GIT_OBJECT_DIRECTORY", objects.clone()),
-        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects),
+        ("GIT_OBJECT_DIRECTORY", dir.join("objects")),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            extra.path().join("objects"),
+        ),
         ("GIT_INDEX_FILE", dir.join("index")),
     ];
     for (name, value) in vars {
@@ -30,7 +38,9 @@ fn reader_and_fixture_ignore_ambient_git_location() {
     let decoy = Repo::new("sha1");
     decoy.blob(b"only in the decoy\n");
     let decoy_before = decoy.snapshot();
-    point_git_env_at(&decoy);
+    let extra = Repo::new("sha256");
+    let extra_only = extra.blob(b"only in the alternate\n");
+    point_git_env_at(&decoy, &extra);
 
     let repo = Repo::new("sha256");
     let base = repo.blob(b"base\n");
@@ -49,6 +59,12 @@ fn reader_and_fixture_ignore_ambient_git_location() {
     let imported = import_commit(&mut git, "repo:named", &id, &[]).expect("import");
     assert_eq!(hex(&imported.source.result_tree), tree);
     assert_eq!(imported.change.modifications.len(), 1);
+    let alternate = GitObjectId::from_hex(git.format() as u8, &extra_only).expect("id");
+    assert_eq!(
+        git.kind(&alternate).expect("kind"),
+        None,
+        "alternates leaked"
+    );
     drop(git);
     assert_eq!(decoy.snapshot(), decoy_before, "reader wrote to the decoy");
 }
