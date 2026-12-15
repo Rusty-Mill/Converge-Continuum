@@ -68,6 +68,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-graph"
+version = "0.1.0"
+dependencies = [
+ "continuum-kernel",
+]
+
+[[package]]
 name = "continuum-kernel"
 version = "0.1.0"
 dependencies = [
