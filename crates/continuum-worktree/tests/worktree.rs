@@ -6,7 +6,6 @@ use continuum_closure::{ClosureError, resolve};
 use continuum_git::{GitCli, ObjectReader, hex, import_commit};
 use continuum_kernel::{FileMode, FileState, GitPath, Modification};
 use continuum_worktree::{BaseCheck, Error, Structural, check_expected_base, prepare};
-use std::path::Path;
 use support::{KEY, Memory, Repo, del, put, read, run};
 #[test]
 fn applies_to_a_newer_mainline_without_touching_authority() {
@@ -164,7 +163,7 @@ fn binary_mode_and_path_cases_are_exact() {
             .mode();
         assert_ne!(mode & 0o111, 0, "script must be executable");
         let link = std::fs::read_link(path.join("link")).expect("symlink");
-        assert_eq!(link, Path::new("assets/blob.bin"));
+        assert_eq!(link, std::path::Path::new("assets/blob.bin"));
     }
     // The files match the worktree's index (the candidate tree): nothing unstaged
     // and nothing untracked.
