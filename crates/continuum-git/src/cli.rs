@@ -3,8 +3,8 @@
 //! Uses one long-lived `git cat-file --batch-command` process and plain
 //! `rev-parse` queries. It runs no command that updates refs or writes objects,
 //! and disables replace refs so an ID always names its stored bytes. Every
-//! child clears the ambient repository-location variables, so the repository
-//! read is always the one the caller named.
+//! child clears the ambient repository-scoped variables, so the repository
+//! read, and its config, is always the one the caller named.
 use crate::{Error, ObjectFormat, ObjectKind, ObjectReader, hex};
 use continuum_kernel::GitObjectId;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -19,22 +19,50 @@ pub struct GitCli {
     stdout: BufReader<ChildStdout>,
 }
 
-/// Variables that redirect which repository, object store or index Git uses.
-/// A hook or linked worktree exports them, and they would override `-C path`
-/// discovery (and, for the object variables, even `--git-dir`).
+/// Repository-scoped variables a hook, linked worktree or `git -c` caller may
+/// export, cleared for every child so the repository read, and how it is read,
+/// is exactly the one the caller named. Git's own list (`git rev-parse
+/// --local-env-vars`), plus `GIT_NAMESPACE`, less `GIT_NO_REPLACE_OBJECTS`,
+/// which `git()` below sets itself.
+///
+/// - Location: these override `-C path` discovery, and the object variables
+///   even `--git-dir`.
+/// - Config: `-c` settings, `GIT_CONFIG_COUNT` pairs (Git ignores the
+///   `GIT_CONFIG_KEY_n`/`VALUE_n` pairs once the count is gone) and the
+///   `git config` file override, any of which could add or hide settings such
+///   as the partial-clone markers `open` refuses.
+/// - History and refs: the graft and shallow files would cut or rewrite the
+///   parent walks `resolve_commit` performs (`~`, `^`); the replace-ref base
+///   and namespace are inert here but repository-scoped all the same. The
+///   named repository's own `info/grafts` and `shallow` still apply, as they
+///   should.
+///
+/// Left alone: `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and
+/// `GIT_CONFIG_NOSYSTEM` choose the user's own config, not the repository's;
+/// `GIT_CEILING_DIRECTORIES` and `GIT_DISCOVERY_ACROSS_FILESYSTEM` can only
+/// stop or extend the upward walk; the nearest repository still wins.
 /// The test fixture keeps a copy in `tests/support/mod.rs`.
-const LOCATION_ENV: [&str; 6] = [
+const AMBIENT_ENV: [&str; 15] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_PREFIX",
     "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_INDEX_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NAMESPACE",
 ];
 
 fn git(git_dir: Option<&Path>) -> Command {
     let mut command = Command::new("git");
-    for name in LOCATION_ENV {
+    for name in AMBIENT_ENV {
         command.env_remove(name);
     }
     // Exact bytes only: no replace refs, and no on-demand fetch (Git 2.44+) that

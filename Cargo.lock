@@ -40,6 +40,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-conflict"
+version = "0.1.0"
+dependencies = [
+ "continuum-closure",
+ "continuum-deps",
+ "continuum-git",
+ "continuum-kernel",
+ "continuum-store",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-conformance"
 version = "0.1.0"
 dependencies = [
