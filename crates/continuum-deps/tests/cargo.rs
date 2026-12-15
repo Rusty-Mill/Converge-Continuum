@@ -40,7 +40,9 @@ impl Repo {
     }
 
     fn git(&self, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        continuum_git::clear_ambient_env(&mut command);
+        let output = command
             .current_dir(&self.dir)
             .args(["-c", "commit.gpgSign=false", "-c", "core.autocrlf=false"])
             .args(args)

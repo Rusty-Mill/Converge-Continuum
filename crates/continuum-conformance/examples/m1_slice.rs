@@ -102,17 +102,13 @@ impl Git {
     }
 
     fn run(&self, args: &[&str], input: &[u8]) -> Result<String> {
-        let mut child = process::Command::new("git")
+        let mut command = process::Command::new("git");
+        continuum_git::clear_ambient_env(&mut command);
+        let mut child = command
             .current_dir(&self.dir)
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.dir.join("no-global-config"))
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_OBJECT_DIRECTORY")
-            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
