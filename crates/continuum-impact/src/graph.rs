@@ -3,7 +3,7 @@
 use crate::{Finding, Freshness, QueryError, Step, Unknown, revision_node};
 use continuum_closure::Target;
 use continuum_graph::{
-    Direction, Edge, EdgeKind, FactKey, Graph, NodeId, NodeKind, TraversalLimits,
+    Basis, Direction, Edge, EdgeKind, FactKey, Graph, NodeId, NodeKind, Origin, TraversalLimits,
 };
 use continuum_kernel::{ChangeId, DependencyKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -115,11 +115,18 @@ pub fn impact(
         unknowns: vec![],
         truncated: false,
     };
-    if !graph.contains_fact(&FactKey::Change(change.clone())) {
-        result.unknowns.push(Unknown::NotInGraph(change.clone()));
-        return Ok(result);
-    }
-    let (interfaces, cut_a) = walk(graph, &at, &start, INTERFACES, limits);
+    // Dependents are declared by other stored changes, so they are known even when
+    // `change` itself has no fact; its own interfaces are not.
+    let (interfaces, cut_a) = match graph.contains_fact(&FactKey::Change(change.clone())) {
+        true => {
+            same_repository(graph, &start, &at)?;
+            walk(graph, &at, &start, INTERFACES, limits)
+        }
+        false => {
+            result.unknowns.push(Unknown::NotInGraph(change.clone()));
+            (vec![], false)
+        }
+    };
     let (dependents, cut_b) = walk(graph, &at, &start, DEPENDENTS, limits);
     for file in graph.neighbors(&start, Direction::Outgoing) {
         if file.kind() == EdgeKind::Touches {
@@ -138,7 +145,9 @@ pub fn impact(
 }
 
 /// Changes related to `change` by paths, components, ancestry, dependency or
-/// supersession, at most `limits.max_nodes` of them (lowest identities first).
+/// supersession: at most `limits.max_nodes` changes (lowest identities first), each
+/// with one reason per relation (the fewest edges, then lowest identities). Paths
+/// are at most four edges, so `limits.max_depth` does not apply.
 pub fn related(
     graph: &Graph,
     target: &Target,
@@ -147,16 +156,13 @@ pub fn related(
 ) -> Result<Relatedness, QueryError> {
     let at = revision_node(target)?;
     let start = NodeId::Change(change.clone());
-    let mut found: BTreeMap<NodeId, BTreeSet<Reason>> = BTreeMap::new();
-    let mut add = |other: &NodeId, relation, edges: Vec<&Edge>| {
-        if other != &start && other.kind() == NodeKind::Change {
-            let via = edges.into_iter().map(|e| step(graph, &at, e)).collect();
-            found
-                .entry(other.clone())
-                .or_default()
-                .insert(Reason { relation, via });
-        }
-    };
+    let materialized = graph.contains_fact(&FactKey::Change(change.clone()));
+    if materialized {
+        same_repository(graph, &start, &at)?;
+    }
+    let mut best: Best<'_> = BTreeMap::new();
+    let mut add = |other, relation, edges| keep(&mut best, &start, other, relation, edges);
+    let mut touched: BTreeMap<&NodeId, &Edge> = BTreeMap::new();
     for edge in graph.neighbors(&start, Direction::Both) {
         let other = far(edge, &start);
         match edge.kind() {
@@ -164,40 +170,54 @@ pub fn related(
             EdgeKind::DependsOn(_) => add(other, Relation::Dependency, vec![edge]),
             EdgeKind::ReplacedBy => add(other, Relation::Supersession, vec![edge]),
             EdgeKind::Touches => {
-                for (via, other) in sharers(graph, other) {
-                    add(other, Relation::SharedPath, vec![edge, via]);
-                }
-                for owns in incoming(graph, other, EdgeKind::Owns) {
-                    // Other files of the same component; the shared file itself is a path.
-                    let others = outgoing(graph, owns.from(), EdgeKind::Owns);
-                    for owned in others.into_iter().filter(|o| o.to() != other) {
-                        for (via, other) in sharers(graph, owned.to()) {
-                            add(
-                                other,
-                                Relation::SharedComponent,
-                                vec![edge, owns, owned, via],
-                            );
-                        }
-                    }
-                }
+                touched.insert(other, edge);
             }
             _ => {}
         }
     }
-    let truncated = found.len() > limits.max_nodes;
-    let related: Vec<Related> = found
+    // The lowest touched file through which each owning component is reached.
+    let mut components: BTreeMap<&NodeId, (&Edge, &Edge)> = BTreeMap::new();
+    for (file, touches) in &touched {
+        for (via, other) in sharers(graph, file) {
+            add(other, Relation::SharedPath, vec![touches, via]);
+        }
+        for owns in incoming(graph, file, EdgeKind::Owns) {
+            components.entry(owns.from()).or_insert((touches, owns));
+        }
+    }
+    // Other files of the component: a file both touch is already a shared path.
+    for (component, (touches, owns)) in &components {
+        let owned = outgoing(graph, component, EdgeKind::Owns);
+        for owned in owned.into_iter().filter(|o| !touched.contains_key(o.to())) {
+            for (via, other) in sharers(graph, owned.to()) {
+                add(
+                    other,
+                    Relation::SharedComponent,
+                    vec![touches, owns, owned, via],
+                );
+            }
+        }
+    }
+    let truncated = best.len() > limits.max_nodes;
+    let related: Vec<Related> = best
         .into_iter()
         .take(limits.max_nodes)
-        .map(|(change, reasons)| Related {
-            change,
-            reasons: reasons.into_iter().collect(),
+        .map(|(other, reasons)| Related {
+            change: other.clone(),
+            reasons: reasons
+                .into_iter()
+                .map(|(relation, edges)| Reason {
+                    relation,
+                    via: edges.into_iter().map(|e| step(graph, &at, e)).collect(),
+                })
+                .collect(),
         })
         .collect();
     let mut unknowns: Vec<Unknown> = related
         .iter()
         .flat_map(|r| unmaterialized(graph, &r.change))
         .collect();
-    if !graph.contains_fact(&FactKey::Change(change.clone())) {
+    if !materialized {
         unknowns.push(Unknown::NotInGraph(change.clone()));
     }
     unknowns.sort();
@@ -208,6 +228,38 @@ pub fn related(
         unknowns,
         truncated,
     })
+}
+
+type Best<'g> = BTreeMap<&'g NodeId, BTreeMap<Relation, Vec<&'g Edge>>>;
+
+/// Record a reason for `other`, keeping the one with the fewest, then lowest, edges.
+fn keep<'g>(
+    best: &mut Best<'g>,
+    start: &NodeId,
+    other: &'g NodeId,
+    relation: Relation,
+    edges: Vec<&'g Edge>,
+) {
+    if other == start || other.kind() != NodeKind::Change {
+        return;
+    }
+    let kept = best
+        .entry(other)
+        .or_default()
+        .entry(relation)
+        .or_insert_with(|| edges.clone());
+    if (edges.len(), &edges) < (kept.len(), &*kept) {
+        *kept = edges;
+    }
+}
+
+/// A stored change must be based in the target's repository.
+fn same_repository(graph: &Graph, start: &NodeId, at: &NodeId) -> Result<(), QueryError> {
+    let based = outgoing(graph, start, EdgeKind::BasedOn);
+    match based.iter().all(|e| e.to().repository() == at.repository()) {
+        true => Ok(()),
+        false => Err(QueryError::RepositoryMismatch),
+    }
 }
 
 /// Breadth-first walk following only `rules`; returns findings with their paths.
@@ -264,25 +316,26 @@ fn moves<'g>(graph: &'g Graph, node: &NodeId, rules: &[Rule]) -> Vec<&'g Edge> {
         .collect()
 }
 
-/// Annotate an edge with its strongest basis and its freshness at `at`.
+/// Annotate an edge with its freshness at `at` and the strongest basis among the
+/// origins that give that freshness, so basis and freshness describe the same support.
 fn step(graph: &Graph, at: &NodeId, edge: &Edge) -> Step {
     let origins = graph.origins(edge);
-    let basis = origins.iter().map(|o| o.basis).min();
-    let freshness = if origins
-        .iter()
-        .any(|o| o.basis == continuum_graph::Basis::Declared)
-    {
-        Freshness::Declared
-    } else if origins.iter().any(|o| o.at == Some(at)) {
-        Freshness::Current
-    } else {
-        let earliest = origins.iter().filter_map(|o| o.at).min();
-        earliest.map_or(Freshness::Declared, |r| Freshness::Stale(r.clone()))
+    let freshness_of = |o: &Origin<'_>| match (o.basis, o.at) {
+        (Basis::Declared, _) => Freshness::Declared,
+        (_, Some(r)) if r == at => Freshness::Current,
+        (_, Some(r)) => Freshness::Stale(r.clone()),
+        (_, None) => Freshness::Declared,
     };
-    // Every graph edge has at least one origin, so `basis` is always `Some`.
+    let best = origins
+        .iter()
+        .map(|o| (freshness_of(o), o.basis))
+        // `Freshness` orders declared < current < stale; `Basis` strongest first.
+        .min();
+    // Every graph edge has at least one origin, so `best` is always `Some`.
+    let (freshness, basis) = best.unwrap_or((Freshness::Declared, Basis::Declared));
     Step {
         edge: edge.clone(),
-        basis: basis.unwrap_or(continuum_graph::Basis::Declared),
+        basis,
         freshness,
     }
 }

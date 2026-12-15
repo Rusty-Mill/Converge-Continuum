@@ -25,17 +25,26 @@ answers come only from a closure. No answer authorizes promotion or integration.
   only: touched files, their defined symbols, owning components, components that
   use those (transitively), and tests covering any of them (`interfaces`), plus
   changes declaring a transitive dependency on `change` (`dependents`). Other
-  changes' files are never reached.
+  changes' files are never reached. For a change with no fact of its own (for
+  example an unstored dependency), interfaces are unknown (`NotInGraph`), but
+  dependents declared by stored changes are still reported.
 - **`related(graph, target, change, limits)`**: changes related by a shared path,
-  a shared component (another file the same component owns), ancestry,
-  declared dependency or supersession, each with every reason found.
+  a shared component (another file the same component owns, not one both
+  touch), ancestry, declared dependency or supersession. Each related change gets
+  one reason per relation: the witness with the fewest, then lowest, edges.
+
+Graph queries on a stored change based in another repository than the target
+fail with `QueryError::RepositoryMismatch`.
 
 ## Explanations, freshness and unknowns
 
-Every graph answer carries its path as `Step`s: the edge, the strongest basis of
-its origins (`Declared` < `Observed` < `Inferred`), and freshness against the
-target revision: `Declared` (bound into an immutable identity), `Current`
-(observed at the target revision) or `Stale(revision)` (observed only elsewhere).
+Every graph answer carries its path as `Step`s: the edge, its freshness against
+the target revision, and the strongest basis (`Declared` < `Observed` <
+`Inferred`) among the origins giving that freshness, so both describe the same
+support. Freshness is the best available: `Declared` (bound into an immutable
+identity), then `Current` (observed at the target revision), then
+`Stale(revision)` (observed only elsewhere; the lowest such revision by
+identity, since the graph holds no commit dates).
 
 `Unknown`s are reported, never guessed: `NotInGraph` (the queried change has no
 fact), `Unowned` and `Uncovered` (a touched file with no owning-component
@@ -48,9 +57,11 @@ unknowns, never errors.
 
 Order follows node and edge identity (no hashing, no insertion order), so equal
 fact sets and closures give equal answers in any apply order.
-`limits.max_depth` bounds path length and `limits.max_nodes` bounds findings per
-walk (or related changes, lowest identities first); `truncated` is true exactly
-when a limit hid a further match.
+In `impact`, `limits.max_depth` bounds path length and `limits.max_nodes` bounds
+findings per walk, not counting the start (unlike `Graph::traverse`, which counts
+it). In `related`, paths are at most four edges, so only `max_nodes` applies, to
+related changes, lowest identities first. `truncated` is true exactly when a
+limit hid a further match.
 
 ## Open, deliberately not chosen here
 

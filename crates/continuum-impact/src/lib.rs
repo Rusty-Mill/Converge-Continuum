@@ -24,12 +24,15 @@ pub enum QueryError {
     NotAMember(ChangeId),
     /// The target's repository key is not a valid graph key.
     InvalidTarget,
+    /// The queried change is based in another repository than the target.
+    RepositoryMismatch,
 }
 impl fmt::Display for QueryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAMember(id) => write!(f, "impact: {id} is not a closure member"),
             Self::InvalidTarget => write!(f, "impact: invalid target repository"),
+            Self::RepositoryMismatch => write!(f, "impact: change is in another repository"),
         }
     }
 }
@@ -42,7 +45,8 @@ pub enum Freshness {
     Declared,
     /// Observed at exactly the target revision.
     Current,
-    /// Observed only at another revision (the earliest such, by identity).
+    /// Observed only at other revisions; names the lowest such revision by node
+    /// identity (not by time: the graph holds no commit dates).
     Stale(NodeId),
 }
 
