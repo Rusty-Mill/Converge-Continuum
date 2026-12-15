@@ -58,17 +58,27 @@ fn run(shape: Shape) -> Result<(), String> {
     report("observations", observations.len());
     report_time("generate_changes", generate);
 
-    // Clone outside the timed span, so the time and the memory growth are the
-    // graph's own.
-    let input = facts.clone();
+    // `Graph::rebuild` is a sequential `apply`; applying by reference keeps the
+    // input alive across both memory readings, so their difference is the
+    // graph's growth (plus allocator slack), not input freed or reused.
     let before = proc_status_kib("VmRSS:");
-    let (cold, rebuild) = timed(|| Graph::rebuild(input));
+    let (cold, rebuild) = timed(|| {
+        let mut graph = Graph::new();
+        for fact in &facts {
+            graph.apply(fact);
+        }
+        graph
+    });
     report("rss_before_rebuild_kib", &before);
     report("rss_after_rebuild_kib", proc_status_kib("VmRSS:"));
     report("nodes", cold.node_count());
     report("edges", cold.edge_count());
     report_time("cold_rebuild", rebuild);
     report_per("cold_rebuild_per_fact", rebuild, facts.len());
+    check(
+        cold == Graph::rebuild(facts.clone()),
+        "applying in order != Graph::rebuild",
+    )?;
 
     let order = shuffled(facts.clone(), SEED);
     let (incremental, apply) = timed(|| {
