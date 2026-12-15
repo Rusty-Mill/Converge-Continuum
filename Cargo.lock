@@ -28,6 +28,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-application"
+version = "0.1.0"
+dependencies = [
+ "continuum-closure",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-baseline"
 version = "0.1.0"
 
@@ -108,6 +119,7 @@ dependencies = [
  "continuum-graph",
  "continuum-impact",
  "continuum-kernel",
+ "continuum-ports",
  "continuum-store",
 ]
 
@@ -123,8 +135,17 @@ dependencies = [
  "continuum-impact",
  "continuum-intel",
  "continuum-kernel",
+ "continuum-ports",
  "continuum-store",
  "rusty_mcp_server",
+]
+
+[[package]]
+name = "continuum-journal"
+version = "0.1.0"
+dependencies = [
+ "continuum-store",
+ "sha2",
 ]
 
 [[package]]

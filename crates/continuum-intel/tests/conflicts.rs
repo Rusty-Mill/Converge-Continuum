@@ -305,3 +305,37 @@ fn a_bound_assessment_answers_order_interaction() {
     assert!(!after.unknowns.contains(&Unknown::InteractionUnassessed));
     assert_eq!(after.items, before.items);
 }
+
+#[test]
+fn port_pages_with_unknown_pairs_are_incomplete() {
+    use continuum_ports::{
+        AuthContext, ConflictClass, Finding, IntelQuery, IntelligencePort, Permission, Principal,
+        RepositoryId,
+    };
+    let f = fixture();
+    let all = assessment(&f, &roots(&f.b, &f.c));
+    let intel = Intelligence::new(&f.graph, &f.closure, Snapshot(1))
+        .with_assessment(&all)
+        .expect("bind");
+    let repo = RepositoryId::new(MILL).expect("repository");
+    let auth = AuthContext::new(
+        Principal::new("agent:reader").expect("principal"),
+        [(Permission::ReadIntelligence, repo.clone())],
+    );
+    let answer = IntelligencePort::query(
+        &intel,
+        &auth,
+        &repo,
+        &IntelQuery::Conflicts(f.c.id().clone()),
+    )
+    .expect("conflicts");
+    let unknown = Finding::Conflict {
+        with: f.b.id().clone(),
+        class: ConflictClass::Unknown,
+    };
+    assert!(answer.value.findings.contains(&unknown));
+    assert!(
+        !answer.value.complete,
+        "an Unknown classification is not a complete answer"
+    );
+}

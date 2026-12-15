@@ -53,8 +53,11 @@ itself.
 
 ## Scope
 
-Authentication is out of scope (#913 is parked): the host authenticates the
-caller and passes the `Scope`, a set of repository keys it may read.
+Authentication is out of scope: the host authenticates the caller and passes
+the `Scope`, a set of repository keys it may read. Build it with
+`Scope::granted(&auth)` from the caller's `continuum_ports::AuthContext`
+(its `ReadIntelligence` grants); `Intelligence` also serves the
+`IntelligencePort` contract this way (see [ports-v1.md](ports-v1.md)).
 
 - The target repository must be in scope, or the query is `Unauthorized`.
   Scope is checked again on every page, so narrowing it stops a resumed query.

@@ -15,7 +15,8 @@ pub enum IntelQuery {
     Conflicts(ChangeId),
 }
 
-/// Pairwise conflict class, as `continuum_conflict::Kind` assigns it.
+/// Pairwise conflict class, one per `continuum_conflict::Kind`. A pair may carry
+/// several classes; each is its own [`Finding::Conflict`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ConflictClass {
     Independent,
@@ -23,6 +24,8 @@ pub enum ConflictClass {
     Structural,
     Dependency,
     SemanticRisk,
+    /// Something the analysis needed was unavailable or unattributable.
+    Unknown,
 }
 
 /// One answer item.
@@ -41,7 +44,8 @@ pub enum Finding {
     },
 }
 
-/// Findings in a stable order; `complete` is false when a budget cut them short.
+/// Findings in a stable order. `complete` is false when a budget cut them short,
+/// something was withheld from this caller, or something could not be determined.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntelPage {
     pub findings: Vec<Finding>,

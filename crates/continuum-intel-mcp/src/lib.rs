@@ -28,7 +28,8 @@ pub struct Host {
     pub closure: Closure,
     /// The generation cursors are bound to.
     pub snapshot: Snapshot,
-    /// The repositories this connection's caller may read.
+    /// The repositories this connection's caller may read: build it with
+    /// `Scope::granted` from the caller's authenticated `AuthContext`.
     pub scope: Scope,
     /// A #902 conflict assessment of `closure`, if one was made; `change_conflicts`
     /// reports interaction unassessed without it.
