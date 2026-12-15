@@ -2,7 +2,9 @@
 //!
 //! Wraps the `continuum-impact` queries over one immutable snapshot (a graph and the
 //! closure it is read against). Every answer names its snapshot, closure and exact
-//! target revision; nothing here writes, resolves or authorizes. Authentication is
+//! target revision; nothing here writes, resolves or authorizes. A #902 conflict
+//! [`Assessment`] of the same closure may be bound to answer why two changes
+//! conflict. Authentication is
 //! out of scope: the caller supplies an already-decided [`Scope`]. See
 //! `docs/intel-api-v1.md`.
 #![forbid(unsafe_code)]
@@ -10,6 +12,7 @@
 mod view;
 
 use continuum_closure::{Closure, ClosureId, Deferred};
+use continuum_conflict::{Assessment, AssessmentId, Outcome, Pair, Participant};
 use continuum_graph::{Basis, Edge, FactKey, Graph, NodeId, TraversalLimits};
 use continuum_impact::{Finding, OrderStep, Overlap, QueryError, Related, Unknown};
 use continuum_kernel::ChangeId;
@@ -35,6 +38,9 @@ pub enum IntelError {
     InvalidBudget,
     /// The cursor was issued for another snapshot; restart the query.
     StaleCursor,
+    /// The conflict assessment is not of this closure, or does not classify
+    /// every pair of its members.
+    AssessmentMismatch,
     /// The underlying #903 query refused.
     Query(QueryError),
 }
@@ -44,6 +50,9 @@ impl fmt::Display for IntelError {
             Self::Unauthorized => f.write_str("intel: repository not in scope"),
             Self::InvalidBudget => f.write_str("intel: invalid budget"),
             Self::StaleCursor => f.write_str("intel: cursor is for another snapshot"),
+            Self::AssessmentMismatch => {
+                f.write_str("intel: assessment does not cover this closure")
+            }
             Self::Query(e) => write!(f, "intel: {e}"),
         }
     }
@@ -125,6 +134,9 @@ pub enum Request {
     Order,
     /// Which facts assert this edge, with basis and revision.
     Provenance(Edge),
+    /// Classified member pairs from the bound assessment: all of them, or those
+    /// involving one change.
+    Conflicts(Option<ChangeId>),
 }
 
 /// One fact supporting an edge, owned.
@@ -166,6 +178,8 @@ pub enum Item {
     Overlap(Overlap),
     /// One fact supporting the queried edge.
     Evidence(Evidence),
+    /// A classified pair; its participants' evidence is [`Intelligence::participant`].
+    Pair(Pair),
 }
 
 /// Where to resume a query; valid only for its snapshot.
@@ -214,6 +228,8 @@ pub struct Answer {
     pub snapshot: Snapshot,
     /// The closure the answer is read against.
     pub closure: ClosureId,
+    /// The bound conflict assessment, if any; its detector is on the assessment.
+    pub assessment: Option<AssessmentId>,
     /// The exact target revision every freshness value is relative to.
     pub revision: NodeId,
     /// This page's items, in the order of the whole answer.
@@ -236,6 +252,7 @@ pub struct Intelligence<'a> {
     graph: &'a Graph,
     closure: &'a Closure,
     snapshot: Snapshot,
+    assessment: Option<&'a Assessment>,
 }
 
 impl<'a> Intelligence<'a> {
@@ -245,7 +262,32 @@ impl<'a> Intelligence<'a> {
             graph,
             closure,
             snapshot,
+            assessment: None,
         }
+    }
+
+    /// Bind a conflict assessment. Refused unless it resolved to exactly this
+    /// closure and classifies every pair of its members, so its pairs can stand
+    /// in for `InteractionUnassessed`.
+    pub fn with_assessment(self, assessment: &'a Assessment) -> Result<Self, IntelError> {
+        if !covers(self.closure, assessment) {
+            return Err(IntelError::AssessmentMismatch);
+        }
+        Ok(Self {
+            assessment: Some(assessment),
+            ..self
+        })
+    }
+
+    /// The bound assessment, if any.
+    pub fn assessment(&self) -> Option<&'a Assessment> {
+        self.assessment
+    }
+
+    /// A member's evidence provenance and gap in the bound assessment.
+    pub fn participant(&self, change: &ChangeId) -> Option<&'a Participant> {
+        let (participants, _) = resolved(self.assessment?)?;
+        participants.iter().find(|p| &p.change == change)
     }
 
     /// First page of `request`.
@@ -337,6 +379,7 @@ impl<'a> Intelligence<'a> {
         Ok(Answer {
             snapshot: self.snapshot,
             closure: self.closure.id().clone(),
+            assessment: self.assessment.map(|a| a.id().clone()),
             items: items
                 .into_iter()
                 .skip(cursor.offset)
@@ -406,7 +449,12 @@ impl<'a> Intelligence<'a> {
                 full.items
                     .extend(out.deferred.into_iter().map(Item::Deferred));
                 full.unknowns = out.unknowns;
+                if self.assessment.is_some() {
+                    full.unknowns
+                        .retain(|u| *u != Unknown::InteractionUnassessed);
+                }
             }
+            Request::Conflicts(change) => self.conflicts(change.as_ref(), &mut full)?,
             Request::Provenance(edge) => {
                 let all = self.graph.origins(edge).len();
                 let visible = view.evidence(edge);
@@ -417,6 +465,63 @@ impl<'a> Intelligence<'a> {
         }
         Ok(full)
     }
+}
+
+impl Intelligence<'_> {
+    /// Pairs of the bound assessment, optionally those involving `change`.
+    /// Without an assessment the interaction is reported unassessed.
+    fn conflicts(&self, change: Option<&ChangeId>, full: &mut Full) -> Result<(), IntelError> {
+        if let Some(c) = change
+            && !self.closure.members().iter().any(|m| m.id() == c)
+        {
+            return Err(QueryError::NotAMember(c.clone()).into());
+        }
+        let Some((_, pairs)) = self.assessment.and_then(resolved) else {
+            full.unknowns.push(Unknown::InteractionUnassessed);
+            return Ok(());
+        };
+        let involves = |p: &&Pair| change.is_none_or(|c| &p.first == c || &p.second == c);
+        full.items
+            .extend(pairs.iter().filter(involves).cloned().map(Item::Pair));
+        Ok(())
+    }
+}
+
+fn resolved(assessment: &Assessment) -> Option<(&[Participant], &[Pair])> {
+    match assessment.outcome() {
+        Outcome::Resolved {
+            participants,
+            pairs,
+            ..
+        } => Some((participants, pairs)),
+        Outcome::Unresolved(_) => None,
+    }
+}
+
+/// Whether `assessment` resolved to `closure` and classifies each member pair once.
+fn covers(closure: &Closure, assessment: &Assessment) -> bool {
+    let Outcome::Resolved {
+        closure: id,
+        participants,
+        pairs,
+    } = assessment.outcome()
+    else {
+        return false;
+    };
+    let members: BTreeSet<&ChangeId> = closure.members().iter().map(|m| m.id()).collect();
+    let assessed: BTreeSet<&ChangeId> = participants.iter().map(|p| &p.change).collect();
+    let classified: BTreeSet<(&ChangeId, &ChangeId)> =
+        pairs.iter().map(|p| (&p.first, &p.second)).collect();
+    let n = members.len();
+    id == closure.id()
+        && assessment.target() == closure.target()
+        && assessed == members
+        && participants.len() == n
+        && classified.len() == pairs.len()
+        && pairs.len() == n * n.saturating_sub(1) / 2
+        && pairs.iter().all(|p| {
+            p.first < p.second && members.contains(&p.first) && members.contains(&p.second)
+        })
 }
 
 /// An unpaginated answer.

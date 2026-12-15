@@ -21,9 +21,25 @@ pub enum ToolKind {
     Related,
     Dependencies,
     Order,
+    Conflicts,
 }
+
+/// Whether a tool's `change` argument is required, optional or not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeArg {
+    Required,
+    Optional,
+    None,
+}
+
 impl ToolKind {
-    pub const ALL: [Self; 4] = [Self::Impact, Self::Related, Self::Dependencies, Self::Order];
+    pub const ALL: [Self; 5] = [
+        Self::Impact,
+        Self::Related,
+        Self::Dependencies,
+        Self::Order,
+        Self::Conflicts,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -31,10 +47,15 @@ impl ToolKind {
             Self::Related => "related_changes",
             Self::Dependencies => "change_dependencies",
             Self::Order => "integration_order",
+            Self::Conflicts => "change_conflicts",
         }
     }
-    pub fn takes_change(self) -> bool {
-        self != Self::Order
+    pub fn change_arg(self) -> ChangeArg {
+        match self {
+            Self::Impact | Self::Related | Self::Dependencies => ChangeArg::Required,
+            Self::Conflicts => ChangeArg::Optional,
+            Self::Order => ChangeArg::None,
+        }
     }
     /// Graph tools walk, so they take traversal limits; closure tools do not.
     pub fn takes_limits(self) -> bool {
@@ -46,6 +67,7 @@ impl ToolKind {
             (Self::Impact, Some(c)) => Some(Request::Impact(c)),
             (Self::Related, Some(c)) => Some(Request::Related(c)),
             (Self::Dependencies, Some(c)) => Some(Request::Dependencies(c)),
+            (Self::Conflicts, change) => Some(Request::Conflicts(change)),
             _ => None,
         }
     }
@@ -87,10 +109,10 @@ pub fn parse(tool: ToolKind, arguments: Option<&Value>) -> Result<Call, Invalid>
     let map = arguments
         .as_object()
         .ok_or_else(|| invalid("arguments must be an object"))?;
-    let allowed: &[&str] = match (tool.takes_change(), tool.takes_limits()) {
-        (true, true) => &["change", "cursor", "depth", "nodes", "page"],
-        (true, false) => &["change", "cursor", "page"],
-        (false, _) => &["cursor", "page"],
+    let allowed: &[&str] = match (tool.change_arg(), tool.takes_limits()) {
+        (ChangeArg::None, _) => &["cursor", "page"],
+        (_, true) => &["change", "cursor", "depth", "nodes", "page"],
+        (_, false) => &["change", "cursor", "page"],
     };
     if let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(invalid(format!("unknown argument `{key}`")));
@@ -104,15 +126,16 @@ pub fn parse(tool: ToolKind, arguments: Option<&Value>) -> Result<Call, Invalid>
             .ok_or_else(|| invalid("`cursor` must be a string"))?;
         return decode_cursor(tool, text).map(Call::Resume);
     }
-    let change = match tool.takes_change() {
-        true => {
-            let text = arguments
-                .get("change")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("`change` (a cc-change id) is required"))?;
-            Some(parse_change(text)?)
+    let text = arguments.get("change").map(|v| {
+        v.as_str()
+            .ok_or_else(|| invalid("`change` must be a cc-change id string"))
+    });
+    let change = match (tool.change_arg(), text.transpose()?) {
+        (ChangeArg::None, _) | (ChangeArg::Optional, None) => None,
+        (ChangeArg::Required, None) => {
+            return Err(invalid("`change` (a cc-change id) is required"));
         }
-        false => None,
+        (_, Some(text)) => Some(parse_change(text)?),
     };
     let depth = limit(arguments, "depth", DEFAULT_DEPTH)?;
     let nodes = limit(arguments, "nodes", DEFAULT_NODES)?;
@@ -186,6 +209,7 @@ pub fn encode_cursor(tool: ToolKind, cursor: &Cursor) -> String {
 fn request_change(request: &Request) -> Option<&ChangeId> {
     match request {
         Request::Impact(c) | Request::Related(c) | Request::Dependencies(c) => Some(c),
+        Request::Conflicts(c) => c.as_ref(),
         Request::Order | Request::Provenance(_) => None,
     }
 }

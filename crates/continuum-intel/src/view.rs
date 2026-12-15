@@ -5,6 +5,7 @@ use crate::{Evidence, Item, Scope};
 use continuum_closure::{Availability, Incompatibility};
 use continuum_graph::{Basis, Direction, Edge, EdgeKind, FactKey, Graph, NodeId, Origin};
 use continuum_impact::{Finding, Freshness, Related, Step, Unknown};
+use continuum_kernel::ChangeId;
 
 /// The graph as `scope` sees it, read against the target revision `at`.
 pub(crate) struct View<'a> {
@@ -104,6 +105,10 @@ impl View<'_> {
                     .then_some(Item::Evidence(e))
             }
             Item::Deferred(d) => self.deferred_visible(&d).then_some(Item::Deferred(d)),
+            Item::Pair(p) => {
+                let visible = |c: &ChangeId| self.node(&NodeId::Change(c.clone()));
+                (visible(&p.first) && visible(&p.second)).then_some(Item::Pair(p))
+            }
             // Closure members are based in the target repository, which is in scope.
             Item::Upstream(_) | Item::Step(_) | Item::Overlap(_) => Some(item),
         }

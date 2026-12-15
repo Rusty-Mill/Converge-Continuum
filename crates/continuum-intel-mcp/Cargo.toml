@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 continuum-closure = { path = "../continuum-closure" }
+continuum-conflict = { path = "../continuum-conflict" }
+continuum-deps = { path = "../continuum-deps" }
 continuum-graph = { path = "../continuum-graph" }
 continuum-impact = { path = "../continuum-impact" }
 continuum-intel = { path = "../continuum-intel" }
@@ -15,4 +17,5 @@ continuum-kernel = { path = "../continuum-kernel" }
 rusty_mcp_server = { git = "https://github.com/Rusty-Mill/rusty_mill", rev = "86f509b8bb6c1030661521a1a8c5e81fbff58ef8" }
 
 [dev-dependencies]
+continuum-git = { path = "../continuum-git" }
 continuum-store = { path = "../continuum-store" }

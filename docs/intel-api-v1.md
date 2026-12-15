@@ -21,13 +21,35 @@ promotes or authorizes; an order is a recommendation only.
 | `Dependencies(change)` | closure | `Upstream` members, then `Deferred` optionals |
 | `Order` | closure | `Step`s, then `Overlap` hints, then `Deferred` |
 | `Provenance(edge)` | graph | `Evidence`: fact key, basis, observed revision |
+| `Conflicts(change?)` | assessment | `Pair`s of members, all or those involving `change` |
 
 Every graph item carries the path that explains it, each step with its `Basis`
 (declared, observed, inferred) and `Freshness` (declared, current, stale at a
 named revision). What a query cannot determine is listed in `unknowns`, never
-guessed. Member interaction stays `InteractionUnassessed` until #902 conflict
-classification is joined in, so "why do two changes conflict" is not answered
-yet.
+guessed.
+
+## Conflict assessments
+
+"Why do two changes conflict" is answered from a #902 `Assessment`
+(`continuum-conflict`, `docs/conflict-classification-v1.md`), bound with
+`Intelligence::with_assessment`. Binding is refused as `AssessmentMismatch`
+unless the assessment resolved to exactly this closure (same closure id and
+target), has one participant per member, and classifies every member pair
+once. An `Unresolved` assessment never binds: its closure did not resolve, so it
+cannot describe this one; report its `DependencyConflict` from the assessment
+itself.
+
+- `Conflicts(None)` lists every classified pair; `Conflicts(Some(c))` those
+  involving `c` (`NotAMember` otherwise). Each `Pair` keeps its relation
+  (concurrent, or ordered with dependency and dependent), classes and findings.
+  `Intelligence::participant` gives each side's evidence revisions and `Gap`.
+- Without an assessment, `Conflicts` has no items and reports
+  `InteractionUnassessed`. With one, `Order` drops `InteractionUnassessed`,
+  since every pair is classified.
+- A pair is withheld if either change belongs to a repository outside the scope.
+- Every `Answer` names the bound assessment's id, or none. No class is a
+  verdict: `Independent` never proves semantic compatibility.
+
 
 ## Scope
 
@@ -88,7 +110,8 @@ snapshot, which keeps cursors stateless at the cost of repeating bounded work.
 `crates/continuum-intel-mcp` serves the API as MCP tools on Rusty Mill's
 `rusty_mcp_server` (a git dependency pinned to one `rusty_mill` commit; it and
 its seven first-party crates bring no serde and no async runtime). `server(Host)`
-builds the server over a `Host` (graph, closure, snapshot, scope); serve it with
+builds the server over a `Host` (graph, closure, snapshot, scope, and an
+optional conflict assessment); serve it with
 `rusty_mcp_server::serve_stdio`. There is no binary yet: no persisted graph to
 load exists until projection is wired (#985).
 
@@ -98,12 +121,22 @@ load exists until projection is wired (#985).
 | `related_changes` | `Related` | `change`, `depth`, `nodes`, `page` or `cursor` |
 | `change_dependencies` | `Dependencies` | `change`, `page` or `cursor` |
 | `integration_order` | `Order` | `page` or `cursor` |
+| `change_conflicts` | `Conflicts` | optional `change`, `page` or `cursor` |
 
 All tools are annotated read-only, idempotent and closed-world. Omitted limits
 default to depth 8, nodes 1024, page 50. Ids are canonical text
 (`cc-change:v1:sha256:<hex>`, graph node and fact keys as in `graph-v1.md`).
-`structuredContent` holds `snapshot`, `closure`, `revision`, `total`, `partial`,
-`withheld`, `next`, `items` and `unknowns`; the text content is the same JSON.
+`structuredContent` holds `snapshot`, `closure`, `assessment` (id, detector,
+version and method, or null), `revision`, `total`, `partial`, `withheld`, `next`,
+`items` and `unknowns`; the text content is the same JSON.
+
+A `change_conflicts` item is a `pair`: `first`, `second`, `relation`
+(`"concurrent"` or `{"ordered": {dependency, dependent}}`), `classes`
+(`independent`, `structural_dependency`, `structural`, `semantic_risk`,
+`unknown`), `findings` (`overlapping_path` with `identical`, `nested_path`,
+`shared_component` with each side's status) and `evidence.first`/`second`: the
+change, the base and result revisions its dependency evidence was read at (or
+null) and its `gap` (`no_evidence`, `unattributed_paths` or null).
 
 Provenance is inline: every explanation step carries `evidence` (at most 16, with
 `evidence_truncated`), the facts asserting its edge with basis and revision (`Intelligence::evidence`, scoped like
@@ -117,10 +150,11 @@ another tool, and is `stale_cursor` for another snapshot. A cursor is used alone
 Failures are tool results with `isError` and `structuredContent.error`, so an
 agent can read and react to them: `invalid_arguments` (unknown or ill-typed
 argument, malformed id or cursor), `invalid_budget` (a limit past its cap, from
-arguments or a cursor), `unauthorized`, `stale_cursor` or `query_refused`.
+arguments or a cursor), `unauthorized`, `stale_cursor`, `assessment_mismatch` or `query_refused`.
 
 ## Errors
 
-`Unauthorized`, `InvalidBudget`, `StaleCursor`, or `Query(QueryError)` passed
+`Unauthorized`, `InvalidBudget`, `StaleCursor`, `AssessmentMismatch`, or
+`Query(QueryError)` passed
 through from #903 (`NotAMember`, `InvalidTarget`, `RepositoryMismatch`). No error
 changes anything.
