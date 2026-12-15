@@ -109,6 +109,33 @@ every reason found, and its status is the strongest of them.
 Output is sorted (paths by side then bytes, impacts by side then package) and
 does not depend on input order.
 
+## Graph projection
+
+Mill Board #1826. The `graph` module maps evidence to [graph](graph-v1.md)
+observations. It is a pure function: the graph stays a disposable projection.
+
+| Function | Source key | Subject | Edges |
+| --- | --- | --- | --- |
+| `component_observations(repository, snapshot)` | `continuum-deps/cargo-metadata` | each member's `Component` | `ComponentOf` the repository and `Owns` its manifest and in-repository target sources (all `Observed`), plus `UsesComponent` per member dependency |
+| `ownership_observations(repository, evidence, side)` | `continuum-deps/attribution` | each changed `File` on that side | `Owns` from every owning member: `Observed` for a manifest or target source, `Inferred` for containment |
+
+- A `UsesComponent` edge is `Observed` when any declaration of that pair is
+  unconditional, otherwise `Inferred`. Normal, dev and build kinds collapse into
+  one edge, so the graph does not tell a dev edge apart. Propagation rules stay
+  in `attribute`.
+- Observations are stamped with the snapshot's revision. Source keys are stable,
+  so observing a later revision replaces the earlier statement about the same
+  subject. The analyzer version is therefore not part of the key and stays on
+  the `Snapshot`.
+- A changed path without an owner gets an observation with no edges. That records
+  "no owner found" and invalidates an earlier owner. It is not proof of no
+  effect: workspace inputs, non-member path dependencies and unknown paths
+  carry their impact in `Evidence`, not in the graph.
+- Absent metadata produces no component observations, so the last observed
+  statement about each component stands until a later snapshot replaces it.
+- Change-scoped impact is not projected; reverse dependencies are a graph
+  traversal over incoming `UsesComponent` edges.
+
 ## Validation
 
 `tests/attribute.rs` parses real `cargo metadata` output for this repository at
@@ -129,6 +156,12 @@ and requires the checkout unchanged with no lockfile written. Further cases: a
 `[patch]`-redirected member, ignored files, a skip-worktree entry, and the
 analyzer kept on a rejected manifest.
 
+`tests/graph.rs` projects the same fixture and checks component edges and bases,
+reverse dependencies as a traversal, order-independent rebuild and full
+retraction, replacement when a later revision drops a dependency, gated and
+`[patch]`-named edges, absent metadata, and per-side file ownership, including
+paths with no owner and paths deleted at the base revision.
+
 ## Limits
 
 No Rusty Mill history is reachable from CI, so the sample is synthesized. The
@@ -140,5 +173,4 @@ proxy a checkout's `rust-toolchain.toml` selects the toolchain (the recorded
 case-insensitive file system a manifest path in another case degrades to
 `Contained`. `include`/`exclude`, `#[path]` modules, `include_str!` and other reads outside a
 member directory are not analyzed: a lockfile change is a workspace-wide hint,
-and a file outside every member is `Unknown`. Evidence is not yet emitted into
-the #900 graph; a later adapter maps it to graph observations.
+and a file outside every member is `Unknown`.

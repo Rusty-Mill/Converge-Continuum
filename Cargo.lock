@@ -54,6 +54,7 @@ name = "continuum-deps"
 version = "0.1.0"
 dependencies = [
  "continuum-git",
+ "continuum-graph",
  "continuum-kernel",
  "serde_json",
 ]
