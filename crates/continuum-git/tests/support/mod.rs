@@ -10,6 +10,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// Repository-location variables an enclosing hook or worktree may export;
+/// cleared so fixture writes land only in the fixture's own directory.
+const LOCATION_ENV: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_INDEX_FILE",
+];
+
 pub struct Repo {
     pub dir: PathBuf,
 }
@@ -56,7 +67,11 @@ impl Repo {
 
     pub fn git_bytes(&self, args: &[&str], input: &[u8]) -> Vec<u8> {
         std::fs::create_dir_all(&self.dir).expect("fixture dir");
-        let mut child = Command::new("git")
+        let mut command = Command::new("git");
+        for name in LOCATION_ENV {
+            command.env_remove(name);
+        }
+        let mut child = command
             .current_dir(&self.dir)
             .args(["-c", "commit.gpgSign=false"])
             .args(args)

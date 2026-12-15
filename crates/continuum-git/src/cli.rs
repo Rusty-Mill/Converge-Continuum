@@ -2,7 +2,9 @@
 //!
 //! Uses one long-lived `git cat-file --batch-command` process and plain
 //! `rev-parse` queries. It runs no command that updates refs or writes objects,
-//! and disables replace refs so an ID always names its stored bytes.
+//! and disables replace refs so an ID always names its stored bytes. Every
+//! child clears the ambient repository-location variables, so the repository
+//! read is always the one the caller named.
 use crate::{Error, ObjectFormat, ObjectKind, ObjectReader, hex};
 use continuum_kernel::GitObjectId;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,8 +19,23 @@ pub struct GitCli {
     stdout: BufReader<ChildStdout>,
 }
 
+/// Variables that redirect which repository, object store or index Git uses.
+/// A hook or linked worktree exports them, and they would override `-C path`
+/// discovery (and, for the object variables, even `--git-dir`).
+const LOCATION_ENV: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_INDEX_FILE",
+];
+
 fn git(git_dir: Option<&Path>) -> Command {
     let mut command = Command::new("git");
+    for name in LOCATION_ENV {
+        command.env_remove(name);
+    }
     // Exact bytes only: no replace refs, and no on-demand fetch (Git 2.44+) that
     // would write promisor packs. Older Git ignores the latter; `open` rejects
     // partial clones so the read-only guarantee does not depend on it.
