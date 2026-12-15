@@ -1,11 +1,13 @@
 //! Graph update-cost benchmark (Mill Board #905).
 //!
-//! `cargo run --release --locked -p continuum-graph --example bench -- [small|medium|large]`
+//! `cargo run --release --locked -p continuum-graph --example graph_bench -- [small|medium|large]`
 //!
 //! Prints `key=value` lines: environment, workload size, wall time for each
 //! operation, and peak resident memory where the platform reports it. Every
-//! timed operation is checked against a cold rebuild, so a wrong result exits
-//! non-zero instead of reporting a time.
+//! mutation is checked against a cold rebuild of the facts it should leave, and
+//! traversals against a shuffled build, so a wrong result exits non-zero
+//! instead of reporting a time. `Graph::rebuild` is a sequential apply: cold
+//! and incremental differ only in input order.
 #[path = "../tests/support/report.rs"]
 mod report;
 #[path = "../tests/support/workload.rs"]
@@ -53,12 +55,14 @@ fn run(shape: Shape) -> Result<(), String> {
         .chain(observations.clone())
         .collect();
     report("facts", facts.len());
-    report("changes", changes.len());
     report("observations", observations.len());
     report_time("generate_changes", generate);
 
+    // Clone outside the timed span, so the time and the memory growth are the
+    // graph's own.
+    let input = facts.clone();
     let before = proc_status_kib("VmRSS:");
-    let (cold, rebuild) = timed(|| Graph::rebuild(facts.clone()));
+    let (cold, rebuild) = timed(|| Graph::rebuild(input));
     report("rss_before_rebuild_kib", &before);
     report("rss_after_rebuild_kib", proc_status_kib("VmRSS:"));
     report("nodes", cold.node_count());
@@ -139,6 +143,14 @@ fn run(shape: Shape) -> Result<(), String> {
     };
     let (both, neighborhood) =
         timed(|| cold.traverse(&component(0), Direction::Both, &[], bounded));
+    check(
+        both == incremental.traverse(&component(0), Direction::Both, &[], bounded),
+        "neighborhood differs on a shuffled build",
+    )?;
+    check(
+        both.reached.len() <= bounded.max_nodes,
+        "neighborhood exceeds its node limit",
+    )?;
     report("neighborhood_nodes", both.reached.len());
     report("neighborhood_truncated", both.truncated);
     report_time("traverse_neighborhood", neighborhood);

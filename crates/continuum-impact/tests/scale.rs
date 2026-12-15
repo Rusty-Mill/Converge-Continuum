@@ -5,7 +5,7 @@
 mod workload;
 
 use continuum_closure::Target;
-use continuum_graph::{Fact, Graph, NodeId, TraversalLimits};
+use continuum_graph::{EdgeKind, Fact, Graph, NodeId, TraversalLimits};
 use continuum_impact::{Freshness, Impact, Relatedness, impact, related};
 use continuum_kernel::ChangeId;
 use workload::{REPO, Shape, component, component_observations, revision, shuffled};
@@ -67,18 +67,20 @@ fn re_observation_moves_observed_steps_from_current_to_stale() {
     let facts = workload::all(SHAPE, 1, SEED);
     let ids = sample(&change_ids(&facts));
     let mut graph = Graph::rebuild(facts);
-    let observed = |graph: &Graph, at: u32| -> Vec<Freshness> {
+    // Observed steps by whether a test observation (`Covers`) asserts them.
+    let observed = |graph: &Graph, at: u32| -> Vec<(bool, Freshness)> {
         answers(graph, &ids, at)
             .into_iter()
             .flat_map(|(found, _)| found.interfaces)
             .flat_map(|finding| finding.path)
-            .map(|step| step.freshness)
-            .filter(|freshness| *freshness != Freshness::Declared)
+            .filter(|step| step.freshness != Freshness::Declared)
+            .map(|step| (step.edge.kind() == EdgeKind::Covers, step.freshness))
             .collect()
     };
     let current = observed(&graph, 1);
-    assert!(!current.is_empty());
-    assert!(current.iter().all(|f| *f == Freshness::Current));
+    assert!(current.iter().any(|(covers, _)| *covers));
+    assert!(current.iter().any(|(covers, _)| !covers));
+    assert!(current.iter().all(|(_, f)| *f == Freshness::Current));
 
     // Components are re-observed at revision 2; tests still stand at revision 1.
     for fact in component_observations(SHAPE, 2, SEED) {
@@ -89,8 +91,13 @@ fn re_observation_moves_observed_steps_from_current_to_stale() {
         repository: continuum_graph::Key::new(REPO).expect("key"),
         commit: revision(1),
     };
-    assert!(at_two.contains(&Freshness::Current));
-    assert!(at_two.contains(&Freshness::Stale(stale)));
+    for (covers, freshness) in at_two {
+        let expected = match covers {
+            true => Freshness::Stale(stale.clone()),
+            false => Freshness::Current,
+        };
+        assert_eq!(freshness, expected);
+    }
 }
 
 #[test]
@@ -121,7 +128,8 @@ fn tight_limits_are_reported_as_truncation() {
     };
     let found = impact(&graph, &target(1), &ids[0], tight).expect("impact");
     assert!(found.truncated);
-    assert!(found.interfaces.len() <= tight.max_nodes);
+    // The limit binds exactly: `max_nodes` interfaces, then truncation.
+    assert_eq!(found.interfaces.len(), tight.max_nodes);
     // A long ancestry chain gives the chain root more related changes than allowed.
     let near = related(&graph, &target(1), &ids[0], tight).expect("related");
     assert!(near.truncated);

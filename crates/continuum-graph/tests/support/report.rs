@@ -1,5 +1,7 @@
 //! Shared reporting for the benchmark examples (Mill Board #905): environment
-//! metadata, wall time and resident memory as `key=value` lines.
+//! metadata, wall time and resident memory as `key=value` lines. An includer
+//! also declares `mod workload` at its crate root, since `environment` takes a
+//! workload `Shape`.
 #![allow(dead_code)]
 
 use crate::workload::Shape;
@@ -10,6 +12,7 @@ pub fn environment(scale: &str, shape: Shape, seed: u64) {
     report("scale", scale);
     report("components", shape.components);
     report("files_per_component", shape.files_per_component);
+    report("changes", shape.changes);
     report("os", std::env::consts::OS);
     report("arch", std::env::consts::ARCH);
     let cpus = std::thread::available_parallelism().map_or(0, usize::from);
@@ -21,9 +24,10 @@ pub fn environment(scale: &str, shape: Shape, seed: u64) {
     };
     report("profile", profile);
     report("rustc", command("rustc", &["--version"]));
+    // `-dirty` marks a run of uncommitted code.
     report(
         "git_head",
-        command("git", &["rev-parse", "--short", "HEAD"]),
+        command("git", &["describe", "--always", "--dirty", "--abbrev=7"]),
     );
     report("seed", seed);
 }

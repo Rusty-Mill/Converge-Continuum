@@ -61,7 +61,8 @@ fn interleaved_retract_and_reapply_converges_to_the_same_graph() {
 fn re_observation_churn_leaves_no_stale_edges() {
     let shape = Shape::SMALL;
     let mut graph = Graph::rebuild(all(shape, 1, SEED));
-    let mut current = component_observations(shape, 1, SEED);
+    let first = component_observations(shape, 1, SEED);
+    let mut current = Vec::new();
     // Ten rounds of re-observation at new revisions with new dependency choices.
     for round in 2..12u32 {
         current = component_observations(shape, round, SEED + u64::from(round));
@@ -74,14 +75,16 @@ fn re_observation_churn_leaves_no_stale_edges() {
     expected.extend(test_observations(shape, 1));
     let expected = Graph::rebuild(expected);
     assert_eq!(graph, expected);
-    // No edge survives without an origin, and no origin is stale.
-    for edge in graph.edges() {
-        let origins = graph.origins(edge);
-        assert!(!origins.is_empty());
-        for origin in origins {
-            assert!(graph.contains_fact(origin.fact));
-        }
-    }
+    // The churn changed edges: some first-round dependency is gone.
+    let dropped = first
+        .iter()
+        .flat_map(|fact| match fact {
+            Fact::Observation(observation) => observation.edges().to_vec(),
+            _ => Vec::new(),
+        })
+        .filter(|observed| observed.edge.kind() == EdgeKind::UsesComponent)
+        .any(|observed| graph.origins(&observed.edge).is_empty());
+    assert!(dropped, "re-observation never removed an edge");
 }
 
 #[test]
@@ -127,9 +130,21 @@ fn cyclic_dependencies_terminate_and_reach_each_node_once() {
                 .windows(2)
                 .all(|w| w[0].depth <= w[1].depth)
         );
+        // Each edge joins its node to one reached a level earlier.
         for reached in &traversal.reached[1..] {
             let via = reached.via.as_ref().expect("explained");
-            assert!(*via.from() == reached.node || *via.to() == reached.node);
+            let other = if *via.to() == reached.node {
+                via.from()
+            } else {
+                assert_eq!(*via.from(), reached.node);
+                via.to()
+            };
+            assert!(
+                traversal
+                    .reached
+                    .iter()
+                    .any(|r| r.node == *other && r.depth + 1 == reached.depth)
+            );
         }
     }
 }
@@ -152,6 +167,22 @@ fn traversal_order_is_independent_of_apply_order() {
             expected
         );
     }
+    // Pinned answers for seed 905, so a platform or toolchain that orders
+    // differently fails here rather than agreeing with itself.
+    assert_eq!(expected.reached.len(), GOLDEN_REACHED);
+    assert_eq!(fnv1a(&format!("{:?}", expected.reached)), GOLDEN_TRAVERSAL);
+    assert_eq!(fnv1a(&baseline.to_string()), GOLDEN_DUMP);
+}
+
+const GOLDEN_REACHED: usize = 150;
+const GOLDEN_TRAVERSAL: u64 = 0x7012_6f2d_df90_a042;
+const GOLDEN_DUMP: u64 = 0x9aba_6517_af98_9fa2;
+
+/// 64-bit FNV-1a: a stable digest with no dependency.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 #[test]
@@ -162,10 +193,22 @@ fn a_large_batch_applies_and_rebuilds_identically() {
         changes: 1_000,
     };
     let facts = all(shape, 1, SEED);
-    let graph = Graph::rebuild(facts.clone());
-    // 1 repository, components, their files, tests and the changes' own nodes.
-    assert!(graph.node_count() > shape.components * shape.files_per_component);
-    assert!(graph.edge_count() > shape.components * (shape.files_per_component + 1));
+    let mut graph = Graph::new();
+    for fact in &facts {
+        assert_eq!(graph.apply(fact), Applied::Added);
+    }
+    assert!(facts.iter().all(|fact| graph.contains_fact(&fact.key())));
+    let count = |kind: fn(&NodeId) -> bool| graph.nodes().filter(|n| kind(n)).count();
+    assert_eq!(count(|n| matches!(n, NodeId::Change(_))), shape.changes);
+    assert_eq!(
+        count(|n| matches!(n, NodeId::Component { .. })),
+        shape.components
+    );
+    assert_eq!(count(|n| matches!(n, NodeId::Test(_))), shape.components);
+    assert_eq!(
+        count(|n| matches!(n, NodeId::File { .. })),
+        shape.components * shape.files_per_component
+    );
     let mut reversed = facts;
     reversed.reverse();
     assert_eq!(Graph::rebuild(reversed), graph);

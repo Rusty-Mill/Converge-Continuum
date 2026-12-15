@@ -1,6 +1,8 @@
 //! Deterministic synthetic workloads for the graph acceptance suite and the
 //! `bench` example. A fixed LCG drives every choice, so a (shape, seed) pair
-//! always yields the same facts; no RNG dependency.
+//! always yields the same facts; no RNG dependency. The generators panic on
+//! invalid identities on purpose: their inputs are fixed and valid, and this
+//! file is compiled only into tests and benchmark examples.
 #![allow(dead_code)]
 
 use continuum_graph::{Basis, Edge, EdgeKind, Fact, Key, NodeId, Observation, ObservedEdge};

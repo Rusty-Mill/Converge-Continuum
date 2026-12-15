@@ -1,22 +1,24 @@
 //! Impact and relatedness query cost over the #905 synthetic workload.
 //!
-//! `cargo run --release --locked -p continuum-impact --example bench -- [small|medium|large]`
+//! `cargo run --release --locked -p continuum-impact --example impact_bench -- [small|medium|large]`
 //!
-//! Prints `key=value` lines like the `continuum-graph` bench. Every sampled
-//! answer is checked against the same query on a graph built in shuffled
-//! order, so a wrong result exits non-zero instead of reporting a time.
+//! Prints `key=value` lines like `graph_bench`. Every sampled answer is
+//! checked for build-order independence (the same query on a shuffled build),
+//! and full impact answers against the workload's known reach: the component
+//! ring makes every component part of every change's impact. A failed check
+//! exits non-zero instead of reporting a time.
 #[path = "../../continuum-graph/tests/support/report.rs"]
 mod report;
 #[path = "../../continuum-graph/tests/support/workload.rs"]
 mod workload;
 
 use continuum_closure::Target;
-use continuum_graph::{Fact, Graph, TraversalLimits};
+use continuum_graph::{Fact, Graph, NodeId, TraversalLimits};
 use continuum_impact::{Impact, Relatedness, impact, related};
 use continuum_kernel::ChangeId;
-use report::{check, environment, proc_status_kib, report, report_per, report_time, timed};
+use report::{check, environment, proc_status_kib, report, report_per, timed};
 use std::process::ExitCode;
-use workload::{REPO, Shape, revision, shuffled};
+use workload::{REPO, Shape, component, revision, shuffled};
 
 const SEED: u64 = 905;
 const SAMPLES: usize = 100;
@@ -85,6 +87,12 @@ fn run(shape: Shape) -> Result<(), String> {
             answers == impacts(&shuffled_graph, &target, &sample, limits)?,
             "impact differs on a shuffled build",
         )?;
+        if limits == FULL {
+            check(
+                answers.iter().all(|a| reaches_every_component(a, shape)),
+                "full impact missed a component",
+            )?;
+        }
         let reached: usize = answers.iter().map(|a| a.interfaces.len()).sum();
         let cut = answers.iter().filter(|a| a.truncated).count();
         report(
@@ -109,10 +117,13 @@ fn run(shape: Shape) -> Result<(), String> {
         report(&format!("related_{name}_truncated"), cut);
         report_per(&format!("related_{name}_per_query"), took, sample.len());
     }
-    let (_, total) = timed(|| impacts(&graph, &target, &sample, WIDE));
-    report_time("impact_wide_all_samples", total);
     report("peak_rss_kib", proc_status_kib("VmHWM:"));
     Ok(())
+}
+
+fn reaches_every_component(answer: &Impact, shape: Shape) -> bool {
+    let reached: Vec<&NodeId> = answer.interfaces.iter().map(|f| &f.node).collect();
+    (0..shape.components).all(|i| reached.contains(&&component(i)))
 }
 
 fn impacts(
