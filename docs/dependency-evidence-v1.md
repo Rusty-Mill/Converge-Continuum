@@ -2,8 +2,9 @@
 
 Implementation contract for Mill Board #901 (M2). It builds on
 [Git import](git-import-v1.md) and does not amend an approved architectural
-decision. Graph projection (#900) and validation selection (#990) are out of
-scope: this crate produces evidence, and selects or runs nothing.
+decision. It produces evidence and projects it into the [graph](graph-v1.md)
+(#1826, below). Validation selection (#990) is out of scope: this crate selects
+or runs nothing.
 
 ## Authority
 
@@ -109,6 +110,53 @@ every reason found, and its status is the strongest of them.
 Output is sorted (paths by side then bytes, impacts by side then package) and
 does not depend on input order.
 
+## Graph projection
+
+Mill Board #1826. The `graph` module maps evidence to [graph](graph-v1.md)
+observations. It is a pure function: the graph stays a disposable projection.
+
+| Function | Source key | Subject | Edges |
+| --- | --- | --- | --- |
+| `component_observations(repository, previous, snapshot)` | `continuum-deps/cargo-metadata` | each member's `Component`, and each member of `previous` that is gone | `ComponentOf` the repository and `Owns` its manifest and in-repository target sources (all `Observed`), plus `UsesComponent` per member dependency; none for a removed member |
+| `ownership_observations(repository, evidence)` | `continuum-deps/attribution` | each changed `File`, at the result revision | `Owns` from every result-side member whose directory contains it, `Inferred`; none for a manifest, target source or build script |
+
+- A `UsesComponent` edge is `Observed` when any declaration of that pair is
+  unconditional, otherwise `Inferred`. `Unknown` evidence is never projected. Normal, dev and build kinds collapse into
+  one edge, so the graph does not tell a dev edge apart. Propagation rules stay
+  in `attribute`.
+- Observations are stamped with the snapshot's revision. Source keys are stable,
+  so observing a later revision replaces the earlier statement about the same
+  subject. The analyzer version is therefore not part of the key and stays on
+  the `Snapshot`.
+- A member that `previous` had and `snapshot` lacks gets an observation with
+  no edges, so its earlier statement is replaced rather than left standing.
+  Pass the snapshot that produced the graph's current statements.
+- Ownership is stated once per path, from the result side only, so base and
+  result never compete for one `(source, subject)` key. Owners found on several
+  entries for one path merge, keeping the strongest basis.
+- A changed path without a result-side owner, including a deleted path, gets an
+  observation with no edges. That records "no owner found" and replaces this
+  source's earlier owner. It is not proof of no effect: workspace inputs,
+  non-member path dependencies and unknown paths carry their impact in
+  `Evidence`, not in the graph.
+- Each `Owns` edge has one source. Manifests, target sources and build scripts
+  are owned only through component statements, which are restated whenever
+  metadata is observed, so a manifest edit that drops or moves a target also
+  drops its ownership even though the target's source was not touched.
+  Attribution states containment only. Containment of an untouched path is
+  only as fresh as the last change that touched it: a member that moves or
+  leaves keeps its inferred `Owns` of files it held until they are touched
+  again. Consumers that need current containment recompute it from the
+  component's directory.
+- Every observation stays within one repository, and the graph's per-fact limit
+  (`MAX_ITEMS` edges) applies: an oversized member or path fails with
+  `Error::Graph` instead of being truncated.
+- Absent metadata produces no observations from either source, so the last
+  observed statements about components and file ownership stand until usable
+  metadata replaces them.
+- Change-scoped impact is not projected; reverse dependencies are a graph
+  traversal over incoming `UsesComponent` edges.
+
 ## Validation
 
 `tests/attribute.rs` parses real `cargo metadata` output for this repository at
@@ -129,6 +177,15 @@ and requires the checkout unchanged with no lockfile written. Further cases: a
 `[patch]`-redirected member, ignored files, a skip-worktree entry, and the
 analyzer kept on a rejected manifest.
 
+`tests/graph.rs` projects the same fixture and checks component edges and bases,
+reverse dependencies as a traversal, order-independent rebuild and full
+retraction, retraction down to exactly the core change facts, replacement when
+a later revision drops a dependency or a member, gated and `[patch]`-named
+edges, absent metadata, a root package, single-repository subjects and
+endpoints, a manifest edit that drops a target, and result-side file
+ownership, including paths with no owner, deleted paths, duplicate entries,
+`Unknown` status and absent result metadata keeping earlier ownership.
+
 ## Limits
 
 No Rusty Mill history is reachable from CI, so the sample is synthesized. The
@@ -140,5 +197,4 @@ proxy a checkout's `rust-toolchain.toml` selects the toolchain (the recorded
 case-insensitive file system a manifest path in another case degrades to
 `Contained`. `include`/`exclude`, `#[path]` modules, `include_str!` and other reads outside a
 member directory are not analyzed: a lockfile change is a workspace-wide hint,
-and a file outside every member is `Unknown`. Evidence is not yet emitted into
-the #900 graph; a later adapter maps it to graph observations.
+and a file outside every member is `Unknown`.

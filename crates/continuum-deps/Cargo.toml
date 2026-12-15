@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+continuum-graph = { path = "../continuum-graph" }
 continuum-kernel = { path = "../continuum-kernel" }
 # Parses `cargo metadata --format-version 1`, Cargo's documented stable JSON.
 serde_json = "1.0.149"

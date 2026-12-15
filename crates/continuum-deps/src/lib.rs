@@ -10,11 +10,15 @@
 
 mod attribute;
 mod cargo;
+mod graph;
 mod metadata;
 mod model;
 
 pub use attribute::{Evidence, Impact, PathClass, PathEvidence, Reason, Side, attribute};
 pub use cargo::CargoMetadata;
+pub use graph::{
+    COMPONENT_SOURCE, OWNERSHIP_SOURCE, component_observations, ownership_observations,
+};
 pub use metadata::parse_metadata;
 pub use model::{
     Analyzer, Declared, DepKind, Edge, Metadata, Package, Snapshot, Source, Status, Target,
@@ -42,6 +46,10 @@ pub enum Error {
     DirtyCheckout(String),
     /// The checkout changed while Cargo ran.
     CheckoutModified,
+    /// A path Cargo reported is not a valid Git tree path.
+    Path(continuum_kernel::Error),
+    /// Evidence does not fit the graph schema.
+    Graph(continuum_graph::SchemaError),
 }
 
 impl fmt::Display for Error {
@@ -61,6 +69,8 @@ impl fmt::Display for Error {
             Self::CheckoutModified => {
                 write!(f, "dependency evidence: checkout changed while cargo ran")
             }
+            Self::Path(error) => write!(f, "dependency evidence: path: {error}"),
+            Self::Graph(error) => write!(f, "dependency evidence: {error}"),
         }
     }
 }
@@ -69,8 +79,16 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::Path(error) => Some(error),
+            Self::Graph(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<continuum_graph::SchemaError> for Error {
+    fn from(error: continuum_graph::SchemaError) -> Self {
+        Self::Graph(error)
     }
 }
 
