@@ -127,6 +127,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-journal"
+version = "0.1.0"
+dependencies = [
+ "continuum-store",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-kernel"
 version = "0.1.0"
 dependencies = [
