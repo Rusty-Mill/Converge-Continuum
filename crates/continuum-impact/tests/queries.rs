@@ -667,3 +667,39 @@ fn closure_answers_name_their_closure_and_target() {
     assert_eq!(deps.target, candidate.target);
     assert_eq!(candidate.target, f.target);
 }
+
+#[test]
+fn related_honours_max_depth() {
+    let f = fixture();
+    let graph = Graph::rebuild(f.facts.clone());
+    let shallow = TraversalLimits {
+        max_depth: 1,
+        max_nodes: 256,
+    };
+    let out = related(&graph, &f.target, f.a.id(), shallow).expect("related");
+    assert!(out.truncated);
+    assert!(
+        out.related
+            .iter()
+            .all(|r| r.reasons.iter().all(|x| x.via.len() <= 1))
+    );
+    let relations = |n: &NodeId| {
+        out.related
+            .iter()
+            .find(|r| &r.change == n)
+            .map(|r| r.reasons.iter().map(|x| x.relation).collect::<Vec<_>>())
+    };
+    // b keeps its one-edge dependency; g keeps supersession, loses the component path.
+    assert_eq!(relations(&node(&f.b)), Some(vec![Relation::Dependency]));
+    assert_eq!(relations(&node(&f.g)), Some(vec![Relation::Supersession]));
+
+    let two = TraversalLimits {
+        max_depth: 4,
+        max_nodes: 256,
+    };
+    assert!(
+        !related(&graph, &f.target, f.a.id(), two)
+            .expect("related")
+            .truncated
+    );
+}

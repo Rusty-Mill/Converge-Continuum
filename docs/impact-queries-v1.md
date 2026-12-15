@@ -59,8 +59,9 @@ Order follows node and edge identity (no hashing, no insertion order), so equal
 fact sets and closures give equal answers in any apply order.
 In `impact`, `limits.max_depth` bounds path length and `limits.max_nodes` bounds
 findings per walk, not counting the start (unlike `Graph::traverse`, which counts
-it). In `related`, paths are at most four edges, so only `max_nodes` applies, to
-related changes, lowest identities first. `truncated` is true exactly when a
+it). In `related`, `max_depth` drops reasons longer than that many edges (reasons are
+at most four edges), and `max_nodes` bounds related changes, lowest identities
+first. `truncated` is true exactly when a
 limit hid a further match.
 
 ## Open, deliberately not chosen here

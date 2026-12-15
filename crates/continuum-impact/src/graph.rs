@@ -146,8 +146,8 @@ pub fn impact(
 
 /// Changes related to `change` by paths, components, ancestry, dependency or
 /// supersession: at most `limits.max_nodes` changes (lowest identities first), each
-/// with one reason per relation (the fewest edges, then lowest identities). Paths
-/// are at most four edges, so `limits.max_depth` does not apply.
+/// with one reason per relation (the fewest edges, then lowest identities). A reason
+/// longer than `limits.max_depth` edges is not reported.
 pub fn related(
     graph: &Graph,
     target: &Target,
@@ -161,7 +161,19 @@ pub fn related(
         same_repository(graph, &start, &at)?;
     }
     let mut best: Best<'_> = BTreeMap::new();
-    let mut add = |other, relation, edges| keep(&mut best, &start, other, relation, edges);
+    let mut too_deep: BTreeSet<(&NodeId, Relation)> = BTreeSet::new();
+    let depth = limits.max_depth;
+    let mut add = |other, relation, edges| {
+        keep(
+            &mut best,
+            &mut too_deep,
+            depth,
+            &start,
+            other,
+            relation,
+            edges,
+        )
+    };
     let mut touched: BTreeMap<&NodeId, &Edge> = BTreeMap::new();
     for edge in graph.neighbors(&start, Direction::Both) {
         let other = far(edge, &start);
@@ -198,7 +210,11 @@ pub fn related(
             }
         }
     }
-    let truncated = best.len() > limits.max_nodes;
+    // A depth-hidden reason truncates only when no shorter reason of its kind remains.
+    let hidden = too_deep
+        .iter()
+        .any(|(other, relation)| !best.get(other).is_some_and(|r| r.contains_key(relation)));
+    let truncated = hidden || best.len() > limits.max_nodes;
     let related: Vec<Related> = best
         .into_iter()
         .take(limits.max_nodes)
@@ -233,14 +249,21 @@ pub fn related(
 type Best<'g> = BTreeMap<&'g NodeId, BTreeMap<Relation, Vec<&'g Edge>>>;
 
 /// Record a reason for `other`, keeping the one with the fewest, then lowest, edges.
+/// A reason longer than `depth` is not kept but noted in `too_deep`.
 fn keep<'g>(
     best: &mut Best<'g>,
+    too_deep: &mut BTreeSet<(&'g NodeId, Relation)>,
+    depth: usize,
     start: &NodeId,
     other: &'g NodeId,
     relation: Relation,
     edges: Vec<&'g Edge>,
 ) {
     if other == start || other.kind() != NodeKind::Change {
+        return;
+    }
+    if edges.len() > depth {
+        too_deep.insert((other, relation));
         return;
     }
     let kept = best
