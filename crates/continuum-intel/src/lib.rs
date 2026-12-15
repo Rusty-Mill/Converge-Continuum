@@ -83,6 +83,18 @@ impl Budget {
             false => Err(IntelError::InvalidBudget),
         }
     }
+    /// Maximum explanation path length.
+    pub fn depth(self) -> usize {
+        self.depth
+    }
+    /// Maximum nodes one traversal may visit.
+    pub fn nodes(self) -> usize {
+        self.nodes
+    }
+    /// Maximum items per page.
+    pub fn page(self) -> usize {
+        self.page
+    }
     fn limits(self) -> TraversalLimits {
         TraversalLimits {
             max_depth: self.depth,
@@ -127,13 +139,43 @@ pub enum Item {
     Evidence(Evidence),
 }
 
-/// Where to resume a query. Opaque; valid only for its snapshot.
+/// Where to resume a query; valid only for its snapshot.
+///
+/// Its parts are public so a transport can carry it as text. A rebuilt cursor
+/// grants nothing: `resume` checks its snapshot and the caller's scope again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
     snapshot: Snapshot,
     request: Request,
     budget: Budget,
     offset: usize,
+}
+impl Cursor {
+    /// Rebuild a cursor a transport carried.
+    pub fn new(snapshot: Snapshot, request: Request, budget: Budget, offset: usize) -> Self {
+        Self {
+            snapshot,
+            request,
+            budget,
+            offset,
+        }
+    }
+    /// The snapshot the cursor was issued for.
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot
+    }
+    /// The query being paged.
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+    /// The budget of the query being paged.
+    pub fn budget(&self) -> Budget {
+        self.budget
+    }
+    /// Index of the first item of the next page.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
 }
 
 /// One page of an answer.
@@ -195,6 +237,25 @@ impl<'a> Intelligence<'a> {
             return Err(IntelError::StaleCursor);
         }
         self.page(scope, cursor.clone())
+    }
+
+    /// The facts asserting `edge` that the scope may see: the provenance of one
+    /// explanation step, unpaged (an edge has few origins).
+    pub fn evidence(&self, scope: &Scope, edge: &Edge) -> Result<Vec<Evidence>, IntelError> {
+        if !scope.allows(&self.closure.target().repository) {
+            return Err(IntelError::Unauthorized);
+        }
+        Ok(self
+            .graph
+            .origins(edge)
+            .into_iter()
+            .filter(|o| o.at.is_none_or(|n| self.node_visible(scope, n)))
+            .map(|o| Evidence {
+                fact: o.fact.clone(),
+                basis: o.basis,
+                at: o.at.cloned(),
+            })
+            .collect())
     }
 
     fn page(&self, scope: &Scope, cursor: Cursor) -> Result<Answer, IntelError> {

@@ -61,6 +61,41 @@ A cursor keeps its request, budget and offset and is bound to its snapshot:
 caller restarts the query. Each page recomputes the answer over the immutable
 snapshot, which keeps cursors stateless at the cost of repeating bounded work.
 
+## MCP adapter
+
+`crates/continuum-intel-mcp` serves the API as MCP tools on Rusty Mill's
+`rusty_mcp_server` (a git dependency pinned to one `rusty_mill` commit; it and
+its seven first-party crates bring no serde and no async runtime). `server(Host)`
+builds the server over a `Host` (graph, closure, snapshot, scope); serve it with
+`rusty_mcp_server::serve_stdio`. There is no binary yet: no persisted graph to
+load exists until projection is wired (#985).
+
+| Tool | Request | Arguments |
+| --- | --- | --- |
+| `change_impact` | `Impact` | `change`, `depth`, `nodes`, `page` or `cursor` |
+| `related_changes` | `Related` | `change`, `depth`, `nodes`, `page` or `cursor` |
+| `change_dependencies` | `Dependencies` | `change`, `page` or `cursor` (limits accepted, unused) |
+| `integration_order` | `Order` | `page` or `cursor` |
+
+All tools are annotated read-only, idempotent and closed-world. Omitted limits
+default to depth 8, nodes 1024, page 50. Ids are canonical text
+(`cc-change:v1:sha256:<hex>`, graph node and fact keys as in `graph-v1.md`).
+`structuredContent` holds `snapshot`, `closure`, `revision`, `total`, `partial`,
+`withheld`, `next`, `items` and `unknowns`; the text content is the same JSON.
+
+Provenance is inline: every explanation step carries `evidence`, the facts
+asserting its edge with basis and revision (`Intelligence::evidence`, scoped like
+everything else). `Provenance(edge)` stays in the typed API only, since an agent
+would need graph node identities it cannot yet parse.
+
+`next` is a text cursor `c1.<snapshot>.<tool>.<depth>.<nodes>.<page>.<offset>[.<change>]`.
+It is not a capability: a forged or edited cursor is re-validated, is refused for
+another tool, and is `stale_cursor` for another snapshot. A cursor is used alone.
+
+Failures are tool results with `isError` and `structuredContent.error`, one of
+`invalid_arguments`, `unauthorized`, `stale_cursor`, `invalid_budget` or
+`query_refused`, so an agent can read and react to them.
+
 ## Errors
 
 `Unauthorized`, `InvalidBudget`, `StaleCursor`, or `Query(QueryError)` passed
