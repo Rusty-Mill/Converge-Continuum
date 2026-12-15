@@ -98,6 +98,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-intel"
+version = "0.1.0"
+dependencies = [
+ "continuum-closure",
+ "continuum-conflict",
+ "continuum-git",
+ "continuum-graph",
+ "continuum-impact",
+ "continuum-kernel",
+ "continuum-store",
+]
+
+[[package]]
+name = "continuum-intel-mcp"
+version = "0.1.0"
+dependencies = [
+ "continuum-closure",
+ "continuum-conflict",
+ "continuum-deps",
+ "continuum-git",
+ "continuum-graph",
+ "continuum-impact",
+ "continuum-intel",
+ "continuum-kernel",
+ "continuum-store",
+ "rusty_mcp_server",
+]
+
+[[package]]
 name = "continuum-kernel"
 version = "0.1.0"
 dependencies = [
@@ -185,6 +214,60 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "rusty_base64"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+
+[[package]]
+name = "rusty_json"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+
+[[package]]
+name = "rusty_libc"
+version = "0.0.1"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+
+[[package]]
+name = "rusty_mcp_proto"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+dependencies = [
+ "rusty_json",
+]
+
+[[package]]
+name = "rusty_mcp_server"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+dependencies = [
+ "rusty_base64",
+ "rusty_json",
+ "rusty_mcp_proto",
+ "rusty_rand",
+ "rusty_rsa",
+ "rusty_time",
+]
+
+[[package]]
+name = "rusty_rand"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+dependencies = [
+ "rusty_libc",
+]
+
+[[package]]
+name = "rusty_rsa"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+
+[[package]]
+name = "rusty_time"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
 
 [[package]]
 name = "serde"
