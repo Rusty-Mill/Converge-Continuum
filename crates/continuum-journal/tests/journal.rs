@@ -70,7 +70,7 @@ fn one(key: &str, stream: &str, expected: ExpectedVersion) -> Command {
 }
 
 /// Sample projection: per-stream payload history plus the cursor applied.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct History {
     streams: BTreeMap<String, Vec<(u64, u64, Vec<u8>)>>,
 }
@@ -569,6 +569,38 @@ fn replay_refuses_a_cursor_from_another_history() {
         failing,
         Err(ReplayError::Apply("projection failed"))
     ));
+}
+
+#[test]
+fn concurrent_replays_on_one_journal_agree() {
+    let dir = Dir::new("concurrent");
+    let mut j = open(&dir.root());
+    for i in 0..50 {
+        let payload = vec![i as u8; 200 + i];
+        let c = cmd(
+            &format!("k{i}"),
+            "s",
+            ExpectedVersion::Any,
+            vec![event("e", &payload, vec![])],
+        );
+        j.append(c).expect("append");
+    }
+    let (expected, head) = rebuild(&j);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        assert_eq!(rebuild(&j), (expected.clone(), head));
+                        j.verify().expect("verify");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("reader thread");
+        }
+    });
 }
 
 #[test]

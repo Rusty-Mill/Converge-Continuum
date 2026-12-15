@@ -250,9 +250,8 @@ impl Journal {
     ) -> Result<Cursor, ReplayError<E>> {
         let start = self.resume_index(after)?;
         let mut cursor = after;
-        let mut reader = &self.file;
         for entry in &self.index[start..] {
-            let commit = read_frame(&mut reader, &self.path(), entry, &cursor.digest)?;
+            let commit = read_frame(&self.file, &self.path(), entry, &cursor.digest)?;
             for event in commit.events() {
                 apply(&event).map_err(ReplayError::Apply)?;
             }
@@ -535,7 +534,7 @@ fn rest_is_zero(reader: &mut impl Read, path: &Path) -> Result<bool, JournalErro
 }
 
 fn read_frame(
-    reader: &mut &File,
+    file: &File,
     path: &Path,
     entry: &Entry,
     prev: &Digest,
@@ -546,10 +545,8 @@ fn read_frame(
     };
     let mut header = [0u8; HEADER];
     let mut rest = vec![0u8; entry.body_len + TRAILER];
-    reader
-        .seek(SeekFrom::Start(entry.offset))
-        .and_then(|_| reader.read_exact(&mut header))
-        .and_then(|()| reader.read_exact(&mut rest))
+    read_exact_at(file, &mut header, entry.offset)
+        .and_then(|()| read_exact_at(file, &mut rest, entry.offset + HEADER as u64))
         .map_err(io_err("read journal", path))?;
     if codec::parse_header(header) != Some(entry.body_len as u32) {
         return Err(corrupt(Corruption::HeaderMismatch));
@@ -567,6 +564,35 @@ fn read_frame(
         }));
     }
     Ok(commit)
+}
+
+/// Positional read: never moves the shared file cursor, so concurrent replays
+/// on one `Journal` cannot interleave each other's seeks.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(_: &File, _: &mut [u8], _: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn objects(root: &Path) -> PathBuf {

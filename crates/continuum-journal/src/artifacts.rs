@@ -70,17 +70,17 @@ impl ArtifactStore {
         let id = ArtifactId::of(bytes);
         let path = self.path(&id);
         let fanout = path.parent().unwrap_or(&self.objects);
-        if !fanout.exists() {
-            fs::create_dir_all(fanout).map_err(io_err("create artifact directory", fanout))?;
-            sync_dir(&self.objects)?;
-        }
-        match self.staging.publish(&path, bytes)? {
-            Linked::Created => Ok((id, Stored::Created)),
+        fs::create_dir_all(fanout).map_err(io_err("create artifact directory", fanout))?;
+        let stored = match self.staging.publish(&path, bytes)? {
+            Linked::Created => Stored::Created,
             Linked::Exists => {
                 self.require(&id)?;
-                Ok((id, Stored::AlreadyPresent))
+                Stored::AlreadyPresent
             }
-        }
+        };
+        // Always: another put may have created the fanout and not synced it yet.
+        sync_dir(&self.objects)?;
+        Ok((id, stored))
     }
 
     /// Read and verify an artifact; `None` when it was never stored.
