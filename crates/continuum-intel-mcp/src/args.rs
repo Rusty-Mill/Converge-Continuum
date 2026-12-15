@@ -36,6 +36,10 @@ impl ToolKind {
     pub fn takes_change(self) -> bool {
         self != Self::Order
     }
+    /// Graph tools walk, so they take traversal limits; closure tools do not.
+    pub fn takes_limits(self) -> bool {
+        matches!(self, Self::Impact | Self::Related)
+    }
     fn request(self, change: Option<ChangeId>) -> Option<Request> {
         match (self, change) {
             (Self::Order, None) => Some(Request::Order),
@@ -54,12 +58,25 @@ pub enum Call {
     Resume(Cursor),
 }
 
-/// Why a call's arguments were refused.
+/// Why a call's arguments were refused, with its stable error code.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Invalid(pub String);
+pub struct Invalid {
+    pub code: &'static str,
+    pub message: String,
+}
 
 fn invalid(message: impl Into<String>) -> Invalid {
-    Invalid(message.into())
+    Invalid {
+        code: "invalid_arguments",
+        message: message.into(),
+    }
+}
+
+fn budget(depth: usize, nodes: usize, page: usize) -> Result<Budget, Invalid> {
+    Budget::new(depth, nodes, page).map_err(|e| Invalid {
+        code: "invalid_budget",
+        message: e.to_string(),
+    })
 }
 
 /// Parse the arguments of `tool`. A `cursor` stands alone: it already carries
@@ -70,9 +87,10 @@ pub fn parse(tool: ToolKind, arguments: Option<&Value>) -> Result<Call, Invalid>
     let map = arguments
         .as_object()
         .ok_or_else(|| invalid("arguments must be an object"))?;
-    let allowed: &[&str] = match tool.takes_change() {
-        true => &["change", "cursor", "depth", "nodes", "page"],
-        false => &["cursor", "page"],
+    let allowed: &[&str] = match (tool.takes_change(), tool.takes_limits()) {
+        (true, true) => &["change", "cursor", "depth", "nodes", "page"],
+        (true, false) => &["change", "cursor", "page"],
+        (false, _) => &["cursor", "page"],
     };
     if let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(invalid(format!("unknown argument `{key}`")));
@@ -99,7 +117,7 @@ pub fn parse(tool: ToolKind, arguments: Option<&Value>) -> Result<Call, Invalid>
     let depth = limit(arguments, "depth", DEFAULT_DEPTH)?;
     let nodes = limit(arguments, "nodes", DEFAULT_NODES)?;
     let page = limit(arguments, "page", DEFAULT_PAGE)?;
-    let budget = Budget::new(depth, nodes, page).map_err(|e| invalid(e.to_string()))?;
+    let budget = budget(depth, nodes, page)?;
     let request = tool
         .request(change)
         .ok_or_else(|| invalid("arguments do not fit the tool"))?;
@@ -174,7 +192,7 @@ fn request_change(request: &Request) -> Option<&ChangeId> {
 
 fn decode_cursor(tool: ToolKind, text: &str) -> Result<Cursor, Invalid> {
     let bad = || invalid("malformed cursor");
-    let parts: Vec<&str> = text.splitn(8, '.').collect();
+    let parts: Vec<&str> = text.split('.').collect();
     let [
         version,
         snapshot,
@@ -196,8 +214,7 @@ fn decode_cursor(tool: ToolKind, text: &str) -> Result<Cursor, Invalid> {
     }
     let size = |p: &str| p.parse::<usize>().map_err(|_| bad());
     let snapshot = Snapshot(snapshot.parse::<u64>().map_err(|_| bad())?);
-    let budget =
-        Budget::new(size(depth)?, size(nodes)?, size(page)?).map_err(|e| invalid(e.to_string()))?;
+    let budget = budget(size(depth)?, size(nodes)?, size(page)?)?;
     let change = match change {
         [] => None,
         [one] => Some(parse_change(one)?),

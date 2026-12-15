@@ -17,6 +17,7 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 const MILL: &str = "repo:mill";
+const OTHER: &str = "repo:other";
 
 #[derive(Default)]
 struct Memory(Mutex<BTreeMap<ChangeId, PublishedChange>>);
@@ -103,11 +104,22 @@ fn host(scope: &[&str], snapshot: u64) -> (Host, PublishedChange, PublishedChang
             basis: Basis::Observed,
         })
         .to_vec();
-    let observation = Observation::new(key("cargo"), core, key(MILL), commit(0x11), owns);
+    let observation = Observation::new(key("cargo"), core.clone(), key(MILL), commit(0x11), owns);
+    // `other:ext` uses `core`: reachable from `a`, but in another repository.
+    let ext = NodeId::Component {
+        repository: key(OTHER),
+        name: key("ext"),
+    };
+    let uses = ObservedEdge {
+        edge: Edge::new(ext.clone(), EdgeKind::UsesComponent, core.clone()).expect("edge"),
+        basis: Basis::Observed,
+    };
+    let foreign = Observation::new(key("cargo"), ext, key(OTHER), commit(0x33), vec![uses]);
     let graph = Graph::rebuild([
         Fact::Change(a.clone()),
         Fact::Change(b.clone()),
         Fact::Observation(observation.expect("observation")),
+        Fact::Observation(foreign.expect("observation")),
     ]);
     let host = Host {
         graph,
@@ -340,7 +352,7 @@ fn refusals_are_readable_tool_errors() {
     let expected = [
         "invalid_arguments",
         "invalid_arguments",
-        "invalid_arguments",
+        "invalid_budget",
         "invalid_arguments",
         "stale_cursor",
         "invalid_arguments",
@@ -352,4 +364,139 @@ fn refusals_are_readable_tool_errors() {
     let (value, failed) = structured(&refused, 2);
     assert!(failed);
     assert_eq!(str_of(&value, "error"), "unauthorized");
+}
+
+fn items_of(value: &Value) -> Vec<Value> {
+    value
+        .get("items")
+        .and_then(Value::as_array)
+        .expect("items")
+        .clone()
+}
+
+#[test]
+fn other_repository_items_are_withheld_and_flagged() {
+    let (open_host, a, _) = host(&[MILL, OTHER], 1);
+    let id = Value::from(a.id().to_string());
+    let request = call("change_impact", args(&[("change", id)]));
+    let open = session(open_host, std::slice::from_ref(&request));
+    let (open, _) = structured(&open, 2);
+    let ext = format!("component:\"{OTHER}\":\"ext\"");
+    let names = |v: &Value| -> Vec<String> {
+        items_of(v)
+            .iter()
+            .map(|i| str_of(i, "node").to_owned())
+            .collect()
+    };
+    assert!(names(&open).contains(&ext));
+    assert_eq!(open.get("withheld").and_then(Value::as_bool), Some(false));
+
+    let (narrow_host, _, _) = host(&[MILL], 1);
+    let narrow = session(narrow_host, &[request]);
+    let (narrow, _) = structured(&narrow, 2);
+    assert!(!names(&narrow).contains(&ext));
+    assert!(!narrow.to_json_string().contains("repo:other"));
+    assert_eq!(narrow.get("withheld").and_then(Value::as_bool), Some(true));
+    assert_eq!(narrow.get("partial").and_then(Value::as_bool), Some(true));
+}
+
+#[test]
+fn related_and_dependencies_answer() {
+    let (h, a, b) = host(&[MILL], 1);
+    let replies = session(
+        h,
+        &[
+            call(
+                "related_changes",
+                args(&[("change", Value::from(a.id().to_string()))]),
+            ),
+            call(
+                "change_dependencies",
+                args(&[("change", Value::from(b.id().to_string()))]),
+            ),
+        ],
+    );
+    let (related, failed) = structured(&replies, 2);
+    assert!(!failed);
+    let related = items_of(&related);
+    let first = related.first().expect("b is related to a");
+    assert_eq!(str_of(first, "change"), format!("change:{}", b.id()));
+    let (deps, failed) = structured(&replies, 3);
+    assert!(!failed);
+    let upstream: Vec<String> = items_of(&deps)
+        .iter()
+        .map(|i| str_of(i, "change").to_owned())
+        .collect();
+    assert_eq!(upstream, [a.id().to_string()]);
+}
+
+#[test]
+fn untrusted_numbers_and_cursors_are_refused() {
+    let (first_host, a, _) = host(&[MILL], 1);
+    let id = Value::from(a.id().to_string());
+    let first = session(
+        first_host,
+        &[call(
+            "change_impact",
+            args(&[("change", id.clone()), ("page", Value::from(1u64))]),
+        )],
+    );
+    let (page, _) = structured(&first, 2);
+    let cursor = str_of(&page, "next").to_owned();
+    let over_cap = cursor.replacen(".8.1024.1.", ".8.1024.9999.", 1);
+    let far = cursor.replacen(".8.1024.1.1.", ".8.1024.1.99999.", 1);
+    let extra = format!("{cursor}.x");
+
+    let (h, _, _) = host(&[MILL], 1);
+    let cases = [
+        call(
+            "change_impact",
+            args(&[("change", id.clone()), ("page", Value::from(-1i64))]),
+        ),
+        call(
+            "change_impact",
+            args(&[("change", id.clone()), ("depth", Value::from(1.5f64))]),
+        ),
+        call(
+            "change_impact",
+            args(&[("change", id.clone()), ("nodes", Value::from(u64::MAX))]),
+        ),
+        call(
+            "change_dependencies",
+            args(&[("change", id), ("depth", Value::from(1u64))]),
+        ),
+        call(
+            "change_impact",
+            args(&[("cursor", Value::from(over_cap.as_str()))]),
+        ),
+        call(
+            "change_impact",
+            args(&[("cursor", Value::from(extra.as_str()))]),
+        ),
+        call(
+            "change_impact",
+            args(&[("cursor", Value::from(far.as_str()))]),
+        ),
+    ];
+    let replies = session(h, &cases);
+    let outcome = |n: u64| {
+        let (value, failed) = structured(&replies, n);
+        match failed {
+            true => str_of(&value, "error").to_owned(),
+            false => format!("ok:{}", items_of(&value).len()),
+        }
+    };
+    let got: Vec<String> = (2..2 + cases.len() as u64).map(outcome).collect();
+    assert_eq!(
+        got,
+        [
+            "invalid_arguments",
+            "invalid_arguments",
+            "invalid_budget",
+            "invalid_arguments",
+            "invalid_budget",
+            "invalid_arguments",
+            "ok:0",
+        ]
+    );
 }

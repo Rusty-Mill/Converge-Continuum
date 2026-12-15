@@ -21,9 +21,13 @@ use std::sync::Arc;
 /// What one served connection reads: an immutable snapshot and the caller's scope,
 /// decided by whoever launched the server (authentication is the host's job).
 pub struct Host {
+    /// The graph projection queried.
     pub graph: Graph,
+    /// The closure the graph is read against.
     pub closure: Closure,
+    /// The generation cursors are bound to.
     pub snapshot: Snapshot,
+    /// The repositories this connection's caller may read.
     pub scope: Scope,
 }
 
@@ -51,7 +55,7 @@ fn run(host: &Host, kind: ToolKind, call: &CallToolParams) -> CallToolResult {
     let answer = match args::parse(kind, call.arguments.as_ref()) {
         Ok(Call::Query(request, budget)) => intel.query(&host.scope, request, budget),
         Ok(Call::Resume(cursor)) => intel.resume(&host.scope, &cursor),
-        Err(invalid) => return failure("invalid_arguments", &invalid.0),
+        Err(invalid) => return failure(invalid.code, &invalid.message),
     };
     let encoded = answer.and_then(|a| encode::answer(&intel, &host.scope, kind, &a));
     match encoded {

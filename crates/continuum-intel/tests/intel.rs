@@ -52,9 +52,18 @@ fn edge(from: NodeId, kind: EdgeKind, to: NodeId) -> Edge {
 }
 
 fn change(blob: u8, paths: &[&str], dependencies: Vec<Dependency>) -> PublishedChange {
+    change_in(MILL, blob, paths, dependencies)
+}
+
+fn change_in(
+    repository: &str,
+    blob: u8,
+    paths: &[&str],
+    dependencies: Vec<Dependency>,
+) -> PublishedChange {
     WorkingChange {
         base: GitBase {
-            repository: MILL.into(),
+            repository: repository.into(),
             revision: commit(0x11),
             tree: commit(0x22),
         },
@@ -289,7 +298,7 @@ fn out_of_scope_nodes_and_paths_are_withheld() {
     assert!(interface_nodes(&open).contains(&ext));
     assert!(interface_nodes(&open).contains(&app));
     assert!(!open.partial);
-    assert_eq!(open.withheld, 0);
+    assert!(!open.withheld);
 
     let narrow = intel
         .query(&mill(), request, budget(MAX_PAGE))
@@ -302,7 +311,7 @@ fn out_of_scope_nodes_and_paths_are_withheld() {
     );
     assert!(nodes.contains(&component(MILL, "core")));
     assert!(narrow.partial);
-    assert_eq!(narrow.withheld, 2);
+    assert!(narrow.withheld);
     assert_eq!(narrow.total, open.total - 2);
 }
 
@@ -315,7 +324,7 @@ fn budget_truncation_marks_the_answer_partial() {
         .query(&both(), Request::Impact(f.a.id().clone()), tight)
         .expect("impact");
     assert!(answer.partial);
-    assert_eq!(answer.withheld, 0);
+    assert!(!answer.withheld);
 }
 
 #[test]
@@ -371,7 +380,7 @@ fn provenance_names_facts_with_basis_and_revision() {
         .query(&mill(), Request::Provenance(uses), budget(8))
         .expect("provenance");
     assert!(hidden.items.is_empty());
-    assert_eq!(hidden.withheld, 1);
+    assert!(hidden.withheld);
 }
 
 #[test]
@@ -384,4 +393,159 @@ fn query_errors_pass_through() {
         answer,
         Err(IntelError::Query(QueryError::NotAMember(stranger)))
     );
+}
+
+fn test_node(name: &str) -> NodeId {
+    NodeId::Test(key(name))
+}
+
+#[test]
+fn steps_rest_only_on_visible_origins() {
+    let mut f = fixture();
+    // A test observed at another repository's revision covers a mill file.
+    let covers = edge(test_node("t1"), EdgeKind::Covers, file("src/a.rs"));
+    f.graph
+        .apply(&observe(OTHER, test_node("t1"), 0x44, vec![covers]));
+    let intel = Intelligence::new(&f.graph, &f.closure, Snapshot(1));
+    let request = Request::Impact(f.a.id().clone());
+
+    let open = intel
+        .query(&both(), request.clone(), budget(MAX_PAGE))
+        .expect("open");
+    assert!(interface_nodes(&open).contains(&test_node("t1")));
+    let uncovered = Unknown::Uncovered(file("src/a.rs"));
+    assert!(!open.unknowns.contains(&uncovered));
+
+    let narrow = intel
+        .query(&mill(), request, budget(MAX_PAGE))
+        .expect("narrow");
+    assert!(!interface_nodes(&narrow).contains(&test_node("t1")));
+    assert!(narrow.withheld && narrow.partial);
+    assert!(
+        narrow.unknowns.contains(&uncovered),
+        "coverage seen only out of scope is a gap"
+    );
+    let text = format!("{narrow:?}");
+    assert!(!text.contains("other"), "no other-repository data: {text}");
+}
+
+#[test]
+fn provenance_of_an_edge_touching_another_repository_is_withheld() {
+    let mut f = fixture();
+    let covers = edge(test_node("t2"), EdgeKind::Covers, component(OTHER, "ext"));
+    f.graph
+        .apply(&observe(MILL, test_node("t2"), 0x11, vec![covers.clone()]));
+    let intel = Intelligence::new(&f.graph, &f.closure, Snapshot(1));
+    let answer = intel
+        .query(&mill(), Request::Provenance(covers.clone()), budget(8))
+        .expect("provenance");
+    assert!(answer.items.is_empty());
+    assert!(answer.withheld);
+    let steps = intel.evidence(&mill(), &covers).expect("evidence");
+    assert!(steps.evidence.is_empty());
+    let open = intel.evidence(&both(), &covers).expect("evidence");
+    assert_eq!(open.evidence.len(), 1);
+    assert!(!open.truncated);
+}
+
+#[test]
+fn an_out_of_scope_change_reads_as_unknown() {
+    let mut f = fixture();
+    let foreign = change_in(OTHER, 9, &["lib.rs"], vec![]);
+    f.graph.apply(&Fact::Change(foreign.clone()));
+    let intel = Intelligence::new(&f.graph, &f.closure, Snapshot(1));
+    let stranger = ChangeId::from_parts(1, 1, [0xee; 32]).expect("id");
+    for request in [Request::Impact, Request::Related] {
+        let hidden = intel
+            .query(&mill(), request(foreign.id().clone()), budget(8))
+            .expect("hidden");
+        let unknown = intel
+            .query(&mill(), request(stranger.clone()), budget(8))
+            .expect("unknown");
+        assert_eq!(hidden.items, unknown.items);
+        assert_eq!(
+            (hidden.partial, hidden.withheld),
+            (unknown.partial, unknown.withheld)
+        );
+        assert_eq!(
+            hidden.unknowns,
+            vec![Unknown::NotInGraph(foreign.id().clone())]
+        );
+        assert_eq!(
+            unknown.unknowns,
+            vec![Unknown::NotInGraph(stranger.clone())]
+        );
+    }
+    let visible = intel.query(&both(), Request::Impact(foreign.id().clone()), budget(8));
+    assert_eq!(
+        visible,
+        Err(IntelError::Query(QueryError::RepositoryMismatch))
+    );
+}
+
+#[test]
+fn deferred_storage_elsewhere_is_withheld() {
+    let foreign = change_in(OTHER, 9, &["lib.rs"], vec![]);
+    let optional = Dependency {
+        change: foreign.id().clone(),
+        kind: DependencyKind::Optional,
+    };
+    let member = change(3, &["src/e.rs"], vec![optional]);
+    let store = Memory::default();
+    store.publish(&member).expect("store");
+    store.publish(&foreign).expect("store");
+    let target = Target {
+        repository: MILL.into(),
+        revision: commit(0x11),
+    };
+    let closure = resolve(&store, &target, &[member.id().clone()]).expect("closure");
+    let graph = Graph::rebuild([Fact::Change(member.clone()), Fact::Change(foreign.clone())]);
+    let intel = Intelligence::new(&graph, &closure, Snapshot(1));
+    let request = Request::Dependencies(member.id().clone());
+    let narrow = intel
+        .query(&mill(), request.clone(), budget(8))
+        .expect("narrow");
+    assert!(narrow.items.is_empty());
+    assert!(narrow.withheld);
+    let open = intel.query(&both(), request, budget(8)).expect("open");
+    assert!(matches!(open.items.as_slice(), [Item::Deferred(_)]));
+    // Without the graph naming its repository, storage elsewhere stays hidden.
+    let bare = Graph::rebuild([Fact::Change(member.clone())]);
+    let intel = Intelligence::new(&bare, &closure, Snapshot(1));
+    let blind = intel
+        .query(
+            &both(),
+            Request::Dependencies(member.id().clone()),
+            budget(8),
+        )
+        .expect("blind");
+    assert!(blind.items.is_empty() && blind.withheld);
+}
+
+#[test]
+fn related_reasons_through_another_repository_are_withheld() {
+    let mut f = fixture();
+    let sharer = change(5, &["src/z.rs"], vec![]);
+    f.graph.apply(&Fact::Change(sharer.clone()));
+    // Only an observation made at another repository's revision says `core` owns z.rs.
+    let owns = edge(component(MILL, "core"), EdgeKind::Owns, file("src/z.rs"));
+    f.graph
+        .apply(&observe(OTHER, test_node("scan"), 0x44, vec![owns]));
+    let intel = Intelligence::new(&f.graph, &f.closure, Snapshot(1));
+    let related = |scope: &Scope| -> Vec<NodeId> {
+        let answer = intel
+            .query(scope, Request::Related(f.a.id().clone()), budget(MAX_PAGE))
+            .expect("related");
+        answer
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Related(r) => Some(r.change.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let sharer = NodeId::Change(sharer.id().clone());
+    assert!(related(&both()).contains(&sharer));
+    assert!(!related(&mill()).contains(&sharer));
 }

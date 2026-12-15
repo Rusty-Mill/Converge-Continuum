@@ -7,12 +7,15 @@
 //! `docs/intel-api-v1.md`.
 #![forbid(unsafe_code)]
 
+mod view;
+
 use continuum_closure::{Closure, ClosureId, Deferred};
-use continuum_graph::{Basis, Edge, EdgeKind, FactKey, Graph, NodeId, TraversalLimits};
-use continuum_impact::{Finding, OrderStep, Overlap, QueryError, Related, Step, Unknown};
+use continuum_graph::{Basis, Edge, FactKey, Graph, NodeId, TraversalLimits};
+use continuum_impact::{Finding, OrderStep, Overlap, QueryError, Related, Unknown};
 use continuum_kernel::ChangeId;
 use std::collections::BTreeSet;
 use std::fmt;
+use view::View;
 
 /// Hard cap on explanation path length.
 pub const MAX_DEPTH: usize = 16;
@@ -20,6 +23,8 @@ pub const MAX_DEPTH: usize = 16;
 pub const MAX_NODES: usize = 4096;
 /// Hard cap on items per page.
 pub const MAX_PAGE: usize = 256;
+/// Hard cap on evidence entries returned for one explanation step.
+pub const MAX_EVIDENCE: usize = 16;
 
 /// Failures. None of them changes anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,9 +115,13 @@ pub struct Snapshot(pub u64);
 /// A read-only question.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    /// Interfaces a change reaches and changes depending on it (graph).
     Impact(ChangeId),
+    /// Changes related to a change, with shortest reasons (graph).
     Related(ChangeId),
+    /// Closure members a change depends on, and deferred optionals (closure).
     Dependencies(ChangeId),
+    /// The candidate integration order of the closure.
     Order,
     /// Which facts assert this edge, with basis and revision.
     Provenance(Edge),
@@ -121,27 +130,47 @@ pub enum Request {
 /// One fact supporting an edge, owned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Evidence {
+    /// The fact asserting the edge.
     pub fact: FactKey,
+    /// How firmly it asserts it.
     pub basis: Basis,
+    /// The revision it speaks for; `None` for supersession records.
     pub at: Option<NodeId>,
+}
+
+/// The visible evidence for one explanation step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepEvidence {
+    /// At most [`MAX_EVIDENCE`] entries, in fact order.
+    pub evidence: Vec<Evidence>,
+    /// More visible evidence exists than was returned.
+    pub truncated: bool,
 }
 
 /// One answer item. Graph items carry their explanation paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
+    /// A file, symbol, component or test an impact query reached.
     Interface(Finding),
+    /// A change declaring a (transitive) dependency on the queried change.
     Dependent(Finding),
+    /// A related change with its reasons.
     Related(Related),
+    /// A closure member the queried change depends on.
     Upstream(ChangeId),
+    /// An optional dependency left out of the closure.
     Deferred(Deferred),
+    /// One position of the candidate integration order.
     Step(OrderStep),
+    /// Two members modifying the same paths: a hint, not a conflict verdict.
     Overlap(Overlap),
+    /// One fact supporting the queried edge.
     Evidence(Evidence),
 }
 
 /// Where to resume a query; valid only for its snapshot.
 ///
-/// Its parts are public so a transport can carry it as text. A rebuilt cursor
+/// Its parts are readable and it can be rebuilt, so a transport can carry it as text. A rebuilt cursor
 /// grants nothing: `resume` checks its snapshot and the caller's scope again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
@@ -181,18 +210,24 @@ impl Cursor {
 /// One page of an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
+    /// The snapshot answered from.
     pub snapshot: Snapshot,
+    /// The closure the answer is read against.
     pub closure: ClosureId,
     /// The exact target revision every freshness value is relative to.
     pub revision: NodeId,
+    /// This page's items, in the order of the whole answer.
     pub items: Vec<Item>,
     /// Items in the whole answer, across pages.
     pub total: usize,
+    /// Where the next page starts; `None` on the last page.
     pub next: Option<Cursor>,
     /// A budget limit hid results, or items outside the caller's scope were withheld.
     pub partial: bool,
-    /// Items and unknowns withheld because they name a repository outside the scope.
-    pub withheld: usize,
+    /// Something was withheld because it names, or rests only on, a repository
+    /// outside the scope. A flag, not a count, so hidden data is not measured.
+    pub withheld: bool,
+    /// What could not be determined, repeated on every page.
     pub unknowns: Vec<Unknown>,
 }
 
@@ -240,41 +275,59 @@ impl<'a> Intelligence<'a> {
     }
 
     /// The facts asserting `edge` that the scope may see: the provenance of one
-    /// explanation step, unpaged (an edge has few origins).
-    pub fn evidence(&self, scope: &Scope, edge: &Edge) -> Result<Vec<Evidence>, IntelError> {
+    /// explanation step. Empty when either endpoint is outside the scope.
+    pub fn evidence(&self, scope: &Scope, edge: &Edge) -> Result<StepEvidence, IntelError> {
+        let at = self.revision()?;
         if !scope.allows(&self.closure.target().repository) {
             return Err(IntelError::Unauthorized);
         }
-        Ok(self
-            .graph
-            .origins(edge)
-            .into_iter()
-            .filter(|o| o.at.is_none_or(|n| self.node_visible(scope, n)))
-            .map(|o| Evidence {
-                fact: o.fact.clone(),
-                basis: o.basis,
-                at: o.at.cloned(),
-            })
-            .collect())
+        let mut evidence = self.view(scope, &at).evidence(edge);
+        let truncated = evidence.len() > MAX_EVIDENCE;
+        evidence.truncate(MAX_EVIDENCE);
+        Ok(StepEvidence {
+            evidence,
+            truncated,
+        })
+    }
+
+    fn view<'v>(&'v self, scope: &'v Scope, at: &'v NodeId) -> View<'v> {
+        View {
+            graph: self.graph,
+            scope,
+            at,
+        }
+    }
+
+    fn revision(&self) -> Result<NodeId, IntelError> {
+        let target = self.closure.target();
+        let repository = continuum_graph::Key::new(target.repository.clone())
+            .map_err(|_| QueryError::InvalidTarget)?;
+        Ok(NodeId::Revision {
+            repository,
+            commit: target.revision.clone(),
+        })
     }
 
     fn page(&self, scope: &Scope, cursor: Cursor) -> Result<Answer, IntelError> {
-        let target = self.closure.target();
-        if !scope.allows(&target.repository) {
+        if !scope.allows(&self.closure.target().repository) {
             return Err(IntelError::Unauthorized);
         }
-        let full = self.answer(&cursor.request, cursor.budget)?;
-        let (items, withheld): (Vec<Item>, Vec<Item>) = full
+        let revision = self.revision()?;
+        let view = self.view(scope, &revision);
+        let full = self.answer(&view, &cursor.request, cursor.budget)?;
+        let shown = full.items.len();
+        let items: Vec<Item> = full
             .items
             .into_iter()
-            .partition(|item| self.visible(scope, item));
+            .filter_map(|i| view.item(i))
+            .collect();
         let unknowns: Vec<Unknown> = full
             .unknowns
             .iter()
-            .filter(|u| self.unknown_visible(scope, u))
+            .filter(|u| view.unknown(u))
             .cloned()
             .collect();
-        let hidden = withheld.len() + (full.unknowns.len() - unknowns.len());
+        let withheld = full.hidden || items.len() < shown || unknowns.len() < full.unknowns.len();
         let total = items.len();
         let end = cursor.offset.saturating_add(cursor.budget.page).min(total);
         let next = (end < total).then(|| Cursor {
@@ -284,34 +337,36 @@ impl<'a> Intelligence<'a> {
         Ok(Answer {
             snapshot: self.snapshot,
             closure: self.closure.id().clone(),
-            revision: full.revision,
             items: items
                 .into_iter()
                 .skip(cursor.offset)
                 .take(cursor.budget.page)
                 .collect(),
+            revision,
             total,
             next,
-            partial: full.truncated || hidden > 0,
-            withheld: hidden,
+            partial: full.truncated || withheld,
+            withheld,
             unknowns,
         })
     }
 
-    fn answer(&self, request: &Request, budget: Budget) -> Result<Full, IntelError> {
+    fn answer(
+        &self,
+        view: &View<'_>,
+        request: &Request,
+        budget: Budget,
+    ) -> Result<Full, IntelError> {
         let target = self.closure.target();
-        let revision = NodeId::Revision {
-            repository: continuum_graph::Key::new(target.repository.clone())
-                .map_err(|_| QueryError::InvalidTarget)?,
-            commit: target.revision.clone(),
-        };
-        let mut full = Full {
-            revision,
-            items: vec![],
-            truncated: false,
-            unknowns: vec![],
-        };
+        let mut full = Full::default();
         match request {
+            Request::Impact(change) | Request::Related(change)
+                if !view.node(&NodeId::Change(change.clone())) =>
+            {
+                // A change stored for a repository outside the scope reads exactly
+                // like one the graph does not hold.
+                full.unknowns.push(Unknown::NotInGraph(change.clone()));
+            }
             Request::Impact(change) => {
                 let out = continuum_impact::impact(self.graph, target, change, budget.limits())?;
                 full.items
@@ -319,7 +374,15 @@ impl<'a> Intelligence<'a> {
                 full.items
                     .extend(out.dependents.into_iter().map(Item::Dependent));
                 full.truncated = out.truncated;
-                full.unknowns = out.unknowns;
+                // Ownership and coverage gaps are judged again by what the scope sees.
+                full.unknowns = out
+                    .unknowns
+                    .into_iter()
+                    .filter(|u| !matches!(u, Unknown::Unowned(_) | Unknown::Uncovered(_)))
+                    .chain(view.file_unknowns(&NodeId::Change(change.clone())))
+                    .collect();
+                full.unknowns.sort();
+                full.unknowns.dedup();
             }
             Request::Related(change) => {
                 let out = continuum_impact::related(self.graph, target, change, budget.limits())?;
@@ -345,77 +408,23 @@ impl<'a> Intelligence<'a> {
                 full.unknowns = out.unknowns;
             }
             Request::Provenance(edge) => {
-                let origins = self.graph.origins(edge);
-                full.items.extend(origins.into_iter().map(|o| {
-                    Item::Evidence(Evidence {
-                        fact: o.fact.clone(),
-                        basis: o.basis,
-                        at: o.at.cloned(),
-                    })
-                }));
+                let all = self.graph.origins(edge).len();
+                let visible = view.evidence(edge);
+                // Hidden origins are not items to filter later: mark them here.
+                full.hidden = visible.len() < all;
+                full.items.extend(visible.into_iter().map(Item::Evidence));
             }
         }
         Ok(full)
     }
-
-    /// Whether every node an item names, explanation paths included, is in scope.
-    fn visible(&self, scope: &Scope, item: &Item) -> bool {
-        let steps = |path: &[Step]| path.iter().all(|s| self.edge_visible(scope, &s.edge));
-        match item {
-            Item::Interface(f) | Item::Dependent(f) => {
-                self.node_visible(scope, &f.node) && steps(&f.path)
-            }
-            Item::Related(r) => {
-                self.node_visible(scope, &r.change) && r.reasons.iter().all(|x| steps(&x.via))
-            }
-            Item::Evidence(e) => e.at.as_ref().is_none_or(|n| self.node_visible(scope, n)),
-            Item::Upstream(_) | Item::Deferred(_) | Item::Step(_) | Item::Overlap(_) => true,
-        }
-    }
-
-    fn edge_visible(&self, scope: &Scope, edge: &Edge) -> bool {
-        self.node_visible(scope, edge.from()) && self.node_visible(scope, edge.to())
-    }
-
-    /// Nodes with no known repository (symbols, tests, unstored changes) are visible.
-    fn node_visible(&self, scope: &Scope, node: &NodeId) -> bool {
-        self.repository_of(node)
-            .is_none_or(|repository| scope.allows(&repository))
-    }
-
-    fn unknown_visible(&self, scope: &Scope, unknown: &Unknown) -> bool {
-        match unknown {
-            Unknown::Unowned(n) | Unknown::Uncovered(n) | Unknown::Unmaterialized(n) => {
-                self.node_visible(scope, n)
-            }
-            Unknown::NotInGraph(_) | Unknown::InteractionUnassessed => true,
-        }
-    }
-
-    /// The repository a node belongs to: its own key, or a stored change's base.
-    fn repository_of(&self, node: &NodeId) -> Option<String> {
-        if let Some(key) = node.repository() {
-            return Some(key.as_str().to_owned());
-        }
-        let NodeId::Change(id) = node else {
-            return None;
-        };
-        if !self.graph.contains_fact(&FactKey::Change(id.clone())) {
-            return None;
-        }
-        self.graph
-            .neighbors(node, continuum_graph::Direction::Outgoing)
-            .into_iter()
-            .find(|e| e.kind() == EdgeKind::BasedOn)
-            .and_then(|e| e.to().repository())
-            .map(|k| k.as_str().to_owned())
-    }
 }
 
 /// An unpaginated answer.
+#[derive(Default)]
 struct Full {
-    revision: NodeId,
     items: Vec<Item>,
+    /// Something was hidden before it became an item.
+    hidden: bool,
     truncated: bool,
     unknowns: Vec<Unknown>,
 }
