@@ -91,7 +91,8 @@ operation, and resident memory from `/proc/self/status` on Linux.
 should leave, reverse dependencies by count, and the bounded neighborhood
 against a shuffled build and its node limit. `Graph::rebuild` is a sequential
 `apply`, so cold rebuild and incremental apply run the same code and differ
-only in input order. The input is cloned outside the timed span.
+only in input order. The timed build applies the fact list by reference, so
+the input stays alive across both memory readings.
 
 `impact_bench` times `impact` and `related` for 100 changes spread over the
 workload, at an interactive bound (depth 8, at most 256 nodes) and effectively
@@ -106,22 +107,24 @@ runs them. The acceptance suites above are what CI enforces.
 
 These are single runs, so treat them as indicative rather than statistical.
 They used the release profile, rustc 1.99.1, Linux x86_64 with 4 CPUs, a
-shared cloud container, at d547bfa (clean tree) with seed 905.
+shared cloud container, with seed 905, on clean trees. The build rows and
+memory are from 70d4b32; the other rows are from d547bfa (the operations they
+time are unchanged since).
 
 | Measure | small | medium | large |
 | --- | --- | --- | --- |
 | Facts (changes + observations) | 240 | 2,200 | 10,400 |
 | Nodes / edges | 698 / 2,130 | 8,258 / 24,068 | 40,458 / 118,907 |
-| Cold rebuild | 11 ms | 182 ms | 741 ms |
-| Incremental apply, shuffled | 13 ms | 187 ms | 892 ms |
-| Per fact, incremental | 52 µs | 85 µs | 86 µs |
+| Cold rebuild (in-order apply) | 7.1 ms | 128 ms | 687 ms |
+| Incremental apply, shuffled | 4.9 ms | 89 ms | 729 ms |
+| Per fact, incremental | 21 µs | 40 µs | 70 µs |
 | Re-observe every component (replace) | 2.3 ms | 32 ms | 161 ms |
 | Per re-observation | 114 µs | 320 µs | 805 µs |
 | Retract every observation | 0.9 ms | 13 ms | 61 ms |
 | Reverse dependencies, unbounded | 0.06 ms | 0.8 ms | 4.6 ms |
 | Neighborhood, depth 4, at most 10,000 nodes | 2.1 ms (all 698) | 44 ms (all 8,258) | 41 ms (truncated) |
 | Text dump | 8.4 ms (0.7 MB) | 88 ms (8 MB) | 439 ms (40 MB) |
-| Resident growth from the rebuild | 6.7 MiB | 77 MiB | 378 MiB |
+| Resident growth during the build | 6.8 MiB | 80 MiB | 395 MiB |
 | Process peak | 36 MiB | 390 MiB | 1.9 GiB |
 
 | Query (per call, 100 samples) | small | medium | large |
@@ -135,9 +138,10 @@ shared cloud container, at d547bfa (clean tree) with seed 905.
 
 Means are rounded down. The process peak includes the benchmark's own copies:
 the fact list, the timed input, a shuffled copy, several graph clones used for
-checks, and the dump strings. The cost of the graph itself is the growth from
-the rebuild, about 3.3 KiB per edge at the large shape. That figure is resident
-memory, so it also counts allocator slack.
+checks, and the dump strings. The growth during the build, with the input held,
+is the closest figure to the graph's own size: about 3.4 KiB per edge at the
+large shape. It is resident memory, so it also counts allocator slack, and it
+is an estimate, not an exact footprint.
 
 ## Findings and limits
 
@@ -146,20 +150,21 @@ memory, so it also counts allocator slack.
   assertion, and keys are owned `String`s. Interning node identities would cut
   this substantially. That is a design change to #900's index, so it is only
   noted here.
-- **Per-fact cost:** this grows slowly with size (BTreeMap depth and clone
-  cost). Shuffled input runs about 20% slower than generation order at the
-  large shape, which is input-order locality, not a different algorithm. A
+- **Per-fact cost:** this grows with size in these runs (BTreeMap depth and
+  clone cost). In-order and shuffled builds run the same code; which is faster
+  varied between runs, so the difference is not a finding. A
   re-observation costs in proportion to the edges it replaces (about 13, 43
   and 100 per component at the three shapes), because replacement retracts
   and reinserts the whole statement.
 - **Traversal:** it is cheap. A bounded neighborhood is capped by its node limit,
   and `truncated` reports when the limit binds.
-- **Queries:** a query costs milliseconds even at the large shape, far below a
-  rebuild. Cost follows the answer size, not the graph size: the ring and
-  shared components make every change reach every component here, which is
-  close to a worst case. At the large shape the interactive bound truncates
-  every answer, so callers that need the complete answer must raise the
-  limits, and `truncated` tells them so.
+- **Queries:** on these workloads a query took a few milliseconds at the large
+  shape. That is an observation about these runs, not a cost model: graph size
+  and answer size both grow between shapes, and `related` builds its whole
+  candidate set before applying `max_nodes`, so a capped answer does not cap
+  its cost. At the large shape the interactive bound truncated every answer;
+  callers that need the complete answer must raise the limits, and `truncated`
+  tells them so.
 - **Text dump:** it is linear but large (about 340 bytes per edge). It is
   meant for fixtures, not storage.
 - **Not covered:** persistence and checkpoints (#985), concurrent access, and
