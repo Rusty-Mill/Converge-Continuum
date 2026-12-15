@@ -9,13 +9,21 @@ use continuum_kernel::GitObjectId;
 use std::ffi::OsString;
 use support::{Repo, leaf};
 
+/// Graft and shallow file for the hostile environment; the test writes the tip
+/// commit into it once that commit exists.
+fn history_file(extra: &Repo) -> std::path::PathBuf {
+    extra.path().join("history")
+}
+
 /// Point every location variable at `decoy`, except alternates, which point at
 /// `extra` so an object only it holds would become readable if they leaked.
 /// Each config variable adds a partial-clone marker, which `open` refuses.
+/// The graft and shallow files both point at `history_file`, so either one,
+/// if leaked, cuts the tip commit's parent.
 /// `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_IMPLICIT_WORK_TREE`, `GIT_PREFIX`,
-/// the graft and shallow files, the replace-ref base and the namespace (which
-/// scopes only transport) cannot change these bare, plumbing-only,
-/// replace-free reads; they are set for completeness, not proven cleared.
+/// the replace-ref base (replace refs are off) and the namespace (which scopes
+/// only transport) cannot change these bare, plumbing-only reads; they are
+/// set for completeness, not proven cleared.
 fn point_git_env_at(decoy: &Repo, extra: &Repo) {
     let dir = decoy.path();
     let config = extra.path().join("hostile.config");
@@ -40,8 +48,8 @@ fn point_git_env_at(decoy: &Repo, extra: &Repo) {
         ("GIT_CONFIG_COUNT", "1".into()),
         ("GIT_CONFIG_KEY_0", "remote.decoy.promisor".into()),
         ("GIT_CONFIG_VALUE_0", "true".into()),
-        ("GIT_GRAFT_FILE", dir.join("grafts").into()),
-        ("GIT_SHALLOW_FILE", dir.join("shallow").into()),
+        ("GIT_GRAFT_FILE", history_file(extra).into()),
+        ("GIT_SHALLOW_FILE", history_file(extra).into()),
         ("GIT_REPLACE_REF_BASE", "refs/decoy/".into()),
         ("GIT_NAMESPACE", "decoy".into()),
     ];
@@ -70,12 +78,15 @@ fn reader_and_fixture_ignore_ambient_git_environment() {
     let parent = repo.commit(&base_tree, &[], "base");
     let commit = repo.commit(&tree, &[&parent], "change");
     repo.git(&["update-ref", "refs/heads/main", &commit], b"");
+    std::fs::write(history_file(&extra), format!("{commit}\n")).expect("history");
     assert_eq!(decoy.snapshot(), decoy_before, "fixture wrote to the decoy");
 
     let mut git = GitCli::open(repo.path()).expect("open");
     assert_eq!(git.format(), ObjectFormat::Sha256);
     let id = git.resolve_commit("refs/heads/main").expect("resolve");
     assert_eq!(hex(&id), commit);
+    let first_parent = git.resolve_commit("refs/heads/main~1").expect("parent");
+    assert_eq!(hex(&first_parent), parent, "grafts or shallow file leaked");
     let imported = import_commit(&mut git, "repo:named", &id, &[]).expect("import");
     assert_eq!(hex(&imported.source.result_tree), tree);
     assert_eq!(imported.change.modifications.len(), 1);

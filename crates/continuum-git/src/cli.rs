@@ -31,12 +31,16 @@ pub struct GitCli {
 ///   `GIT_CONFIG_KEY_n`/`VALUE_n` pairs once the count is gone) and the
 ///   `git config` file override, any of which could add or hide settings such
 ///   as the partial-clone markers `open` refuses.
-/// - History and refs: grafts, shallow file, replace-ref base, namespace.
+/// - History and refs: the graft and shallow files would cut or rewrite the
+///   parent walks `resolve_commit` performs (`~`, `^`); the replace-ref base
+///   and namespace are inert here but repository-scoped all the same. The
+///   named repository's own `info/grafts` and `shallow` still apply, as they
+///   should.
 ///
 /// Left alone: `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and
 /// `GIT_CONFIG_NOSYSTEM` choose the user's own config, not the repository's;
 /// `GIT_CEILING_DIRECTORIES` and `GIT_DISCOVERY_ACROSS_FILESYSTEM` can only
-/// stop discovery, never redirect it.
+/// stop or extend the upward walk; the nearest repository still wins.
 /// The test fixture keeps a copy in `tests/support/mod.rs`.
 const AMBIENT_ENV: [&str; 15] = [
     "GIT_DIR",

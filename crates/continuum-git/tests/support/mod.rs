@@ -12,8 +12,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Repository-scoped variables an enclosing hook, worktree or `git -c` caller
 /// may export; cleared so fixture writes land only in the fixture's own
-/// directory, with only the fixture's config. Keep in step with `AMBIENT_ENV`
-/// in `src/cli.rs`.
+/// directory. Keep in step with `AMBIENT_ENV` in `src/cli.rs`.
 const AMBIENT_ENV: [&str; 15] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
