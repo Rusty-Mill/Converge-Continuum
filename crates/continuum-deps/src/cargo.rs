@@ -38,16 +38,12 @@ impl CargoMetadata {
     /// [`Metadata::Absent`]; a checkout that is not exactly `revision` is an error.
     pub fn observe(&self, checkout: &Path, revision: &GitObjectId) -> Result<Snapshot, Error> {
         let top = PathBuf::from(git(checkout, &["rev-parse", "--show-toplevel"])?);
-        let head = git(&top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-        let expected = hex(revision);
-        if head != expected {
-            return Err(Error::RevisionMismatch {
-                expected,
-                actual: head,
-            });
-        }
+        ensure_head(&top, revision)?;
         ensure_clean(&top)?;
         let metadata = self.metadata(&top)?;
+        // A switch to another clean commit while Cargo ran would pass the
+        // cleanliness check, so the revision is checked again too.
+        ensure_head(&top, revision).map_err(|_| Error::CheckoutModified)?;
         ensure_clean(&top).map_err(|_| Error::CheckoutModified)?;
         Ok(Snapshot {
             revision: revision.clone(),
@@ -120,6 +116,18 @@ impl CargoMetadata {
             .stdin(Stdio::null());
         command
     }
+}
+
+fn ensure_head(top: &Path, revision: &GitObjectId) -> Result<(), Error> {
+    let head = git(top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let expected = hex(revision);
+    if head != expected {
+        return Err(Error::RevisionMismatch {
+            expected,
+            actual: head,
+        });
+    }
+    Ok(())
 }
 
 const RUST_OVERRIDES: [&str; 6] = [

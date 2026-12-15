@@ -36,8 +36,9 @@ is empty, no ignored file exists except a top-level `target/`, and no index entr
 is marked assume-unchanged or skip-worktree (which hide edits and sparse paths
 from `git status`). An untracked or ignored `src/bin/*.rs` would change Cargo's
 target discovery. It runs `cargo metadata --format-version 1 --no-deps --offline
---manifest-path Cargo.toml` and checks the checkout again afterwards
-(`CheckoutModified`).
+--manifest-path Cargo.toml` and checks both `HEAD` and cleanliness again
+afterwards (`CheckoutModified`), since a switch to another clean commit while
+Cargo ran would otherwise pass.
 
 Git runs with `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the other
 repository-redirecting variables removed. Cargo runs with every inherited
