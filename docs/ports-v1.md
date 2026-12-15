@@ -100,7 +100,8 @@ holds `ReadIntelligence` on, never a caller-supplied list; `continuum-intel-mcp`
 hosts build their `Scope` the same way. A query must name the snapshot's target
 repository (another one is `Invalid`); a change outside the closure is
 `NotFound`. One page at the hard caps is served, and `complete` is false when a
-budget cut it, findings were withheld from the caller, or unknowns remain (for
+budget cut it, findings were withheld from the caller, a pair is classified
+`Unknown`, or unknowns remain (for
 example an unassessed interaction). Each conflict kind of a pair is one
 `Finding::Conflict`; `ConflictClass` mirrors every `continuum_conflict::Kind`,
 including `Unknown`. Deferred optionals, order steps and edge evidence have no

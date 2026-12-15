@@ -94,18 +94,27 @@ impl IntelligencePort for Intelligence<'_> {
         let budget = Budget::new(MAX_DEPTH, MAX_NODES, MAX_PAGE).map_err(port_error)?;
         let answer = Intelligence::query(self, &Scope::granted(auth), request, budget)
             .map_err(port_error)?;
-        let complete = !answer.partial && answer.next.is_none() && answer.unknowns.is_empty();
         let mut evidence = vec![EvidenceRef(*answer.closure.digest())];
         evidence.extend(answer.assessment.iter().map(|a| EvidenceRef(*a.digest())));
+        let findings: Vec<Finding> = answer
+            .items
+            .iter()
+            .flat_map(|i| findings(i, queried))
+            .collect();
+        // A pair classified Unknown is something that could not be determined, too.
+        let undetermined = findings.iter().any(|f| {
+            matches!(
+                f,
+                Finding::Conflict {
+                    class: ConflictClass::Unknown,
+                    ..
+                }
+            )
+        });
+        let complete =
+            !answer.partial && answer.next.is_none() && answer.unknowns.is_empty() && !undetermined;
         Ok(PortAnswer {
-            value: IntelPage {
-                findings: answer
-                    .items
-                    .iter()
-                    .flat_map(|i| findings(i, queried))
-                    .collect(),
-                complete,
-            },
+            value: IntelPage { findings, complete },
             revision: SourceRevision {
                 repository: repository.clone(),
                 revision: target.revision.clone(),
