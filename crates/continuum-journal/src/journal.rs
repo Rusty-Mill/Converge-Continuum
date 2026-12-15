@@ -8,14 +8,16 @@ use crate::{
     ArtifactId, CommandKey, Corruption, JournalError, StreamId,
     artifacts::{ArtifactError, ArtifactStore},
     codec::{self, Command, Commit, HEADER, MAX_BODY, RecordedEvent, TRAILER},
-    ids::{Digest, hex, sha256},
+    ids::{Digest, hex},
 };
 use continuum_store::durable::{FsError, Linked, Staging, sync_dir};
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const FORMAT: &[u8] = b"converge-continuum journal 1\n";
@@ -441,31 +443,73 @@ impl Journal {
         Ok(())
     }
 
+    /// Copy the tail to `quarantine/` in fixed-size chunks (memory stays bounded
+    /// however long the tail is), sync it, then cut it from the journal.
     fn quarantine_tail(&mut self, offset: u64, len: u64) -> Result<PathBuf, JournalError> {
         let path = self.path();
-        let mut tail = Vec::new();
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| (&self.file).read_to_end(&mut tail))
-            .map_err(io_err("read journal tail", &path))?;
-        let name = format!("tail-{offset}-{}", &hex(&sha256(b"", &[&tail]))[..16]);
-        let target = self.root.join("quarantine").join(name);
-        let staging = Staging::new(self.root.join("tmp"), "quarantine journal tail");
-        if staging.publish(&target, &tail)? == Linked::Exists
-            && fs::read(&target).map_err(io_err("read quarantine", &target))? != tail
-        {
-            return Err(io_err("quarantine journal tail", &target)(
-                io::ErrorKind::AlreadyExists.into(),
-            ));
+        let quarantine = self.root.join("quarantine");
+        let staged = self.root.join("tmp").join(format!(
+            "tail-{offset}-{}-{}.tmp",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(io_err("create quarantine staging file", &staged))?;
+        let digest = copy_range(&self.file, offset, len, &mut out)
+            .map_err(io_err("copy journal tail", &staged))?;
+        out.sync_all()
+            .map_err(io_err("sync quarantine staging file", &staged))?;
+        drop(out);
+        let target = quarantine.join(format!("tail-{offset}-{}", hex(&digest)));
+        match fs::hard_link(&staged, &target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let existing = File::open(&target).map_err(io_err("read quarantine", &target))?;
+                let size = len - offset;
+                if copy_range(&existing, 0, size, &mut io::sink())
+                    .map_err(io_err("read quarantine", &target))?
+                    != digest
+                    || existing.metadata().map(|m| m.len()).ok() != Some(size)
+                {
+                    return Err(io_err("quarantine journal tail", &target)(e));
+                }
+            }
+            Err(e) => return Err(io_err("quarantine journal tail", &target)(e)),
         }
+        sync_dir(&quarantine)?;
+        fs::remove_file(&staged).map_err(io_err("remove quarantine staging file", &staged))?;
         self.file
             .set_len(offset)
             .and_then(|()| self.file.sync_all())
             .map_err(io_err("truncate journal tail", &path))?;
-        debug_assert!(offset < len);
         self.end = offset;
         Ok(target)
     }
+}
+
+/// Size of the buffer used to scan and copy a journal tail.
+const CHUNK: usize = 64 * 1024;
+
+/// Copy bytes `[from, to)` of `file` into `out` in [`CHUNK`]-sized pieces and
+/// return their SHA-256.
+fn copy_range(file: &File, from: u64, to: u64, out: &mut impl Write) -> io::Result<Digest> {
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut at = from;
+    while at < to {
+        let n = CHUNK.min((to - at) as usize);
+        read_exact_at(file, &mut buf[..n], at)?;
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+        at += n as u64;
+    }
+    Ok(hash.finalize().into())
 }
 
 /// Read the frame at `offset`, or `None` when the rest of the file is an
@@ -519,7 +563,7 @@ fn next_frame(
 }
 
 fn rest_is_zero(reader: &mut impl Read, path: &Path) -> Result<bool, JournalError> {
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; CHUNK];
     loop {
         let n = reader
             .read(&mut buf)

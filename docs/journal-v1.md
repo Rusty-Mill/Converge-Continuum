@@ -123,6 +123,10 @@ artifact set (the essential projections). For each frame:
   repeated key is `Corrupt { offset, reason }`. The journal is not opened and
   nothing is changed.
 
+Recovery memory is bounded: the tail is scanned and copied in 64 KiB chunks, and
+a frame body is read only after its header verifies (at most 16 MiB). A
+regression test quarantines a 64 MiB tail within a 4 MiB allocation budget.
+
 Limitation: damage to the final acknowledged frame looks the same as an
 interrupted append, so it is quarantined (and reported) rather than refused.
 
