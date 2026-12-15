@@ -120,11 +120,21 @@ fn sample() -> Sample {
         },
     )
     .expect("record");
+    let withdrawn = SupersessionRecord::new(
+        c.id().clone(),
+        Disposition::Withdrawn,
+        Provenance {
+            actor: "agent:reviewer".into(),
+            work_items: vec!["mill:900".into()],
+        },
+    )
+    .expect("record");
     let core = vec![
         Fact::Change(a.clone()),
         Fact::Change(b.clone()),
         Fact::Change(c.clone()),
         Fact::Supersession(replaced),
+        Fact::Supersession(withdrawn),
     ];
     let lib = file("src/lib.rs");
     let symbol = NodeId::Symbol(key("core::run"));
@@ -506,4 +516,127 @@ fn traversal_respects_limits() {
         WIDE,
     );
     assert_eq!(none, Traversal::default());
+}
+
+#[test]
+fn retracting_any_fact_equals_rebuild_without_it() {
+    let s = sample();
+    let facts = all(&s);
+    for (i, fact) in facts.iter().enumerate() {
+        let mut graph = Graph::rebuild(facts.clone());
+        assert!(graph.retract(&fact.key()));
+        let rest = facts
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, f)| f.clone());
+        assert_eq!(graph, Graph::rebuild(rest), "fact {i}");
+    }
+}
+
+#[test]
+fn withdrawal_points_at_the_recording_actor() {
+    let s = sample();
+    let graph = Graph::rebuild(s.core.clone());
+    let withdrawn = edge(
+        node(&s.c),
+        EdgeKind::WithdrawnBy,
+        NodeId::Agent(key("agent:reviewer")),
+    );
+    let origins = graph.origins(&withdrawn);
+    assert_eq!(origins.len(), 1);
+    assert!(matches!(origins[0].fact, FactKey::Supersession(_)));
+    assert_eq!(origins[0].basis, Basis::Declared);
+}
+
+#[test]
+fn a_new_revision_alone_replaces_an_observation() {
+    let s = sample();
+    let mut graph = Graph::rebuild(all(&s));
+    let lib = file("src/lib.rs");
+    let edges = vec![ObservedEdge {
+        edge: edge(
+            lib.clone(),
+            EdgeKind::Defines,
+            NodeId::Symbol(key("core::run")),
+        ),
+        basis: Basis::Inferred,
+    }];
+    let later = Observation::new(key("symbols"), lib.clone(), key(REPO), commit(0x33), edges)
+        .expect("observation");
+    assert_eq!(graph.apply(&Fact::Observation(later)), Applied::Replaced);
+    let defines = edge(lib, EdgeKind::Defines, NodeId::Symbol(key("core::run")));
+    let at = NodeId::Revision {
+        repository: key(REPO),
+        commit: commit(0x33),
+    };
+    assert_eq!(graph.origins(&defines)[0].at, Some(&at));
+}
+
+#[test]
+fn observations_cannot_rewrite_identity_bound_relationships() {
+    let s = sample();
+    let forged = ObservedEdge {
+        edge: edge(node(&s.a), EdgeKind::DerivedFrom, node(&s.c)),
+        basis: Basis::Inferred,
+    };
+    assert_eq!(
+        Observation::new(key("evil"), node(&s.a), key(REPO), commit(1), vec![forged]),
+        Err(SchemaError::ReservedKind(EdgeKind::DerivedFrom))
+    );
+}
+
+#[test]
+fn repository_scoped_endpoints_must_agree() {
+    let other = NodeId::File {
+        repository: key("repo:other"),
+        path: path("a"),
+    };
+    assert_eq!(
+        Edge::new(component("core"), EdgeKind::Owns, other.clone()),
+        Err(SchemaError::CrossRepository)
+    );
+    assert_eq!(
+        Edge::new(
+            other.clone(),
+            EdgeKind::FileOf,
+            NodeId::Repository(key(REPO))
+        ),
+        Err(SchemaError::CrossRepository)
+    );
+    let foreign = NodeId::Component {
+        repository: key("repo:other"),
+        name: key("x"),
+    };
+    assert!(Edge::new(component("cli"), EdgeKind::UsesComponent, foreign).is_ok());
+    assert_eq!(
+        Observation::new(key("cargo"), other, key(REPO), commit(1), vec![]),
+        Err(SchemaError::CrossRepository)
+    );
+}
+
+#[test]
+fn keys_with_separators_print_distinctly() {
+    let left = NodeId::Component {
+        repository: key("a:b"),
+        name: key("c"),
+    };
+    let right = NodeId::Component {
+        repository: key("a"),
+        name: key("b:c"),
+    };
+    assert_ne!(left.to_string(), right.to_string());
+}
+
+#[test]
+fn zero_node_budget_reports_truncation() {
+    let s = sample();
+    let graph = Graph::rebuild(s.core.clone());
+    let limits = TraversalLimits {
+        max_depth: 4,
+        max_nodes: 0,
+    };
+    let out = graph.traverse(&node(&s.a), Direction::Both, &[], limits);
+    assert!(out.reached.is_empty());
+    assert!(out.truncated);
 }

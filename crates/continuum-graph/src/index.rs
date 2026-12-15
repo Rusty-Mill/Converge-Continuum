@@ -32,7 +32,8 @@ pub struct Origin<'a> {
     pub at: Option<&'a NodeId>,
 }
 
-/// Hard bounds on a traversal. Both are inclusive of the start node's level.
+/// Hard bounds on a traversal: nodes more than `max_depth` edges from the start, and
+/// nodes beyond the first `max_nodes` (start included), are not reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TraversalLimits {
     pub max_depth: usize,
@@ -47,14 +48,16 @@ pub struct Reached {
     pub via: Option<Edge>,
 }
 
-/// Breadth-first result in deterministic order. `truncated` means a limit hid nodes.
+/// Breadth-first result in deterministic order. `truncated` is true exactly when a
+/// limit stopped at least one matching, not yet reached node from being reached.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Traversal {
     pub reached: Vec<Reached>,
     pub truncated: bool,
 }
 
-/// The projection. Equal fact sets give equal graphs, whatever the order applied.
+/// The projection. Fact sets with distinct keys give equal graphs in any apply order;
+/// for a repeated observation key, the last applied wins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graph {
     facts: BTreeMap<FactKey, Assertion>,
@@ -200,7 +203,11 @@ impl Graph {
         limits: TraversalLimits,
     ) -> Traversal {
         let mut result = Traversal::default();
-        if !self.contains(start) || limits.max_nodes == 0 {
+        if !self.contains(start) {
+            return result;
+        }
+        if limits.max_nodes == 0 {
+            result.truncated = true;
             return result;
         }
         let mut seen = BTreeSet::from([start.clone()]);
@@ -249,7 +256,11 @@ impl fmt::Display for Graph {
         for (edge, origins) in &self.edges {
             write!(f, "edge {} -{}-> {}", edge.from(), edge.kind(), edge.to())?;
             for (fact, basis) in origins {
-                write!(f, " [{basis:?} {fact}]")?;
+                write!(f, " [{basis:?} {fact}")?;
+                if let Some(at) = self.facts.get(fact).and_then(|a| a.at.as_ref()) {
+                    write!(f, " @ {at}")?;
+                }
+                write!(f, "]")?;
             }
             writeln!(f)?;
         }

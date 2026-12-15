@@ -20,6 +20,10 @@ pub enum SchemaError {
     Duplicate,
     /// An observation claims `Basis::Declared`, which only immutable identities carry.
     DeclaredObservation,
+    /// An observation asserts a kind only immutable identities may assert.
+    ReservedKind(EdgeKind),
+    /// Repository-scoped endpoints (or an observation's subject and revision) disagree.
+    CrossRepository,
 }
 impl fmt::Display for SchemaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -45,6 +49,12 @@ impl Key {
     }
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+/// Quoted and escaped, so keys containing separators never print alike.
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
     }
 }
 
@@ -115,35 +125,43 @@ impl NodeId {
     }
 }
 
+impl NodeId {
+    /// The repository a node is scoped to, if any.
+    pub fn repository(&self) -> Option<&Key> {
+        match self {
+            Self::Repository(k) => Some(k),
+            Self::Revision { repository, .. }
+            | Self::Component { repository, .. }
+            | Self::File { repository, .. } => Some(repository),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Repository(k) => write!(f, "repository:{}", k.0.escape_debug()),
+            Self::Repository(k) => write!(f, "repository:{}", k),
             Self::Revision { repository, commit } => {
-                write!(f, "revision:{}@", repository.0.escape_debug())?;
+                write!(f, "revision:{}@", repository)?;
                 write_hex(f, commit.as_bytes())
             }
             Self::Change(id) => write!(f, "change:{id}"),
-            Self::TransactionVersion(k) => write!(f, "transaction:{}", k.0.escape_debug()),
-            Self::IntegrationGroup(k) => write!(f, "group:{}", k.0.escape_debug()),
-            Self::Component { repository, name } => write!(
-                f,
-                "component:{}:{}",
-                repository.0.escape_debug(),
-                name.0.escape_debug()
-            ),
+            Self::TransactionVersion(k) => write!(f, "transaction:{}", k),
+            Self::IntegrationGroup(k) => write!(f, "group:{}", k),
+            Self::Component { repository, name } => write!(f, "component:{}:{}", repository, name),
             Self::File { repository, path } => write!(
                 f,
-                "file:{}:{}",
-                repository.0.escape_debug(),
+                "file:{}:\"{}\"",
+                repository,
                 path.as_bytes().escape_ascii()
             ),
-            Self::Symbol(k) => write!(f, "symbol:{}", k.0.escape_debug()),
-            Self::Test(k) => write!(f, "test:{}", k.0.escape_debug()),
-            Self::Agent(k) => write!(f, "agent:{}", k.0.escape_debug()),
-            Self::WorkItem(k) => write!(f, "work-item:{}", k.0.escape_debug()),
-            Self::Evidence(k) => write!(f, "evidence:{}", k.0.escape_debug()),
-            Self::Metric(k) => write!(f, "metric:{}", k.0.escape_debug()),
+            Self::Symbol(k) => write!(f, "symbol:{}", k),
+            Self::Test(k) => write!(f, "test:{}", k),
+            Self::Agent(k) => write!(f, "agent:{}", k),
+            Self::WorkItem(k) => write!(f, "work-item:{}", k),
+            Self::Evidence(k) => write!(f, "evidence:{}", k),
+            Self::Metric(k) => write!(f, "metric:{}", k),
         }
     }
 }
@@ -232,6 +250,24 @@ impl EdgeKind {
     }
 }
 
+impl EdgeKind {
+    /// Kinds bound into change or supersession identities. Observations may not assert
+    /// them, so analyzers can never alter ancestry, dependencies, paths or provenance.
+    pub fn is_identity_bound(self) -> bool {
+        matches!(
+            self,
+            Self::BasedOn
+                | Self::DerivedFrom
+                | Self::DependsOn(_)
+                | Self::ReplacedBy
+                | Self::WithdrawnBy
+                | Self::Touches
+                | Self::AuthoredBy
+                | Self::ForWorkItem
+        )
+    }
+}
+
 impl fmt::Display for EdgeKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -257,6 +293,11 @@ impl Edge {
                 from: from.kind(),
                 to: to.kind(),
             });
+        }
+        let cross = kind != EdgeKind::UsesComponent
+            && matches!((from.repository(), to.repository()), (Some(a), Some(b)) if a != b);
+        if cross {
+            return Err(SchemaError::CrossRepository);
         }
         Ok(Self { from, kind, to })
     }

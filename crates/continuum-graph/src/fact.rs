@@ -64,6 +64,12 @@ impl Observation {
         if edges.iter().any(|e| e.basis == Basis::Declared) {
             return Err(SchemaError::DeclaredObservation);
         }
+        if let Some(e) = edges.iter().find(|e| e.edge.kind().is_identity_bound()) {
+            return Err(SchemaError::ReservedKind(e.edge.kind()));
+        }
+        if subject.repository().is_some_and(|r| *r != repository) {
+            return Err(SchemaError::CrossRepository);
+        }
         edges.sort();
         if edges.windows(2).any(|w| w[0].edge == w[1].edge) {
             return Err(SchemaError::Duplicate);
@@ -205,11 +211,7 @@ impl fmt::Display for FactKey {
             Self::Change(id) => write!(f, "{id}"),
             Self::Supersession(id) => write!(f, "{id}"),
             Self::Observation { source, subject } => {
-                write!(
-                    f,
-                    "observation:{}/{subject}",
-                    source.as_str().escape_debug()
-                )
+                write!(f, "observation:{source}/{subject}")
             }
         }
     }
