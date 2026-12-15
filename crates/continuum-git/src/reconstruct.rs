@@ -3,7 +3,7 @@
 //! Reconstruction recomputes every touched tree object in memory and hashes it;
 //! untouched subtrees keep their original IDs. Nothing is written to Git.
 use crate::tree::{self, Entry, EntryKind};
-use crate::{Error, ObjectKind, ObjectReader, read_verified};
+use crate::{Error, ObjectFormat, ObjectKind, ObjectReader, read_verified};
 use continuum_kernel::{FileMode, FileState, GitObjectId, GitPath, Modification};
 use std::collections::BTreeMap;
 
@@ -214,7 +214,8 @@ fn prune(dir: &mut Dir) {
     });
 }
 
-fn write(reader: &dyn ObjectReader, dir: &Dir) -> GitObjectId {
+/// Hash `dir` bottom-up, recording every recomputed tree's bytes in `out`.
+fn write(format: ObjectFormat, dir: &Dir, out: &mut BTreeMap<GitObjectId, Vec<u8>>) -> GitObjectId {
     let mut entries: Vec<Entry> = dir
         .entries
         .iter()
@@ -223,13 +224,14 @@ fn write(reader: &dyn ObjectReader, dir: &Dir) -> GitObjectId {
             kind: match child {
                 Child::Leaf(state) => EntryKind::Leaf(state.clone()),
                 Child::Stored(id) => EntryKind::Tree(id.clone()),
-                Child::Loaded(sub) => EntryKind::Tree(write(reader, sub)),
+                Child::Loaded(sub) => EntryKind::Tree(write(format, sub, out)),
             },
         })
         .collect();
-    reader
-        .format()
-        .object_id(ObjectKind::Tree, &tree::serialize(&mut entries))
+    let bytes = tree::serialize(&mut entries);
+    let id = format.object_id(ObjectKind::Tree, &bytes);
+    out.insert(id.clone(), bytes);
+    id
 }
 
 /// Apply exact transitions to `base` and return the resulting tree ID.
@@ -241,6 +243,17 @@ pub fn reconstruct_tree(
     base: &GitObjectId,
     modifications: &[Modification],
 ) -> Result<GitObjectId, Error> {
+    reconstruct_tree_objects(reader, base, modifications).map(|(id, _)| id)
+}
+
+/// Like [`reconstruct_tree`], but also return the bytes of every tree object it
+/// recomputed, keyed by ID. A caller applying transitions in sequence serves
+/// these from memory so the next step can read a tree Git has never stored.
+pub fn reconstruct_tree_objects(
+    reader: &mut dyn ObjectReader,
+    base: &GitObjectId,
+    modifications: &[Modification],
+) -> Result<(GitObjectId, BTreeMap<GitObjectId, Vec<u8>>), Error> {
     let format = reader.format();
     format.check(base)?;
     for state in modifications
@@ -263,7 +276,9 @@ pub fn reconstruct_tree(
             insert(reader, &mut root, &modification.path, after)?;
         }
     }
-    Ok(write(reader, &root))
+    let mut objects = BTreeMap::new();
+    let id = write(format, &root, &mut objects);
+    Ok((id, objects))
 }
 
 /// Prove that `modifications` turn `base` into exactly the pinned `expected` tree.
