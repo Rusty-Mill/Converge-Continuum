@@ -31,6 +31,15 @@ name = "continuum-baseline"
 version = "0.1.0"
 
 [[package]]
+name = "continuum-closure"
+version = "0.1.0"
+dependencies = [
+ "continuum-kernel",
+ "continuum-store",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-conformance"
 version = "0.1.0"
 dependencies = [
