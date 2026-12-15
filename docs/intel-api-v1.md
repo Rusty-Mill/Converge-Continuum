@@ -39,8 +39,9 @@ caller and passes the `Scope`, a set of repository keys it may read.
 - A node's repository is its own key; a change's is the base revision it is
   projected `BasedOn`. Nodes with no repository (symbols, tests, unprojected
   changes) are visible.
-- An origin (fact) is visible when both endpoints of its edge are visible and it
-  speaks for a visible revision, or for none (declared facts). An edge is visible
+- An origin (fact) is visible when both endpoints of its edge are visible, its
+  fact key's subject (an observation's subject, a change fact's change) is
+  visible, and it speaks for a visible revision, or for none (declared facts). An edge is visible
   when at least one of its origins is.
 - An item is withheld if a node it names is hidden, or an edge on its explanation
   path is. Each step's `basis` and `freshness` are recomputed from visible origins

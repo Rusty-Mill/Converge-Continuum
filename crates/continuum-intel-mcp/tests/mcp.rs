@@ -49,9 +49,23 @@ fn file(text: &str) -> NodeId {
 }
 
 fn change(blob: u8, paths: &[&str], dependencies: Vec<Dependency>) -> PublishedChange {
+    change_in(MILL, blob, paths, dependencies)
+}
+
+/// A change of the other repository, which a mill observation talks about.
+fn outsider() -> PublishedChange {
+    change_in(OTHER, 9, &["lib.rs"], vec![])
+}
+
+fn change_in(
+    repository: &str,
+    blob: u8,
+    paths: &[&str],
+    dependencies: Vec<Dependency>,
+) -> PublishedChange {
     WorkingChange {
         base: GitBase {
-            repository: MILL.into(),
+            repository: repository.into(),
             revision: commit(0x11),
             tree: commit(0x22),
         },
@@ -115,11 +129,24 @@ fn host(scope: &[&str], snapshot: u64) -> (Host, PublishedChange, PublishedChang
         basis: Basis::Observed,
     };
     let foreign = Observation::new(key("cargo"), ext, key(OTHER), commit(0x33), vec![uses]);
+    // Observed at mill's revision between mill nodes, but about the other change.
+    let about = Observation::new(
+        key("review"),
+        NodeId::Change(outsider().id().clone()),
+        key(MILL),
+        commit(0x11),
+        vec![ObservedEdge {
+            edge: Edge::new(core.clone(), EdgeKind::Owns, file("src/a.rs")).expect("edge"),
+            basis: Basis::Inferred,
+        }],
+    );
     let graph = Graph::rebuild([
         Fact::Change(a.clone()),
         Fact::Change(b.clone()),
+        Fact::Change(outsider()),
         Fact::Observation(observation.expect("observation")),
         Fact::Observation(foreign.expect("observation")),
+        Fact::Observation(about.expect("observation")),
     ]);
     let host = Host {
         graph,
@@ -395,7 +422,13 @@ fn other_repository_items_are_withheld_and_flagged() {
     let narrow = session(narrow_host, &[request]);
     let (narrow, _) = structured(&narrow, 2);
     assert!(!names(&narrow).contains(&ext));
-    assert!(!narrow.to_json_string().contains("repo:other"));
+    let text = narrow.to_json_string();
+    assert!(!text.contains("repo:other"));
+    assert!(
+        !text.contains(&outsider().id().to_string()),
+        "no hidden fact subject"
+    );
+    assert!(open.to_json_string().contains(&outsider().id().to_string()));
     assert_eq!(narrow.get("withheld").and_then(Value::as_bool), Some(true));
     assert_eq!(narrow.get("partial").and_then(Value::as_bool), Some(true));
 }

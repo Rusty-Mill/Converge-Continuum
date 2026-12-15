@@ -21,7 +21,8 @@ impl View<'_> {
     }
 
     /// The origins of `edge` the scope may see: none if either endpoint is hidden,
-    /// otherwise those speaking for a visible revision (or for none).
+    /// otherwise those whose fact subject is visible and that speak for a visible
+    /// revision (or for none).
     pub fn origins(&self, edge: &Edge) -> Vec<Origin<'_>> {
         if !(self.node(edge.from()) && self.node(edge.to())) {
             return vec![];
@@ -29,8 +30,18 @@ impl View<'_> {
         self.graph
             .origins(edge)
             .into_iter()
-            .filter(|o| o.at.is_none_or(|n| self.node(n)))
+            .filter(|o| o.at.is_none_or(|n| self.node(n)) && self.fact(o.fact))
             .collect()
+    }
+
+    /// A fact key names its subject: hidden if that subject is.
+    fn fact(&self, key: &FactKey) -> bool {
+        match key {
+            FactKey::Change(id) => self.node(&NodeId::Change(id.clone())),
+            FactKey::Observation { subject, .. } => self.node(subject),
+            // A record's edges join changes, which `origins` already checks.
+            FactKey::Supersession(_) => true,
+        }
     }
 
     /// The step with basis and freshness recomputed from visible origins only;
