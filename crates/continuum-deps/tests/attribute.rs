@@ -323,6 +323,7 @@ fn absent_metadata_makes_every_path_unknown_without_impact() {
         revision: revision(0xaa),
         metadata: Metadata::Absent {
             reason: "no Cargo.toml at the repository root".to_owned(),
+            analyzer: None,
         },
     };
     let evidence = attribute(
@@ -342,6 +343,30 @@ fn absent_metadata_makes_every_path_unknown_without_impact() {
     );
     assert!(impacted(&evidence, Side::Base).is_empty());
     assert!(impacted(&evidence, Side::Result).contains_key("continuum-kernel"));
+    assert!(evidence.has_unknown());
+}
+
+#[test]
+fn has_unknown_flags_unowned_paths_only() {
+    let workspace = this_repo();
+    assert!(!run(&workspace, &[edit("crates/continuum-git/src/lib.rs")]).has_unknown());
+    assert!(run(&workspace, &[edit("docs/x.md")]).has_unknown());
+}
+
+#[test]
+fn test_target_edits_propagate_like_library_edits() {
+    // Deliberate over-approximation: a test-only edit is not told apart from a
+    // library edit, so it reaches every reverse dependency.
+    let workspace = this_repo();
+    let evidence = run(
+        &workspace,
+        &[edit("crates/continuum-kernel/tests/canonical.rs")],
+    );
+    assert_eq!(
+        evidence.paths[0].class,
+        PathClass::TargetRoot("canonical".to_owned())
+    );
+    assert_eq!(impacted(&evidence, Side::Result).len(), 5);
 }
 
 fn package(name: &str, dir: &str, dependencies: Vec<Declared>) -> Package {

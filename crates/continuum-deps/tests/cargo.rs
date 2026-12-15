@@ -340,7 +340,7 @@ fn checkout_must_be_the_pinned_revision_and_clean() {
 
 fn absent_reason(snapshot: Snapshot) -> String {
     match snapshot.metadata {
-        Metadata::Absent { reason } => reason,
+        Metadata::Absent { reason, .. } => reason,
         Metadata::Observed { .. } => panic!("expected absent metadata"),
     }
 }
@@ -356,7 +356,115 @@ fn missing_or_rejected_manifests_are_absent_metadata() {
     repo.write("Cargo.toml", b"[package\nname = ");
     let broken = repo.commit("broken manifest");
     let snapshot = cargo().observe(&repo.dir, &broken).expect("observe");
+    let Metadata::Absent { analyzer, .. } = &snapshot.metadata else {
+        panic!("expected absent metadata");
+    };
+    // Cargo ran, so its version and arguments stay with the absent snapshot.
+    assert!(
+        analyzer
+            .as_ref()
+            .is_some_and(|a| a.version.starts_with("cargo "))
+    );
     assert!(absent_reason(snapshot).starts_with("cargo metadata failed"));
+}
+
+#[test]
+fn ignored_files_and_hidden_index_entries_are_not_clean() {
+    let repo = Repo::new();
+    rusty_mill_shaped(&repo);
+    repo.write(".gitignore", b"/target/\n");
+    let head = repo.commit("base");
+    repo.write("target/debug/junk", b"x");
+    cargo()
+        .observe(&repo.dir, &head)
+        .expect("top-level target/ is allowed");
+
+    repo.write(".git/info/exclude", b"secret.rs\n");
+    repo.write("crates/mill-cli/src/bin/secret.rs", b"fn main() {}\n");
+    assert!(matches!(
+        cargo().observe(&repo.dir, &head),
+        Err(Error::DirtyCheckout(status)) if status.contains("secret.rs")
+    ));
+    repo.remove("crates/mill-cli/src/bin/secret.rs");
+
+    repo.git(&[
+        "update-index",
+        "--skip-worktree",
+        "crates/mill-core/src/lib.rs",
+    ]);
+    repo.write("crates/mill-core/src/lib.rs", b"// hidden edit\n");
+    assert!(matches!(
+        cargo().observe(&repo.dir, &head),
+        Err(Error::DirtyCheckout(status)) if status.contains("mill-core/src/lib.rs")
+    ));
+}
+
+#[test]
+fn targets_outside_members_vendored_and_patched_crates_are_traced() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        b"[workspace]\nmembers = [\"a\", \"b\", \"p\"]\nexclude = [\"vendor/c\"]\n\
+          resolver = \"3\"\n\n[patch.crates-io]\np = { path = \"p\" }\n",
+    );
+    repo.write(
+        "a/Cargo.toml",
+        &manifest(
+            "a",
+            "\n[[bin]]\nname = \"tool\"\npath = \"../shared/tool.rs\"\n\n\
+             [dependencies]\nc = { path = \"../vendor/c\" }\n",
+        ),
+    );
+    repo.write("a/src/lib.rs", b"");
+    repo.write("shared/tool.rs", b"fn main() {}\n");
+    repo.write("vendor/c/Cargo.toml", &manifest("c", ""));
+    repo.write("vendor/c/src/lib.rs", b"");
+    repo.write(
+        "b/Cargo.toml",
+        &manifest("b", "\n[dependencies]\np = \"0.1\"\n"),
+    );
+    repo.write("b/src/lib.rs", b"");
+    repo.write("p/Cargo.toml", &manifest("p", ""));
+    repo.write("p/src/lib.rs", b"");
+    let base = repo.commit("base");
+    repo.write("shared/tool.rs", b"fn main() { println!(); }\n");
+    repo.write("vendor/c/src/lib.rs", b"pub fn c() {}\n");
+    repo.write("p/src/lib.rs", b"pub fn p() {}\n");
+    let result = repo.commit("change");
+    let Traced { evidence, .. } = trace(&repo, &base, &result);
+
+    let owned = |p: &str| Some(p.to_owned());
+    assert_eq!(
+        classes(&evidence, Side::Result),
+        [
+            (
+                "p/src/lib.rs".to_owned(),
+                PathClass::TargetRoot("p".to_owned()),
+                owned("p")
+            ),
+            (
+                "shared/tool.rs".to_owned(),
+                PathClass::TargetRoot("tool".to_owned()),
+                owned("a")
+            ),
+            (
+                "vendor/c/src/lib.rs".to_owned(),
+                PathClass::PathDependency("vendor/c".to_owned()),
+                None
+            ),
+        ]
+    );
+    let found = impacted(&evidence, Side::Result);
+    assert_eq!(
+        found,
+        BTreeMap::from([
+            ("a", Status::Observed),
+            // `[patch]` may redirect b's registry `p` to the member: a hint.
+            ("b", Status::Inferred),
+            ("p", Status::Observed),
+        ])
+    );
+    assert!(!evidence.has_unknown());
 }
 
 #[test]

@@ -36,7 +36,11 @@ pub enum Metadata {
         workspace: Workspace,
     },
     /// No usable metadata at this revision; every path there is `Unknown`.
-    Absent { reason: String },
+    /// `analyzer` is set when Cargo ran and its output was not usable.
+    Absent {
+        reason: String,
+        analyzer: Option<Analyzer>,
+    },
 }
 
 /// A Cargo workspace whose root is the repository root. Paths are
@@ -113,6 +117,9 @@ pub enum Source {
     Member(String),
     /// A path dependency inside the repository that is not a member.
     Path(String),
+    /// A registry or Git declaration with a member's name. `[patch]` or
+    /// `[replace]` may redirect it to that member, so it is an inferred edge.
+    NamedLikeMember(String),
     /// A path dependency outside the repository; not analyzed.
     OutsideRepository,
     /// Registry, Git or other source; versions are not resolved here.
@@ -139,12 +146,14 @@ impl Workspace {
         let mut strongest: BTreeMap<(String, String, DepKind), Status> = BTreeMap::new();
         for package in &self.members {
             for declared in &package.dependencies {
-                let Source::Member(dependency) = &declared.source else {
-                    continue;
+                let (dependency, status) = match &declared.source {
+                    Source::Member(name) => (name, declared.status()),
+                    Source::NamedLikeMember(name) => (name, Status::Inferred),
+                    _ => continue,
                 };
                 let key = (package.name.clone(), dependency.clone(), declared.kind);
                 let entry = strongest.entry(key).or_insert(Status::Unknown);
-                *entry = (*entry).max(declared.status());
+                *entry = (*entry).max(status);
             }
         }
         strongest

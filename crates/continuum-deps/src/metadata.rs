@@ -6,7 +6,7 @@
 use crate::Error;
 use crate::model::{Declared, DepKind, Package, Source, Target, Workspace};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 type Object = Map<String, Value>;
@@ -115,17 +115,28 @@ fn parse_declared(dep: &Object, root: &Path) -> Result<Declared, Error> {
 }
 
 /// A path dependency whose directory is a member's directory is that member.
+/// A non-path declaration named like a member may be redirected to it by
+/// `[patch]` or `[replace]`, which `--no-deps` does not report.
 fn resolve_sources(members: &mut [Package]) {
     let dirs: BTreeMap<String, String> = members
         .iter()
         .map(|p| (p.dir.clone(), p.name.clone()))
         .collect();
-    for declared in members.iter_mut().flat_map(|p| p.dependencies.iter_mut()) {
-        let Source::Path(path) = &declared.source else {
-            continue;
-        };
-        if let Some(name) = dirs.get(path) {
-            declared.source = Source::Member(name.clone());
+    let names: BTreeSet<String> = members.iter().map(|p| p.name.clone()).collect();
+    for package in members.iter_mut() {
+        for declared in package.dependencies.iter_mut() {
+            let resolved = match &declared.source {
+                Source::Path(path) => dirs.get(path).map(|name| Source::Member(name.clone())),
+                Source::External
+                    if declared.name != package.name && names.contains(&declared.name) =>
+                {
+                    Some(Source::NamedLikeMember(declared.name.clone()))
+                }
+                _ => None,
+            };
+            if let Some(source) = resolved {
+                declared.source = source;
+            }
         }
     }
 }
@@ -135,12 +146,19 @@ fn relative(path: &Path, root: &Path) -> Result<Option<String>, Error> {
     let Ok(rest) = path.strip_prefix(root) else {
         return Ok(None);
     };
+    // Cargo does not normalize target paths such as `b/../shared/x.rs`.
     let mut parts = Vec::new();
     for component in rest.components() {
-        let Component::Normal(part) = component else {
-            return Err(malformed("non-normal path component"));
-        };
-        parts.push(part.to_str().ok_or(Error::NonUtf8Path)?);
+        match component {
+            Component::Normal(part) => parts.push(part.to_str().ok_or(Error::NonUtf8Path)?),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Ok(None);
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return Ok(None),
+        }
     }
     Ok(Some(parts.join("/")))
 }

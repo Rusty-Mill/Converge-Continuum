@@ -1,6 +1,6 @@
 //! Attribute exact path transitions to workspace members and propagate impact
 //! along reverse dependencies. No I/O; output order is deterministic.
-use crate::model::{DepKind, Metadata, Snapshot, Status, Workspace};
+use crate::model::{DepKind, Metadata, Package, Snapshot, Source, Status, Workspace};
 use continuum_kernel::{GitPath, Modification};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -24,6 +24,9 @@ pub enum PathClass {
     /// Under the member's directory but not a target root: containment only,
     /// since module inclusion is not checked without compiling.
     Contained,
+    /// Under the directory of a path dependency that is not a member, such as
+    /// an excluded or vendored crate: affects every member declaring it.
+    PathDependency(String),
     /// Root `Cargo.toml`, `Cargo.lock`, toolchain file or `.cargo` config:
     /// conservatively affects every member.
     WorkspaceInput,
@@ -37,7 +40,7 @@ impl PathClass {
     pub fn status(&self) -> Status {
         match self {
             Self::Manifest | Self::TargetRoot(_) | Self::BuildScript => Status::Observed,
-            Self::Contained | Self::WorkspaceInput => Status::Inferred,
+            Self::Contained | Self::PathDependency(_) | Self::WorkspaceInput => Status::Inferred,
             Self::Unowned | Self::NoMetadata => Status::Unknown,
         }
     }
@@ -98,6 +101,15 @@ pub struct Evidence {
     pub impacts: Vec<Impact>,
 }
 
+impl Evidence {
+    /// True when some path could not be linked to any package. Such a path is
+    /// not proof of no effect: a consumer must treat it as possibly affecting
+    /// anything, for example by falling back to full validation.
+    pub fn has_unknown(&self) -> bool {
+        self.paths.iter().any(|path| path.status == Status::Unknown)
+    }
+}
+
 const WORKSPACE_INPUTS: [&[u8]; 6] = [
     b"Cargo.toml",
     b"Cargo.lock",
@@ -153,26 +165,58 @@ fn classify_in(workspace: &Workspace, path: &[u8]) -> (PathClass, Option<String>
     if WORKSPACE_INPUTS.contains(&path) {
         return (PathClass::WorkspaceInput, None);
     }
+    // Cargo names a target's source exactly, even outside the member's directory.
+    for package in &workspace.members {
+        if let Some(target) = package.targets.iter().find(|t| t.src.as_bytes() == path) {
+            let class = if target.is_build_script() {
+                PathClass::BuildScript
+            } else {
+                PathClass::TargetRoot(target.name.clone())
+            };
+            return (class, Some(package.name.clone()));
+        }
+    }
     let owner = workspace
         .members
         .iter()
         .filter(|package| inside(path, package.dir.as_bytes()))
         .max_by_key(|package| package.dir.len());
+    let owner_len = owner.map(|package| package.dir.len());
+    let vendored = path_dependency_dirs(workspace)
+        .filter(|dir| inside(path, dir.as_bytes()))
+        .filter(|dir| owner_len.is_none_or(|len| dir.len() > len))
+        .max_by_key(|dir| dir.len());
+    if let Some(dir) = vendored {
+        return (PathClass::PathDependency(dir.to_owned()), None);
+    }
     let Some(owner) = owner else {
         return (PathClass::Unowned, None);
     };
     let class = if path == join(&owner.dir, "Cargo.toml").as_bytes() {
         PathClass::Manifest
-    } else if let Some(target) = owner.targets.iter().find(|t| t.src.as_bytes() == path) {
-        if target.is_build_script() {
-            PathClass::BuildScript
-        } else {
-            PathClass::TargetRoot(target.name.clone())
-        }
     } else {
         PathClass::Contained
     };
     (class, Some(owner.name.clone()))
+}
+
+/// Directories of path dependencies that are not members.
+fn path_dependency_dirs(workspace: &Workspace) -> impl Iterator<Item = &str> {
+    workspace
+        .members
+        .iter()
+        .flat_map(|package| &package.dependencies)
+        .filter_map(|declared| match &declared.source {
+            Source::Path(dir) => Some(dir.as_str()),
+            _ => None,
+        })
+}
+
+fn declares_path(package: &Package, dir: &str) -> bool {
+    package
+        .dependencies
+        .iter()
+        .any(|declared| declared.source == Source::Path(dir.to_owned()))
 }
 
 fn inside(path: &[u8], dir: &[u8]) -> bool {
@@ -202,6 +246,12 @@ fn impacts_for(side: Side, snapshot: &Snapshot, paths: &[PathEvidence]) -> Vec<I
             (PathClass::WorkspaceInput, _) => {
                 workspace.members.iter().map(|p| p.name.as_str()).collect()
             }
+            (PathClass::PathDependency(dir), _) => workspace
+                .members
+                .iter()
+                .filter(|p| declares_path(p, dir))
+                .map(|p| p.name.as_str())
+                .collect(),
             (_, Some(package)) => vec![package.as_str()],
             (_, None) => Vec::new(),
         };

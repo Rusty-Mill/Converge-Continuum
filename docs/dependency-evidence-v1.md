@@ -30,11 +30,19 @@ line and exact arguments) and a status:
 ## Observation
 
 `CargoMetadata::observe(checkout, revision)` resolves the repository root, then
-requires `HEAD` to be `revision` (`RevisionMismatch`) and `git status --porcelain
---untracked-files=all` to be empty (`DirtyCheckout`), because an untracked
-`src/bin/*.rs` would change Cargo's target discovery. It runs `cargo metadata
---format-version 1 --no-deps --offline --manifest-path Cargo.toml` and checks the
-checkout again afterwards (`CheckoutModified`).
+requires `HEAD` to be `revision` (`RevisionMismatch`) and the work tree to hold
+exactly `HEAD` (`DirtyCheckout`): `git status --porcelain --untracked-files=all`
+is empty, no ignored file exists except a top-level `target/`, and no index entry
+is marked assume-unchanged or skip-worktree (which hide edits and sparse paths
+from `git status`). An untracked or ignored `src/bin/*.rs` would change Cargo's
+target discovery. It runs `cargo metadata --format-version 1 --no-deps --offline
+--manifest-path Cargo.toml` and checks the checkout again afterwards
+(`CheckoutModified`).
+
+Git runs with `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the other
+repository-redirecting variables removed. Cargo runs with every inherited
+`CARGO_*` variable except `CARGO_HOME` removed, and with `RUSTUP_TOOLCHAIN`,
+`RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER` and `RUSTFLAGS` removed.
 
 `--no-deps` reads only manifests in the checkout: no registry index, no network,
 no lockfile write. Declarations keep their requirement, kind, `optional`,
@@ -42,8 +50,12 @@ platform `cfg`, features and source, but registry versions are not resolved.
 
 Metadata is `Absent` with a reason, not an error, when the revision has no root
 `Cargo.toml`, Cargo rejects the manifest, or the root manifest belongs to a
-workspace outside the repository. An absent snapshot makes every path at that
-revision `Unknown`.
+workspace outside the repository. When Cargo ran, the absent snapshot keeps the
+analyzer, because a rejection can come from the analyzer (an older Cargo and a
+newer edition). An absent snapshot makes every path at that revision `Unknown`.
+
+Cargo reports target paths unnormalized (`a/../shared/tool.rs`); they are
+normalized lexically, and a path that leaves the repository matches nothing.
 
 ## Attribution
 
@@ -58,21 +70,31 @@ symlinks, gitlinks and non-UTF-8 paths are attributed by path bytes alone.
 | --- | --- | --- | --- |
 | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain[.toml]`, `.cargo/config[.toml]` | `WorkspaceInput` | Inferred | every member |
 | A member's `Cargo.toml` | `Manifest` | Observed | that member |
-| A `custom-build` target source | `BuildScript` | Observed | that member |
-| Any other target source | `TargetRoot` | Observed | that member |
+| A `custom-build` target source, wherever it is | `BuildScript` | Observed | that member |
+| Any other target source, wherever it is | `TargetRoot` | Observed | that member |
+| Under a non-member path dependency (excluded or vendored) | `PathDependency` | Inferred | every member declaring it |
 | Under a member directory | `Contained` | Inferred | that member |
 | Outside every member | `Unowned` | Unknown | none |
 | Revision without metadata | `NoMetadata` | Unknown | none |
 
-The owner is the member with the longest directory containing the path, so a
-nested member claims its own files and a root package claims the rest. A
-`Contained` file may not be compiled at all; containment over-approximates.
+An exact target source is matched first, across all members, since Cargo names
+it even outside the member's directory. Otherwise the owner is the longest
+containing directory, member or non-member path dependency, so a nested member
+claims its own files and a root package claims the rest. A `Contained` file may
+not be compiled at all; containment over-approximates. Test, bench and example
+targets are not told apart from library code, so their edits propagate like
+library edits: a deliberate over-approximation.
+
+An `Unknown` path is not proof of no effect. `Evidence::has_unknown` reports
+one, and a consumer must then treat the change as possibly affecting anything.
 
 ## Reverse dependencies
 
 Member-to-member edges come from path declarations whose directory is a member.
 An unconditional declaration is an `Observed` edge; an optional or
-platform-gated one is `Inferred`. Several declarations of one kind between the
+platform-gated one is `Inferred`. A registry or Git declaration with a member's
+name is an `Inferred` edge, because `[patch]` or `[replace]` may redirect it to
+the member and `--no-deps` does not report that. Several declarations of one kind between the
 same pair keep the strongest status.
 
 Impact propagates from directly affected members to their dependents. Normal and
@@ -99,13 +121,21 @@ script, feature-gated optional dependency, `cfg(windows)` dependency, dev-only
 test kit) in a real Git repository, imports a commit with `continuum-git`, runs
 the real `cargo` at both revisions and traces every changed path. It also covers
 a wrong revision, untracked and modified files, a missing and a broken manifest,
-and requires the checkout unchanged with no lockfile written.
+and requires the checkout unchanged with no lockfile written. Further cases: a
+`[[bin]]` outside its member, a vendored excluded path dependency, a
+`[patch]`-redirected member, ignored files, a skip-worktree entry, and the
+analyzer kept on a rejected manifest.
 
 ## Limits
 
 No Rusty Mill history is reachable from CI, so the sample is synthesized. The
 workspace must be at the repository root. Registry versions from `Cargo.lock`,
-`include`/`exclude`, `#[path]` modules, `include_str!` and other reads outside a
+Cargo configuration from `.cargo/config.toml` in parent directories of the
+checkout and in `CARGO_HOME` is honoured but not recorded, and through the rustup
+proxy a checkout's `rust-toolchain.toml` selects the toolchain (the recorded
+`--version` shows which). Target paths are compared as bytes, so on a
+case-insensitive file system a manifest path in another case degrades to
+`Contained`. `include`/`exclude`, `#[path]` modules, `include_str!` and other reads outside a
 member directory are not analyzed: a lockfile change is a workspace-wide hint,
 and a file outside every member is `Unknown`. Evidence is not yet emitted into
 the #900 graph; a later adapter maps it to graph observations.
