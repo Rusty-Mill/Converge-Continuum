@@ -1,0 +1,52 @@
+node repository:"repo:mill"
+node revision:"repo:mill"@1111111111111111111111111111111111111111
+node change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922
+node change:cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72
+node change:cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5
+node change:cc-change:v1:sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+node transaction:"txn:1@v1"
+node group:"group:1"
+node component:"repo:mill":"cli"
+node component:"repo:mill":"core"
+node file:"repo:mill":"Cargo.toml"
+node file:"repo:mill":"src/cli.rs"
+node file:"repo:mill":"src/lib.rs"
+node symbol:"core::run"
+node test:"core::tests::run"
+node agent:"agent:graph-test"
+node agent:"agent:reviewer"
+node work-item:"mill:900"
+node evidence:"ci:run-7"
+node metric:"ci:run-7/duration"
+edge revision:"repo:mill"@1111111111111111111111111111111111111111 -RevisionOf-> repository:"repo:mill" [Declared cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 @ revision:"repo:mill"@1111111111111111111111111111111111111111] [Declared cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 @ revision:"repo:mill"@1111111111111111111111111111111111111111] [Declared cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 -BasedOn-> revision:"repo:mill"@1111111111111111111111111111111111111111 [Declared cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 -DerivedFrom-> change:cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 [Declared cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 -Touches-> file:"repo:mill":"Cargo.toml" [Declared cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 -Touches-> file:"repo:mill":"src/lib.rs" [Declared cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 -AuthoredBy-> agent:"agent:graph-test" [Declared cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 -ForWorkItem-> work-item:"mill:900" [Declared cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 -BasedOn-> revision:"repo:mill"@1111111111111111111111111111111111111111 [Declared cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 -DerivedFrom-> change:cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 [Declared cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 -depends-on(required)-> change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 [Declared cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 -depends-on(optional)-> change:cc-change:v1:sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd [Declared cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 -WithdrawnBy-> agent:"agent:reviewer" [Declared cc-supersession:v1:sha256:a712c2c676e68c419e79630f0580bc294b7ac3516ee9f78d2e3937c7ce64c292]
+edge change:cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 -Touches-> file:"repo:mill":"src/cli.rs" [Declared cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 -AuthoredBy-> agent:"agent:graph-test" [Declared cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 -ForWorkItem-> work-item:"mill:900" [Declared cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 -BasedOn-> revision:"repo:mill"@1111111111111111111111111111111111111111 [Declared cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 -ReplacedBy-> change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 [Declared cc-supersession:v1:sha256:e7e77e2312d0d746c2e6060ebdd7417ff316510a22eafa8cca3b4fc5916d0988]
+edge change:cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 -Touches-> file:"repo:mill":"src/lib.rs" [Declared cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 -AuthoredBy-> agent:"agent:graph-test" [Declared cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge change:cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 -ForWorkItem-> work-item:"mill:900" [Declared cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge transaction:"txn:1@v1" -Includes-> change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 [Observed observation:"integration"/transaction:"txn:1@v1" @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge group:"group:1" -Groups-> transaction:"txn:1@v1" [Observed observation:"integration"/transaction:"txn:1@v1" @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge component:"repo:mill":"cli" -UsesComponent-> component:"repo:mill":"core" [Observed observation:"cargo"/component:"repo:mill":"cli" @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge component:"repo:mill":"core" -ComponentOf-> repository:"repo:mill" [Observed observation:"cargo"/component:"repo:mill":"core" @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge component:"repo:mill":"core" -Owns-> file:"repo:mill":"src/lib.rs" [Observed observation:"cargo"/component:"repo:mill":"core" @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge file:"repo:mill":"Cargo.toml" -FileOf-> repository:"repo:mill" [Declared cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge file:"repo:mill":"src/cli.rs" -FileOf-> repository:"repo:mill" [Declared cc-change:v1:sha256:5fe265aa38e681dd19a2993b8dcc8c7eb18e7675e14247863a4bf547b2a39f72 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge file:"repo:mill":"src/lib.rs" -FileOf-> repository:"repo:mill" [Declared cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 @ revision:"repo:mill"@1111111111111111111111111111111111111111] [Declared cc-change:v1:sha256:685ef1ca59a2c037caef01844b5668efc894dee918ec0964630310ab2396eda5 @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge file:"repo:mill":"src/lib.rs" -Defines-> symbol:"core::run" [Inferred observation:"symbols"/file:"repo:mill":"src/lib.rs" @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge test:"core::tests::run" -Covers-> symbol:"core::run" [Observed observation:"tests"/test:"core::tests::run" @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge evidence:"ci:run-7" -Supports-> change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 [Observed observation:"ci"/evidence:"ci:run-7" @ revision:"repo:mill"@1111111111111111111111111111111111111111]
+edge metric:"ci:run-7/duration" -Measures-> change:cc-change:v1:sha256:18dd14123fe567d729dcf35c2460b50d7bb0810ac722f01b7c02872520e25922 [Observed observation:"ci"/metric:"ci:run-7/duration" @ revision:"repo:mill"@1111111111111111111111111111111111111111]
