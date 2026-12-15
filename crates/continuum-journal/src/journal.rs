@@ -444,10 +444,8 @@ impl Journal {
     }
 
     /// Copy the tail to `quarantine/` in fixed-size chunks (memory stays bounded
-    /// however long the tail is), sync it, then cut it from the journal.
+    /// however long the tail is) and sync it; only then cut it from the journal.
     fn quarantine_tail(&mut self, offset: u64, len: u64) -> Result<PathBuf, JournalError> {
-        let path = self.path();
-        let quarantine = self.root.join("quarantine");
         let staged = self.root.join("tmp").join(format!(
             "tail-{offset}-{}-{}.tmp",
             std::process::id(),
@@ -456,34 +454,19 @@ impl Journal {
                 .map(|d| d.as_nanos())
                 .unwrap_or_default()
         ));
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-            .map_err(io_err("create quarantine staging file", &staged))?;
-        let digest = copy_range(&self.file, offset, len, &mut out)
-            .map_err(io_err("copy journal tail", &staged))?;
-        out.sync_all()
-            .map_err(io_err("sync quarantine staging file", &staged))?;
-        drop(out);
-        let target = quarantine.join(format!("tail-{offset}-{}", hex(&digest)));
-        match fs::hard_link(&staged, &target) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let existing = File::open(&target).map_err(io_err("read quarantine", &target))?;
-                let size = len - offset;
-                if copy_range(&existing, 0, size, &mut io::sink())
-                    .map_err(io_err("read quarantine", &target))?
-                    != digest
-                    || existing.metadata().map(|m| m.len()).ok() != Some(size)
-                {
-                    return Err(io_err("quarantine journal tail", &target)(e));
-                }
+        let quarantine = self.root.join("quarantine");
+        let target = match publish_tail(&self.file, offset, len, &staged, &quarantine) {
+            Ok(target) => target,
+            Err(e) => {
+                // Remove only this attempt's own staging file. A quarantine file
+                // that was already linked is a separate name and stays. The
+                // publication error is the one to report; a staging file that
+                // cannot be removed is listed by `verify` as pending staging.
+                let _ = fs::remove_file(&staged);
+                return Err(e);
             }
-            Err(e) => return Err(io_err("quarantine journal tail", &target)(e)),
-        }
-        sync_dir(&quarantine)?;
-        fs::remove_file(&staged).map_err(io_err("remove quarantine staging file", &staged))?;
+        };
+        let path = self.path();
         self.file
             .set_len(offset)
             .and_then(|()| self.file.sync_all())
@@ -491,6 +474,48 @@ impl Journal {
         self.end = offset;
         Ok(target)
     }
+}
+
+/// Stage bytes `[offset, len)` of `journal` in `staged`, fsync, hard-link them to
+/// `quarantine/tail-<offset>-<sha256>` (an existing link must hold the same
+/// bytes), sync `quarantine` and remove the staging name.
+fn publish_tail(
+    journal: &File,
+    offset: u64,
+    len: u64,
+    staged: &Path,
+    quarantine: &Path,
+) -> Result<PathBuf, JournalError> {
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staged)
+        .map_err(io_err("create quarantine staging file", staged))?;
+    let digest =
+        copy_range(journal, offset, len, &mut out).map_err(io_err("copy journal tail", staged))?;
+    out.sync_all()
+        .map_err(io_err("sync quarantine staging file", staged))?;
+    drop(out);
+    let target = quarantine.join(format!("tail-{offset}-{}", hex(&digest)));
+    match fs::hard_link(staged, &target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let read = io_err("read quarantine", &target);
+            let existing = File::open(&target).map_err(read)?;
+            let size = len - offset;
+            let same = existing.metadata().map(|m| m.len()).ok() == Some(size)
+                && copy_range(&existing, 0, size, &mut io::sink())
+                    .map_err(io_err("read quarantine", &target))?
+                    == digest;
+            if !same {
+                return Err(io_err("quarantine journal tail", &target)(e));
+            }
+        }
+        Err(e) => return Err(io_err("quarantine journal tail", &target)(e)),
+    }
+    sync_dir(quarantine)?;
+    fs::remove_file(staged).map_err(io_err("remove quarantine staging file", staged))?;
+    Ok(target)
 }
 
 /// Size of the buffer used to scan and copy a journal tail.

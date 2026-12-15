@@ -123,6 +123,11 @@ artifact set (the essential projections). For each frame:
   repeated key is `Corrupt { offset, reason }`. The journal is not opened and
   nothing is changed.
 
+If copying, syncing or linking the tail fails, open returns the error, removes
+only that attempt's staging file and leaves the journal bytes unchanged; the
+journal is truncated only after the quarantine file and its directory are
+synced. A failure-injection test blocks the quarantine name, then retries.
+
 Recovery memory is bounded: the tail is scanned and copied in 64 KiB chunks, and
 a frame body is read only after its header verifies (at most 16 MiB). A
 regression test quarantines a 64 MiB tail within a 4 MiB allocation budget.

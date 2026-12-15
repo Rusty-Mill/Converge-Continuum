@@ -315,6 +315,57 @@ fn torn_final_frame_is_quarantined_at_every_cut() {
     }
 }
 
+/// A failed quarantine publication leaves no staging file and no journal change,
+/// and recovery succeeds once the cause is gone.
+#[test]
+fn failed_quarantine_cleans_its_staging_and_retries() {
+    use sha2::{Digest as _, Sha256};
+    let dir = Dir::new("qfail");
+    let root = dir.root();
+    let (before, start) = {
+        let mut j = open(&root);
+        j.append(one("a", "s", ExpectedVersion::NoStream))
+            .expect("a");
+        let before = j.head();
+        let start = journal_len(&root) as usize;
+        j.append(one("b", "s", ExpectedVersion::Exact(1)))
+            .expect("b");
+        (before, start)
+    };
+    let full = fs::read(root.join("journal")).expect("read");
+    let torn = &full[..full.len() - 5];
+    fs::write(root.join("journal"), torn).expect("tear");
+    let tail = &torn[start..];
+    let hex: String = Sha256::digest(tail)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    // Injected failure: a directory occupies the quarantine name, so linking fails
+    // and the existing entry cannot be read as the same bytes.
+    let blocker = root.join("quarantine").join(format!("tail-{start}-{hex}"));
+    fs::create_dir(&blocker).expect("block quarantine name");
+
+    assert!(matches!(Journal::open(&root), Err(JournalError::Io(_))));
+    assert_eq!(
+        fs::read(root.join("journal")).expect("read"),
+        torn,
+        "journal unchanged"
+    );
+    assert_eq!(
+        fs::read_dir(root.join("tmp")).expect("list").count(),
+        0,
+        "no staging residue"
+    );
+    assert!(blocker.is_dir());
+
+    fs::remove_dir(&blocker).expect("unblock");
+    let (j, recovery) = Journal::open(&root).expect("retry");
+    assert_eq!(j.head(), before);
+    assert_eq!(recovery.quarantined.as_deref(), Some(blocker.as_path()));
+    assert_eq!(fs::read(&blocker).expect("quarantine"), tail);
+    assert_eq!(fs::read_dir(root.join("tmp")).expect("list").count(), 0);
+}
+
 #[test]
 fn garbled_final_frame_is_quarantined_not_deleted() {
     let dir = Dir::new("garbled");
