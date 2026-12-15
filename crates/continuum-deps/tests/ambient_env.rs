@@ -19,7 +19,8 @@ impl Drop for Repo {
 }
 
 impl Repo {
-    /// A work tree with one committed file, built with a cleared environment.
+    /// A one-package Cargo workspace, committed, built with a cleared
+    /// environment, so `observe` runs the real `cargo metadata`.
     fn new(name: &str, readme: &str) -> Self {
         let dir =
             std::env::temp_dir().join(format!("continuum-deps-env-{}-{name}", std::process::id()));
@@ -27,8 +28,13 @@ impl Repo {
         std::fs::create_dir_all(&dir).expect("repo dir");
         let repo = Self { dir };
         repo.git(&["init", "--quiet", "--object-format=sha1", "."]);
+        let manifest =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+        std::fs::write(repo.dir.join("Cargo.toml"), manifest).expect("manifest");
+        std::fs::create_dir_all(repo.dir.join("src")).expect("src");
+        std::fs::write(repo.dir.join("src/lib.rs"), "").expect("lib");
         std::fs::write(repo.dir.join("README"), readme).expect("write");
-        repo.git(&["add", "README"]);
+        repo.git(&["add", "--all"]);
         repo.git(&["commit", "--quiet", "-m", name]);
         repo
     }
@@ -66,7 +72,8 @@ impl Repo {
     }
 }
 
-/// Location variables point at `decoy`, whose `HEAD` differs. The `-c` and
+/// Location variables point at `decoy`, whose `HEAD` differs; alternates point
+/// at its object store, which only adds objects (set for completeness). The `-c` and
 /// `GIT_CONFIG_COUNT` variables each set `core.fileMode=false`, which would hide
 /// an exec-bit change from `git status`. `GIT_CONFIG` only affects the
 /// `git config` command, which `observe` never runs: set for completeness.
@@ -74,11 +81,15 @@ fn point_git_env_at(decoy: &Path) {
     let git_dir = decoy.join(".git");
     let config = decoy.join("hostile.config");
     std::fs::write(&config, "[core]\n\tfileMode = false\n").expect("config");
-    let vars: [(&str, OsString); 10] = [
+    let vars: [(&str, OsString); 11] = [
         ("GIT_DIR", git_dir.clone().into()),
         ("GIT_WORK_TREE", decoy.into()),
         ("GIT_COMMON_DIR", git_dir.clone().into()),
         ("GIT_OBJECT_DIRECTORY", git_dir.join("objects").into()),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            git_dir.join("objects").into(),
+        ),
         ("GIT_INDEX_FILE", git_dir.join("index").into()),
         ("GIT_CONFIG", config.into()),
         ("GIT_CONFIG_PARAMETERS", "'core.fileMode'='false'".into()),
@@ -99,6 +110,10 @@ fn observe_ignores_ambient_git_environment() {
     let repo = Repo::new("named", "named checkout\n");
     let head = repo.head();
     let clean = cargo.observe(&repo.dir, &head).expect("clean observe");
+    assert!(
+        matches!(clean.metadata, continuum_deps::Metadata::Observed { .. }),
+        "fixture must run cargo metadata: {clean:?}"
+    );
 
     let decoy = Repo::new("decoy", "decoy checkout\n");
     point_git_env_at(&decoy.dir);

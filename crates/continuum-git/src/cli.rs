@@ -61,7 +61,8 @@ const AMBIENT_ENV: [&str; 15] = [
 
 /// Clear every ambient repository-scoped Git variable on `command`, so a git
 /// child reads only the repository, and config, its arguments name. The one
-/// list for the workspace: every crate that starts git uses this.
+/// list for the workspace: every git child that names its own repository uses
+/// this.
 pub fn clear_ambient_env(command: &mut Command) -> &mut Command {
     for name in AMBIENT_ENV {
         command.env_remove(name);

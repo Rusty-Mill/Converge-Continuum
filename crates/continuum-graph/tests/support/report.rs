@@ -24,7 +24,8 @@ pub fn environment(scale: &str, shape: Shape, seed: u64) {
     };
     report("profile", profile);
     report("rustc", command("rustc", &["--version"]));
-    // `-dirty` marks a run of uncommitted code.
+    // `-dirty` marks a run of uncommitted code. The ambient environment is
+    // inherited on purpose: this describes whatever checkout the run is in.
     report(
         "git_head",
         command("git", &["describe", "--always", "--dirty", "--abbrev=7"]),
