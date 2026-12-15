@@ -6,12 +6,14 @@
 //! operation, and peak resident memory where the platform reports it. Every
 //! timed operation is checked against a cold rebuild, so a wrong result exits
 //! non-zero instead of reporting a time.
+#[path = "../tests/support/report.rs"]
+mod report;
 #[path = "../tests/support/workload.rs"]
 mod workload;
 
 use continuum_graph::{Applied, Direction, EdgeKind, Fact, Graph, TraversalLimits};
-use std::process::{Command, ExitCode};
-use std::time::{Duration, Instant};
+use report::{check, environment, proc_status_kib, report, report_per, report_time, timed};
+use std::process::ExitCode;
 use workload::{Shape, component, component_observations, shuffled, test_observations};
 
 const SEED: u64 = 905;
@@ -29,7 +31,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    environment(&scale, shape);
+    environment(&scale, shape, SEED);
     match run(shape) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
@@ -148,77 +150,4 @@ fn run(shape: Shape) -> Result<(), String> {
 
     report("peak_rss_kib", proc_status_kib("VmHWM:"));
     Ok(())
-}
-
-fn environment(scale: &str, shape: Shape) {
-    report("scale", scale);
-    report("components", shape.components);
-    report("files_per_component", shape.files_per_component);
-    report("os", std::env::consts::OS);
-    report("arch", std::env::consts::ARCH);
-    let cpus = std::thread::available_parallelism().map_or(0, usize::from);
-    report("cpus", cpus);
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    report("profile", profile);
-    report("rustc", command("rustc", &["--version"]));
-    report(
-        "git_head",
-        command("git", &["rev-parse", "--short", "HEAD"]),
-    );
-    report("seed", SEED);
-}
-
-/// First line of a command's output, or `unknown` when it cannot run.
-fn command(program: &str, args: &[&str]) -> String {
-    Command::new(program)
-        .args(args)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|text| text.lines().next().map(str::to_owned))
-        .unwrap_or_else(|| "unknown".to_owned())
-}
-
-/// A memory figure from `/proc/self/status` (Linux only): `VmRSS:` is the
-/// current resident set, `VmHWM:` its peak.
-fn proc_status_kib(field: &str) -> String {
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-        return "unavailable".to_owned();
-    };
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix(field))
-        .and_then(|rest| rest.split_whitespace().next())
-        .map_or_else(|| "unavailable".to_owned(), str::to_owned)
-}
-
-fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
-    let start = Instant::now();
-    let value = work();
-    (value, start.elapsed())
-}
-
-fn check(ok: bool, what: &str) -> Result<(), String> {
-    if ok {
-        return Ok(());
-    }
-    Err(what.to_owned())
-}
-
-fn report(key: &str, value: impl std::fmt::Display) {
-    println!("{key}={value}");
-}
-
-fn report_time(key: &str, duration: Duration) {
-    println!("{key}_ms={:.3}", duration.as_secs_f64() * 1e3);
-}
-
-fn report_per(key: &str, duration: Duration, count: usize) {
-    let micros = duration.as_secs_f64() * 1e6 / count.max(1) as f64;
-    println!("{key}_us={micros:.3}");
 }

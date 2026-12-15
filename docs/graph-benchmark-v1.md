@@ -1,16 +1,20 @@
 # Graph correctness and update cost, v1
 
 Mill Board #905 (M2). This is an acceptance suite and a benchmark for the core
-graph index in `crates/continuum-graph` ([contract](graph-v1.md)). It runs
+graph index in `crates/continuum-graph` ([contract](graph-v1.md)) and the
+impact queries over it in `crates/continuum-impact`
+([contract](impact-queries-v1.md)). It runs
 independently of any MCP or port delivery. It does not satisfy the historical
 moving-mainline replay gate, which belongs to #992.
 
 ## Scope
 
-This covers the core graph: apply, retract, re-observation, traversal and the
-text dump. The impact and integration-order queries of #903 were not on main
-when this was written, so they are not benchmarked here. Adding them is a
-follow-up that reuses the same workloads.
+This covers the core graph (apply, retract, re-observation, traversal and the
+text dump) and the graph queries of #903 (`impact` and `related`). The
+closure queries (`dependencies`, `order`) read a resolved closure, not the
+graph, and are covered by #984's tests. Both crates share one workload
+generator and one reporting module under `crates/continuum-graph/tests/support`;
+`continuum-impact` includes them by path, so no crate gains a dependency.
 
 ## Workloads
 
@@ -57,6 +61,19 @@ dependency.
 - **Large batch:** a 1,000-change, 4,000-file batch rebuilds identically from
   reversed input.
 
+`crates/continuum-impact/tests/scale.rs` checks the queries on the small shape:
+
+- **Order independence:** `impact` and `related` for every tenth change give
+  equal answers on a cold rebuild and on a shuffled incremental build.
+- **Stale edges:** every observed step is `Current` at the observation's
+  revision. After components are re-observed at a later revision, the queries
+  report component steps `Current` and the unrefreshed test steps `Stale` at
+  the earlier revision.
+- **Cycles:** impact through the cyclic `UsesComponent` ring terminates, reports
+  each node once and reaches every component.
+- **Limits:** a tight node limit sets `truncated` on both queries and caps the
+  answer at the limit.
+
 ## Benchmark
 
 ```sh
@@ -68,11 +85,21 @@ The output is `key=value` lines: environment (OS, architecture, CPUs, profile,
 memory from `/proc/self/status` on Linux. Each timed result is checked against
 a cold rebuild, and the run exits non-zero if one differs.
 
+```sh
+cargo run --release --locked -p continuum-impact --example bench -- small|medium|large
+```
+
+The query bench times `impact` and `related` for 100 changes spread over the
+workload, at an interactive bound (depth 8, at most 256 nodes) and effectively
+unbounded (depth 64). Every answer is checked against the same query on a
+shuffled build.
+
 ### Results
 
 These are single runs, so treat them as indicative rather than statistical.
 They used the release profile, rustc 1.99.1, Linux x86_64 with 4 CPUs, a
-shared cloud container, at main ba81b6c with seed 905.
+shared cloud container, with seed 905. Graph results are from main ba81b6c and
+query results from main c6a3903; the graph code is the same at both.
 
 | Measure | small | medium | large |
 | --- | --- | --- | --- |
@@ -89,6 +116,15 @@ shared cloud container, at main ba81b6c with seed 905.
 | Text dump | 5.4 ms (0.7 MB) | 61 ms (8 MB) | 311 ms (40 MB) |
 | Resident growth from the rebuild | 7 MiB | 80 MiB | 395 MiB |
 | Process peak | 36 MiB | 390 MiB | 1.9 GiB |
+
+| Query (per call, 100 samples) | small | medium | large |
+| --- | --- | --- | --- |
+| `impact`, depth 8 / 256 nodes | 0.16 ms | 1.1 ms (98 truncated) | 1.7 ms (100 truncated) |
+| `impact`, unbounded | 0.24 ms | 1.4 ms | 4.2 ms |
+| Mean nodes reached, unbounded | 42 | 203 | 403 |
+| `related`, depth 8 / 256 nodes | 0.20 ms | 0.81 ms | 2.2 ms (100 truncated) |
+| `related`, unbounded | 0.19 ms | 0.99 ms | 2.2 ms |
+| Mean related changes, unbounded | 75 | 177 | 444 |
 
 The process peak includes the benchmark's own copies: the fact list, a
 shuffled copy, several graph clones used for checks, and the dump strings. The
@@ -108,9 +144,15 @@ edge at the large shape.
   replacement retracts and reinserts the whole statement.
 - **Traversal:** it is cheap. A bounded neighborhood is capped by its node limit,
   and `truncated` reports when the limit binds.
+- **Queries:** a query costs milliseconds even at the large shape, which is far
+  below a rebuild (639 ms). Cost follows the answer size,
+  not the graph size: the ring and shared components make every change reach
+  every component here, which is close to a worst case. At the large shape the
+  interactive bound truncates every answer, so callers that need the complete
+  answer must raise the limits, and `truncated` tells them so.
 - **Text dump:** it is linear but large (about 340 bytes per edge). It is
   meant for fixtures, not storage.
-- **Not covered:** queries from #903, persistence and checkpoints (#985),
+- **Not covered:** persistence and checkpoints (#985),
   concurrent access, and real repository history. The workloads are
   synthetic. Timings come from one run on a shared container, with no warmup
   or repetition statistics, and memory is reported only on Linux.
