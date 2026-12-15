@@ -10,11 +10,11 @@ merges or authorizes anything.
 
 ## Scope
 
-`continuum-conflict` is an in-process library. `assess(store, target, roots,
-evidence)` resolves the candidate's dependency closure with
+`continuum-conflict` is an in-process library. `assess(store, git, target, roots,
+snapshots)` resolves the candidate's dependency closure with
 [`continuum_closure`](dependency-closure-v1.md). It then classifies every pair
 of closure members, using the exact path transitions of each published change
-and the optional per-change dependency evidence from
+and per-change dependency evidence computed with
 [`continuum_deps`](dependency-evidence-v1.md). It only reads.
 
 Out of scope:
@@ -59,13 +59,26 @@ apply on top of its dependency's result is the change-application step's job.
 
 ## Evidence
 
-Evidence is optional per member. It must be about that change: its base
-snapshot revision must equal the change's base revision, and its attributed paths
-must be exactly the change's paths. Otherwise the result is `EvidenceMismatch`.
-Evidence for a non-member is `UnrelatedEvidence`. Each participant records
-`Gap::NoEvidence` or `Gap::UnattributedPaths` (`Evidence::has_unknown`) and the
-base and result snapshots: the revisions and analyzer (tool, version, arguments)
-the evidence came from.
+The caller supplies, per member, only `Snapshots { base, result }`: Cargo
+metadata pinned at two revisions. Evidence is never taken from the caller, so it
+cannot be stale or truncated. Each member's snapshots are checked like this:
+
+1. The base snapshot's revision must equal the change's base revision.
+2. The result snapshot's revision must be a commit whose tree is exactly the
+   change's base tree with its transitions applied. This is checked through the
+   `continuum_git::ObjectReader` port with `verify_result_tree`, and every object
+   read is hash-verified. Git stays the authority for the binding.
+3. Attribution is recomputed here with `continuum_deps::attribute` from the
+   verified snapshots and the change's exact transitions.
+
+A wrong base, or a result commit for any other tree, is `EvidenceMismatch`. A
+result commit that cannot be read or verified is `AssessError::Git`. Snapshots
+for a non-member are `UnrelatedEvidence`.
+
+Each participant records the snapshots used: their revisions and analyzer (tool,
+version and arguments). It also records `Gap::NoEvidence` when no snapshots were
+supplied, or `Gap::UnattributedPaths` when some path maps to no package,
+including when metadata is absent at a pinned revision.
 
 ## Failures and dependency conflicts
 
@@ -130,9 +143,10 @@ the evidence history.
 - semantic risk inside one component and through a reverse dependency, with
   both statuses;
 - ordered chains, including transitive ones;
-- missing and unattributed evidence;
+- missing and unattributed evidence, and absent metadata;
 - every dependency-conflict outcome;
-- invalid roots, unrelated and mismatched evidence;
+- invalid roots, unrelated snapshots, a foreign result commit, a base at
+  another revision and an unreadable result commit;
 - determinism under root permutation, identity binding of the analyzer, the
   target and the evidence, and stored changes left untouched.
 
@@ -141,6 +155,10 @@ repository at their first push before any sync with main. The exact Git
 transitions are in `tests/fixtures/history.tsv`, and real minified
 `cargo metadata --no-deps` output for every base and result revision is in
 `tests/fixtures/metadata-*.json`, with absolute paths rewritten to `/repo`.
+`tests/fixtures/objects.txt` holds the real commit and tree objects, plus new
+blob kinds, so each result snapshot is verified against real Git objects in a
+shallow CI checkout. A test pins one PR's change to the other PR's real result
+commit and requires `EvidenceMismatch`.
 
 | Pair | Classified |
 | --- | --- |

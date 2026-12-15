@@ -4,13 +4,14 @@
 mod support;
 
 use continuum_conflict::*;
-use continuum_deps::{Analyzer, Evidence, Metadata, Snapshot, attribute, parse_metadata};
+use continuum_deps::{Analyzer, Metadata, Snapshot, parse_metadata};
 use continuum_kernel::*;
 use std::collections::{BTreeMap, BTreeSet};
 use support::*;
 
 const REPO: &str = "repo:converge-continuum";
 const HISTORY: &str = include_str!("fixtures/history.tsv");
+const OBJECTS: &str = include_str!("fixtures/objects.txt");
 
 fn metadata(short: &str) -> &'static str {
     match short {
@@ -75,7 +76,7 @@ fn snapshot(commit: &str) -> Snapshot {
 
 struct Real {
     change: PublishedChange,
-    evidence: Evidence,
+    snapshots: Snapshots,
     base: String,
 }
 
@@ -106,14 +107,13 @@ fn pair(name: &str) -> (Real, Real) {
             vec![],
             "agent:history",
         );
-        let evidence = attribute(
-            snapshot(first[2]),
-            snapshot(first[4]),
-            change.manifest().modifications(),
-        );
+        let snapshots = Snapshots {
+            base: snapshot(first[2]),
+            result: snapshot(first[4]),
+        };
         Real {
             change,
-            evidence,
+            snapshots,
             base: first[2].to_owned(),
         }
     });
@@ -126,22 +126,37 @@ fn pair(name: &str) -> (Real, Real) {
     pair
 }
 
-fn assessed(name: &str) -> (Pair, Real, Real) {
+/// The pair, and how many of its two changes have an evidence gap.
+fn assessed(name: &str) -> (Pair, usize) {
     let (x, y) = pair(name);
     let store = Memory::with(&[&x.change, &y.change]);
-    let evidence = [
-        (x.change.id().clone(), x.evidence.clone()),
-        (y.change.id().clone(), y.evidence.clone()),
+    let snapshots = [
+        (x.change.id().clone(), x.snapshots.clone()),
+        (y.change.id().clone(), y.snapshots.clone()),
     ]
     .into();
     let roots = [x.change.id().clone(), y.change.id().clone()];
-    let assessment =
-        assess(&store, &target(REPO, sha1(&x.base)), &roots, &evidence).expect("assess");
-    let Outcome::Resolved { mut pairs, .. } = assessment.outcome().clone() else {
+    let mut git = MemoryGit::load(OBJECTS);
+    let assessment = assess(
+        &store,
+        &mut git,
+        &target(REPO, sha1(&x.base)),
+        &roots,
+        &snapshots,
+    )
+    .expect("assess");
+    let Outcome::Resolved {
+        mut pairs,
+        participants,
+        ..
+    } = assessment.outcome().clone()
+    else {
         panic!("resolved");
     };
     assert_eq!(pairs.len(), 1);
-    (pairs.remove(0), x, y)
+    assert!(participants.iter().all(|p| p.gap != Some(Gap::NoEvidence)));
+    let gaps = participants.iter().filter(|p| p.gap.is_some()).count();
+    (pairs.remove(0), gaps)
 }
 
 fn overlaps(pair: &Pair) -> BTreeSet<String> {
@@ -179,7 +194,7 @@ fn names(list: &[&str]) -> BTreeSet<String> {
 /// against dfefa90: the real members-line conflict the second merge rebased.
 #[test]
 fn store_and_git_crates_conflict_on_workspace_files() {
-    let (pair, ..) = assessed("4-5");
+    let (pair, _) = assessed("4-5");
     assert_eq!(overlaps(&pair), names(&["Cargo.lock", "Cargo.toml"]));
     // Root manifests are workspace inputs, so every member at either revision is shared.
     assert!(shared(&pair).is_superset(&names(&["continuum-baseline", "continuum-kernel"])));
@@ -196,7 +211,7 @@ fn store_and_git_crates_conflict_on_workspace_files() {
 /// edits instead. Disjoint paths do not rule out the risk either way.
 #[test]
 fn api_and_kernel_lineage_are_disjoint_but_share_components() {
-    let (pair, ..) = assessed("6-7");
+    let (pair, _) = assessed("6-7");
     assert!(overlaps(&pair).is_empty(), "disjoint paths");
     assert!(shared(&pair).contains("continuum-kernel"));
     assert!(
@@ -210,7 +225,7 @@ fn api_and_kernel_lineage_are_disjoint_but_share_components() {
 /// disjoint paths; the suite dev-depends on the store and API it exercises.
 #[test]
 fn conformance_and_durable_refactor_share_the_tested_crates() {
-    let (pair, ..) = assessed("8-9");
+    let (pair, _) = assessed("8-9");
     assert!(overlaps(&pair).is_empty(), "disjoint paths");
     assert!(shared(&pair).is_superset(&names(&["continuum-api", "continuum-store"])));
     assert!(pair.kinds.contains(&Kind::SemanticRisk));
@@ -221,15 +236,10 @@ fn conformance_and_durable_refactor_share_the_tested_crates() {
 /// #12's root manifest edits reach every member, including continuum-git.
 #[test]
 fn git_hardening_and_closure_crate_are_flagged_through_workspace_inputs() {
-    let (pair, x, y) = assessed("11-12");
+    let (pair, gaps) = assessed("11-12");
     assert!(overlaps(&pair).is_empty(), "disjoint paths");
     assert!(shared(&pair).contains("continuum-git"));
-    let gaps = [x.evidence.has_unknown(), y.evidence.has_unknown()];
-    assert_eq!(
-        gaps.iter().filter(|g| **g).count(),
-        1,
-        "only #12 adds a doc"
-    );
+    assert_eq!(gaps, 1, "only #12 adds a doc");
     assert_eq!(pair.kinds, kinds(&[Kind::SemanticRisk, Kind::Unknown]));
 }
 
@@ -241,8 +251,10 @@ fn without_evidence_real_pairs_are_never_independent() {
         let (x, y) = pair(name);
         let store = Memory::with(&[&x.change, &y.change]);
         let roots = [x.change.id().clone(), y.change.id().clone()];
+        let mut git = MemoryGit::default();
         let assessment = assess(
             &store,
+            &mut git,
             &target(REPO, sha1(&x.base)),
             &roots,
             &BTreeMap::new(),
@@ -252,5 +264,30 @@ fn without_evidence_real_pairs_are_never_independent() {
         assert!(kinds.contains(&Kind::Unknown), "{name}");
         assert!(!kinds.contains(&Kind::Independent), "{name}");
         assert_eq!(kinds.contains(&Kind::Structural), name == "4-5", "{name}");
+    }
+}
+
+/// Snapshots pinned to the other PR's real result commit are rejected: the
+/// commit's tree is not this change's exact result.
+#[test]
+fn stale_result_snapshot_is_rejected_against_real_git() {
+    let (x, y) = pair("4-5");
+    let store = Memory::with(&[&x.change, &y.change]);
+    let swapped = Snapshots {
+        base: x.snapshots.base.clone(),
+        result: y.snapshots.result.clone(),
+    };
+    let snapshots = [(x.change.id().clone(), swapped)].into();
+    let mut git = MemoryGit::load(OBJECTS);
+    let roots = [x.change.id().clone(), y.change.id().clone()];
+    match assess(
+        &store,
+        &mut git,
+        &target(REPO, sha1(&x.base)),
+        &roots,
+        &snapshots,
+    ) {
+        Err(AssessError::EvidenceMismatch(id)) => assert_eq!(&id, x.change.id()),
+        other => panic!("expected EvidenceMismatch, got {other:?}"),
     }
 }

@@ -9,7 +9,8 @@ mod classify;
 mod record;
 
 use continuum_closure::{ClosureError, ClosureId, Incompatibility, Target, resolve};
-use continuum_deps::{Evidence, Snapshot, Status};
+use continuum_deps::{Snapshot, Status};
+use continuum_git::ObjectReader;
 use continuum_kernel::{ChangeId, GitPath, MAX_ITEMS};
 use continuum_store::ChangeStore;
 use sha2::{Digest, Sha256};
@@ -83,6 +84,14 @@ pub enum Gap {
     NoEvidence,
     /// Some paths could not be linked to any package (`Evidence::has_unknown`).
     UnattributedPaths,
+}
+
+/// Cargo metadata pinned for one change: at its base revision and at a commit
+/// whose tree is exactly the change's result. Both bindings are verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshots {
+    pub base: Snapshot,
+    pub result: Snapshot,
 }
 
 /// A member of the closure, with the provenance of the evidence used for it.
@@ -221,10 +230,16 @@ pub enum AssessError {
     /// Closure resolution failed for a reason other than a dependency conflict:
     /// invalid roots, a store read, corruption or a substituting adapter.
     Closure(ClosureError),
-    /// Evidence was supplied for a change outside the closure.
+    /// Snapshots were supplied for a change outside the closure.
     UnrelatedEvidence(ChangeId),
-    /// The evidence's base revision or paths do not match the change.
+    /// The base snapshot is not at the change's base revision, or the result
+    /// snapshot's commit tree is not the change's exact result.
     EvidenceMismatch(ChangeId),
+    /// Git could not verify a change's result snapshot.
+    Git {
+        change: ChangeId,
+        error: continuum_git::Error,
+    },
     /// More pairs than the schema-1 list limit, or an oversized field.
     LimitExceeded,
 }
@@ -235,6 +250,9 @@ impl fmt::Display for AssessError {
             Self::Closure(e) => write!(f, "assessment: {e}"),
             Self::UnrelatedEvidence(id) => write!(f, "assessment: evidence for non-member {id}"),
             Self::EvidenceMismatch(id) => write!(f, "assessment: evidence does not match {id}"),
+            Self::Git { change, error } => {
+                write!(f, "assessment: cannot verify result of {change}: {error}")
+            }
             Self::LimitExceeded => write!(f, "assessment: limit exceeded"),
         }
     }
@@ -244,6 +262,7 @@ impl std::error::Error for AssessError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Closure(e) => Some(e),
+            Self::Git { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -252,19 +271,22 @@ impl std::error::Error for AssessError {
 /// Assess the candidate formed by `roots` for `target`.
 ///
 /// Resolves the dependency closure, then classifies every pair of members.
-/// `evidence` maps members to their dependency evidence; a member without any is
-/// analyzed by paths only and marked `Unknown` in every concurrent pair.
+/// `snapshots` maps members to pinned Cargo metadata. Each is verified against
+/// the change through `git`, and dependency evidence is attributed here from the
+/// change's exact transitions, never taken from the caller. A member without
+/// snapshots is analyzed by paths only and is `Unknown` in every concurrent pair.
 pub fn assess<S: ChangeStore + ?Sized>(
     store: &S,
+    git: &mut dyn ObjectReader,
     target: &Target,
     roots: &[ChangeId],
-    evidence: &BTreeMap<ChangeId, Evidence>,
+    snapshots: &BTreeMap<ChangeId, Snapshots>,
 ) -> Result<Assessment, AssessError> {
     let mut sorted_roots = roots.to_vec();
     sorted_roots.sort();
     let outcome = match resolve(store, target, roots) {
         Ok(closure) => {
-            let (participants, pairs) = classify::classify(&closure, evidence)?;
+            let (participants, pairs) = classify::classify(&closure, git, snapshots)?;
             Outcome::Resolved {
                 closure: closure.id().clone(),
                 participants,

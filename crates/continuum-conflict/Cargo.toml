@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 continuum-closure = { path = "../continuum-closure" }
 continuum-deps = { path = "../continuum-deps" }
+continuum-git = { path = "../continuum-git" }
 continuum-kernel = { path = "../continuum-kernel" }
 continuum-store = { path = "../continuum-store" }
 sha2 = "0.10.9"

@@ -45,6 +45,7 @@ version = "0.1.0"
 dependencies = [
  "continuum-closure",
  "continuum-deps",
+ "continuum-git",
  "continuum-kernel",
  "continuum-store",
  "sha2",

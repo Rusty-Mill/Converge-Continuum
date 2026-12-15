@@ -1,9 +1,10 @@
 //! Pairwise classification over a resolved closure. Pure: no I/O.
 
-use crate::{AssessError, Finding, Gap, Kind, MAX_PAIRS, Pair, Participant, Relation};
+use crate::{AssessError, Finding, Gap, Kind, MAX_PAIRS, Pair, Participant, Relation, Snapshots};
 use continuum_closure::Closure;
-use continuum_deps::{Evidence, Status};
-use continuum_kernel::{ChangeId, GitPath, Modification, PublishedChange};
+use continuum_deps::{Evidence, Status, attribute};
+use continuum_git::{ObjectKind, ObjectReader, read_verified, verify_result_tree};
+use continuum_kernel::{ChangeId, GitObjectId, GitPath, Modification, PublishedChange};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What one member contributes to pair analysis.
@@ -18,9 +19,10 @@ struct Member<'a> {
 
 pub(crate) fn classify(
     closure: &Closure,
-    evidence: &BTreeMap<ChangeId, Evidence>,
+    git: &mut dyn ObjectReader,
+    snapshots: &BTreeMap<ChangeId, Snapshots>,
 ) -> Result<(Vec<Participant>, Vec<Pair>), AssessError> {
-    let members = members(closure, evidence)?;
+    let members = members(closure, git, snapshots)?;
     let count = members.len();
     if count.saturating_sub(1).saturating_mul(count) / 2 > MAX_PAIRS {
         return Err(AssessError::LimitExceeded);
@@ -29,9 +31,9 @@ pub(crate) fn classify(
         .iter()
         .map(|m| Participant {
             change: m.change.id().clone(),
-            evidence: evidence
+            evidence: snapshots
                 .get(m.change.id())
-                .map(|e| (e.base.clone(), e.result.clone())),
+                .map(|s| (s.base.clone(), s.result.clone())),
             gap: m.gap,
         })
         .collect();
@@ -47,10 +49,11 @@ pub(crate) fn classify(
 /// Members sorted by change ID, with transitive dependencies and evidence checked.
 fn members<'a>(
     closure: &'a Closure,
-    evidence: &BTreeMap<ChangeId, Evidence>,
+    git: &mut dyn ObjectReader,
+    snapshots: &BTreeMap<ChangeId, Snapshots>,
 ) -> Result<Vec<Member<'a>>, AssessError> {
     let ids: BTreeSet<&ChangeId> = closure.members().iter().map(|c| c.id()).collect();
-    if let Some(unrelated) = evidence.keys().find(|id| !ids.contains(id)) {
+    if let Some(unrelated) = snapshots.keys().find(|id| !ids.contains(id)) {
         return Err(AssessError::UnrelatedEvidence(unrelated.clone()));
     }
     // Closure members come dependencies first, so one pass sees every dependency.
@@ -67,15 +70,15 @@ fn members<'a>(
     }
     let mut members = Vec::with_capacity(closure.members().len());
     for change in closure.members() {
-        let found = evidence.get(change.id());
-        if let Some(e) = found {
-            check_evidence(change, e)?;
-        }
+        let found = match snapshots.get(change.id()) {
+            None => None,
+            Some(pinned) => Some(evidence(git, change, pinned)?),
+        };
         members.push(Member {
             change,
             depends_on: depends_on.remove(change.id()).unwrap_or_default(),
-            components: found.map(components),
-            gap: match found {
+            components: found.as_ref().map(components),
+            gap: match &found {
                 None => Some(Gap::NoEvidence),
                 Some(e) if e.has_unknown() => Some(Gap::UnattributedPaths),
                 Some(_) => None,
@@ -86,15 +89,45 @@ fn members<'a>(
     Ok(members)
 }
 
-/// Evidence must be about this change: its base revision and exactly its paths.
-fn check_evidence(change: &PublishedChange, evidence: &Evidence) -> Result<(), AssessError> {
+/// Verify both snapshots against the change, then attribute its exact transitions.
+fn evidence(
+    git: &mut dyn ObjectReader,
+    change: &PublishedChange,
+    pinned: &Snapshots,
+) -> Result<Evidence, AssessError> {
     let manifest = change.manifest();
-    let paths: BTreeSet<&GitPath> = manifest.modifications().iter().map(|m| &m.path).collect();
-    let attributed: BTreeSet<&GitPath> = evidence.paths.iter().map(|p| &p.path).collect();
-    if evidence.base.revision != manifest.base().revision || paths != attributed {
-        return Err(AssessError::EvidenceMismatch(change.id().clone()));
+    let mismatch = || AssessError::EvidenceMismatch(change.id().clone());
+    if pinned.base.revision != manifest.base().revision {
+        return Err(mismatch());
     }
-    Ok(())
+    let git_error = |error| AssessError::Git {
+        change: change.id().clone(),
+        error,
+    };
+    let tree = commit_tree(git, &pinned.result.revision).map_err(git_error)?;
+    match verify_result_tree(git, &manifest.base().tree, manifest.modifications(), &tree) {
+        Ok(()) => {}
+        Err(continuum_git::Error::ResultMismatch { .. }) => return Err(mismatch()),
+        Err(error) => return Err(git_error(error)),
+    }
+    Ok(attribute(
+        pinned.base.clone(),
+        pinned.result.clone(),
+        manifest.modifications(),
+    ))
+}
+
+/// The tree of a verified commit object: its first header line, `tree <hex>`.
+fn commit_tree(
+    git: &mut dyn ObjectReader,
+    commit: &GitObjectId,
+) -> Result<GitObjectId, continuum_git::Error> {
+    let bytes = read_verified(git, commit, ObjectKind::Commit)?;
+    let malformed = || continuum_git::Error::MalformedCommit(commit.clone());
+    let line = bytes.split(|b| *b == b'\n').next().ok_or_else(malformed)?;
+    let hex = line.strip_prefix(b"tree ").ok_or_else(malformed)?;
+    let hex = std::str::from_utf8(hex).map_err(|_| malformed())?;
+    GitObjectId::from_hex(commit.format(), hex).map_err(|_| malformed())
 }
 
 /// Each impacted package with the strongest status over both revisions.

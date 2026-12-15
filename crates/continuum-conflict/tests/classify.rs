@@ -2,8 +2,8 @@ mod support;
 
 use continuum_conflict::*;
 use continuum_deps::{
-    Analyzer, Declared, DepKind, Evidence, Metadata, Package, Snapshot, Source, Status,
-    Target as CargoTarget, Workspace, attribute,
+    Analyzer, Declared, DepKind, Metadata, Package, Snapshot, Source, Status,
+    Target as CargoTarget, Workspace,
 };
 use continuum_kernel::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,9 +13,6 @@ const REPO: &str = "repo:example";
 
 fn oid(byte: u8) -> GitObjectId {
     GitObjectId::Sha1([byte; 20])
-}
-fn base() -> (GitObjectId, GitObjectId) {
-    (oid(0x11), oid(0x12))
 }
 fn path(text: &str) -> GitPath {
     GitPath::new(text.as_bytes().to_vec()).expect("path")
@@ -34,8 +31,46 @@ fn add(text: &str, after: u8) -> Modification {
         after: state(oid(after)),
     }
 }
+thread_local! {
+    /// Git objects for every change built in this test thread.
+    static GIT: std::cell::RefCell<MemoryGit> = std::cell::RefCell::new(MemoryGit::default());
+}
+/// The change's base tree holds exactly its `before` states.
+fn change_in(
+    repository: &str,
+    mods: Vec<Modification>,
+    deps: Vec<Dependency>,
+    actor: &str,
+) -> PublishedChange {
+    let files: Vec<(Vec<u8>, FileState)> = mods
+        .iter()
+        .filter_map(|m| m.before.clone().map(|s| (m.path.as_bytes().to_vec(), s)))
+        .collect();
+    let view: Vec<(&[u8], &FileState)> = files.iter().map(|(p, s)| (p.as_slice(), s)).collect();
+    let tree = GIT.with(|g| g.borrow_mut().tree(&view));
+    publish(repository, (oid(0x11), tree), mods, deps, actor)
+}
 fn change(mods: Vec<Modification>, deps: Vec<Dependency>, actor: &str) -> PublishedChange {
-    publish(REPO, base(), mods, deps, actor)
+    change_in(REPO, mods, deps, actor)
+}
+/// Commit the change's exact result and pin metadata at its base and that commit.
+fn pin(change: &PublishedChange) -> Snapshots {
+    let files: Vec<(Vec<u8>, FileState)> = change
+        .manifest()
+        .modifications()
+        .iter()
+        .filter_map(|m| m.after.clone().map(|s| (m.path.as_bytes().to_vec(), s)))
+        .collect();
+    let view: Vec<(&[u8], &FileState)> = files.iter().map(|(p, s)| (p.as_slice(), s)).collect();
+    let commit = GIT.with(|g| {
+        let mut g = g.borrow_mut();
+        let tree = g.tree(&view);
+        g.commit(&tree)
+    });
+    Snapshots {
+        base: snapshot(change.manifest().base().revision.clone()),
+        result: snapshot(commit),
+    }
 }
 fn requires(change: &PublishedChange) -> Dependency {
     Dependency {
@@ -88,15 +123,19 @@ fn snapshot(revision: GitObjectId) -> Snapshot {
         },
     }
 }
-fn evidence(change: &PublishedChange) -> Evidence {
-    let mods = change.manifest().modifications();
-    attribute(snapshot(oid(0x11)), snapshot(oid(0x44)), mods)
+fn with_evidence(changes: &[&PublishedChange]) -> BTreeMap<ChangeId, Snapshots> {
+    changes.iter().map(|c| (c.id().clone(), pin(c))).collect()
 }
-fn with_evidence(changes: &[&PublishedChange]) -> BTreeMap<ChangeId, Evidence> {
-    changes
-        .iter()
-        .map(|c| (c.id().clone(), evidence(c)))
-        .collect()
+fn assess(
+    store: &Memory,
+    target: &continuum_closure::Target,
+    roots: &[ChangeId],
+    snapshots: &BTreeMap<ChangeId, Snapshots>,
+) -> Result<Assessment, AssessError> {
+    GIT.with(|g| {
+        let mut git = g.borrow_mut();
+        continuum_conflict::assess(store, &mut *git, target, roots, snapshots)
+    })
 }
 fn roots(changes: &[&PublishedChange]) -> Vec<ChangeId> {
     changes.iter().map(|c| c.id().clone()).collect()
@@ -149,32 +188,27 @@ fn no_detected_interaction_is_independent() {
             })
             .collect(),
     };
-    let snap = |revision| Snapshot {
-        revision,
-        metadata: Metadata::Observed {
-            analyzer: Analyzer {
-                tool: "cargo".into(),
-                version: "cargo 1.99.1".into(),
-                args: vec![],
-            },
-            workspace: unrelated.clone(),
-        },
-    };
     let a = change(vec![edit("crates/app/src/lib.rs", 1, 2)], vec![], "agent:a");
     let b = change(
         vec![edit("crates/core/src/lib.rs", 3, 4)],
         vec![],
         "agent:b",
     );
+    let rewire = |mut snapshot: Snapshot| {
+        if let Metadata::Observed { workspace, .. } = &mut snapshot.metadata {
+            *workspace = unrelated.clone();
+        }
+        snapshot
+    };
     let evidence: BTreeMap<_, _> = [&a, &b]
         .iter()
         .map(|c| {
-            let e = attribute(
-                snap(oid(0x11)),
-                snap(oid(0x44)),
-                c.manifest().modifications(),
-            );
-            (c.id().clone(), e)
+            let pinned = pin(c);
+            let pinned = Snapshots {
+                base: rewire(pinned.base),
+                result: rewire(pinned.result),
+            };
+            (c.id().clone(), pinned)
         })
         .collect();
     let store = Memory::with(&[&a, &b]);
@@ -366,13 +400,7 @@ fn unresolved_closure_is_a_dependency_conflict() {
     );
     assert_eq!(assessed.kinds(), kinds(&[Kind::Dependency]));
 
-    let other = publish(
-        "repo:other",
-        base(),
-        vec![edit("x", 1, 2)],
-        vec![],
-        "agent:o",
-    );
+    let other = change_in("repo:other", vec![edit("x", 1, 2)], vec![], "agent:o");
     let store = Memory::with(&[&other]);
     let assessed = assess(&store, &target(), &roots(&[&other]), &BTreeMap::new()).expect("assess");
     assert!(matches!(
@@ -409,20 +437,52 @@ fn invalid_requests_and_evidence_fail() {
         Err(AssessError::UnrelatedEvidence(id)) => assert_eq!(&id, b.id()),
         other => panic!("expected UnrelatedEvidence, got {other:?}"),
     }
-    // Evidence computed for b's paths, filed under a.
-    let wrong: BTreeMap<_, _> = [(a.id().clone(), evidence(&b))].into();
+    // Snapshots pinned to b's result, filed under a: a stale or foreign result.
+    let wrong: BTreeMap<_, _> = [(a.id().clone(), pin(&b))].into();
     match assess(&store, &target(), &roots(&[&a]), &wrong) {
         Err(AssessError::EvidenceMismatch(id)) => assert_eq!(&id, a.id()),
         other => panic!("expected EvidenceMismatch, got {other:?}"),
     }
-    // Evidence at another base revision.
-    let mut moved = evidence(&a);
+    // A base snapshot at another revision.
+    let mut moved = pin(&a);
     moved.base.revision = oid(0x99);
     let moved: BTreeMap<_, _> = [(a.id().clone(), moved)].into();
     assert!(matches!(
         assess(&store, &target(), &roots(&[&a]), &moved),
         Err(AssessError::EvidenceMismatch(_))
     ));
+    // A result commit Git does not hold.
+    let mut absent = pin(&a);
+    absent.result.revision = oid(0x98);
+    let absent: BTreeMap<_, _> = [(a.id().clone(), absent)].into();
+    match assess(&store, &target(), &roots(&[&a]), &absent) {
+        Err(AssessError::Git { change, .. }) => assert_eq!(&change, a.id()),
+        other => panic!("expected Git, got {other:?}"),
+    }
+}
+
+/// Absent metadata at a pinned revision leaves every path unattributed, so the
+/// pair is Unknown and never Independent.
+#[test]
+fn absent_metadata_is_unknown() {
+    let a = change(vec![edit("crates/app/src/lib.rs", 1, 2)], vec![], "agent:a");
+    let b = change(
+        vec![edit("crates/core/src/lib.rs", 3, 4)],
+        vec![],
+        "agent:b",
+    );
+    let store = Memory::with(&[&a, &b]);
+    let mut pinned = with_evidence(&[&a, &b]);
+    if let Some(s) = pinned.get_mut(a.id()) {
+        s.result.metadata = Metadata::Absent {
+            reason: "no Cargo.toml".into(),
+            analyzer: None,
+        };
+    }
+    let assessed = assess(&store, &target(), &roots(&[&a, &b]), &pinned).expect("assess");
+    let pair = only_pair(&assessed);
+    assert!(pair.kinds.contains(&Kind::Unknown));
+    assert!(!pair.kinds.contains(&Kind::Independent));
 }
 
 #[test]
