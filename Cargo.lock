@@ -40,6 +40,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-conflict"
+version = "0.1.0"
+dependencies = [
+ "continuum-closure",
+ "continuum-deps",
+ "continuum-git",
+ "continuum-kernel",
+ "continuum-store",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-conformance"
 version = "0.1.0"
 dependencies = [
@@ -73,6 +85,16 @@ name = "continuum-graph"
 version = "0.1.0"
 dependencies = [
  "continuum-kernel",
+]
+
+[[package]]
+name = "continuum-impact"
+version = "0.1.0"
+dependencies = [
+ "continuum-closure",
+ "continuum-graph",
+ "continuum-kernel",
+ "continuum-store",
 ]
 
 [[package]]
