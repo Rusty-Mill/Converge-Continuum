@@ -2,6 +2,8 @@
 //! `rusty_mcp_server` stdio loop on in-memory pipes.
 
 use continuum_closure::{Target, resolve};
+use continuum_conflict::assess;
+use continuum_git::{Error as GitError, ObjectFormat, ObjectKind, ObjectReader};
 use continuum_graph::*;
 use continuum_intel::{Scope, Snapshot};
 use continuum_intel_mcp::{Host, server};
@@ -114,8 +116,59 @@ fn host(scope: &[&str], snapshot: u64) -> (Host, PublishedChange, PublishedChang
         closure,
         snapshot: Snapshot(snapshot),
         scope: Scope::new(scope.iter().map(|s| s.to_string())),
+        assessment: None,
     };
     (host, a, b)
+}
+
+/// No snapshots are supplied, so assessment never reads Git.
+struct NoGit;
+impl ObjectReader for NoGit {
+    fn format(&self) -> ObjectFormat {
+        ObjectFormat::Sha1
+    }
+    fn read(&mut self, id: &GitObjectId) -> Result<Option<(ObjectKind, Vec<u8>)>, GitError> {
+        Err(GitError::MissingObject(id.clone()))
+    }
+    fn kind(&mut self, id: &GitObjectId) -> Result<Option<ObjectKind>, GitError> {
+        Err(GitError::MissingObject(id.clone()))
+    }
+}
+
+/// `b` requires `a`; `c` is concurrent and also writes `src/a.rs`. The assessment
+/// is of `assessed_roots`, which may differ from the closure's roots.
+fn conflict_host(assessed_roots: &[usize]) -> (Host, [PublishedChange; 3]) {
+    let a = change(1, &["src/a.rs"], vec![]);
+    let required = Dependency {
+        change: a.id().clone(),
+        kind: DependencyKind::Required,
+    };
+    let b = change(2, &["src/b.rs"], vec![required]);
+    let c = change(3, &["src/a.rs", "src/c.rs"], vec![]);
+    let store = Memory::default();
+    for published in [&a, &b, &c] {
+        store.publish(published).expect("store");
+    }
+    let target = Target {
+        repository: MILL.into(),
+        revision: commit(0x11),
+    };
+    let changes = [a, b, c];
+    let roots = [changes[1].id().clone(), changes[2].id().clone()];
+    let closure = resolve(&store, &target, &roots).expect("closure");
+    let assessed: Vec<ChangeId> = assessed_roots
+        .iter()
+        .map(|i| changes[*i].id().clone())
+        .collect();
+    let assessment = assess(&store, &mut NoGit, &target, &assessed, &BTreeMap::new());
+    let host = Host {
+        graph: Graph::rebuild(changes.clone().map(Fact::Change)),
+        closure,
+        snapshot: Snapshot(1),
+        scope: Scope::new([MILL.to_owned()]),
+        assessment: Some(assessment.expect("assess")),
+    };
+    (host, changes)
 }
 
 #[derive(Clone, Default)]
@@ -201,7 +254,7 @@ fn str_of<'v>(value: &'v Value, key: &str) -> &'v str {
 }
 
 #[test]
-fn lists_four_read_only_tools() {
+fn lists_five_read_only_tools() {
     let (host, _, _) = host(&[MILL], 1);
     let replies = session(host, &[Value::object()]);
     let tools = replies[&2]
@@ -215,7 +268,8 @@ fn lists_four_read_only_tools() {
             "change_impact",
             "related_changes",
             "change_dependencies",
-            "integration_order"
+            "integration_order",
+            "change_conflicts"
         ]
     );
     for tool in tools {
@@ -352,4 +406,145 @@ fn refusals_are_readable_tool_errors() {
     let (value, failed) = structured(&refused, 2);
     assert!(failed);
     assert_eq!(str_of(&value, "error"), "unauthorized");
+}
+
+#[test]
+fn conflicts_explain_each_pair_with_its_evidence() {
+    let (h, [a, b, c]) = conflict_host(&[1, 2]);
+    let replies = session(h, &[call("change_conflicts", Value::object())]);
+    let (answer, failed) = structured(&replies, 2);
+    assert!(!failed);
+    let assessment = answer.get("assessment").expect("assessment");
+    assert!(str_of(assessment, "id").starts_with("cc-assessment:v1:"));
+    assert_eq!(str_of(assessment, "detector"), "continuum-conflict");
+    let items = answer
+        .get("items")
+        .and_then(Value::as_array)
+        .expect("items");
+    assert_eq!(items.len(), 3);
+    let involves = |item: &&Value, x: &PublishedChange, y: &PublishedChange| {
+        let ends = [str_of(item, "first"), str_of(item, "second")];
+        ends.contains(&x.id().to_string().as_str()) && ends.contains(&y.id().to_string().as_str())
+    };
+    let classes = |item: &Value| -> Vec<String> {
+        let list = item
+            .get("classes")
+            .and_then(Value::as_array)
+            .expect("classes");
+        list.iter()
+            .map(|v| v.as_str().expect("class").to_owned())
+            .collect()
+    };
+
+    let ab = items.iter().find(|i| involves(i, &a, &b)).expect("a-b");
+    assert_eq!(classes(ab), ["structural_dependency"]);
+    let ordered = ab.pointer("/relation/ordered").expect("ordered");
+    assert_eq!(str_of(ordered, "dependency"), a.id().to_string());
+
+    let ac = items.iter().find(|i| involves(i, &a, &c)).expect("a-c");
+    assert_eq!(str_of(ac, "relation"), "concurrent");
+    assert_eq!(classes(ac), ["structural", "unknown"]);
+    let overlap = ac.pointer("/findings/0").expect("finding");
+    assert_eq!(str_of(overlap, "kind"), "overlapping_path");
+    assert_eq!(str_of(overlap, "path"), "src/a.rs");
+    let side = ac.pointer("/evidence/first").expect("side");
+    assert_eq!(str_of(side, "gap"), "no_evidence");
+    assert_eq!(side.get("base"), Some(&Value::Null));
+    assert!(
+        answer
+            .get("unknowns")
+            .and_then(Value::as_array)
+            .expect("unknowns")
+            .is_empty()
+    );
+}
+
+#[test]
+fn conflict_cursors_round_trip_with_and_without_a_change() {
+    let (h, [_, _, c]) = conflict_host(&[1, 2]);
+    let whole = session(h, &[call("change_conflicts", Value::object())]);
+    let (whole, _) = structured(&whole, 2);
+    let all = whole
+        .get("items")
+        .and_then(Value::as_array)
+        .expect("items")
+        .clone();
+
+    for first in [
+        args(&[("page", Value::from(1u64))]),
+        args(&[
+            ("change", Value::from(c.id().to_string())),
+            ("page", Value::from(1u64)),
+        ]),
+    ] {
+        let narrowed = first.get("change").is_some();
+        let mut joined = vec![];
+        let mut request = first;
+        loop {
+            let (h, _) = conflict_host(&[1, 2]);
+            let replies = session(h, &[call("change_conflicts", request)]);
+            let (page, failed) = structured(&replies, 2);
+            assert!(!failed);
+            let items = page.get("items").and_then(Value::as_array).expect("items");
+            joined.extend(items.iter().cloned());
+            let Some(next) = page.get("next").and_then(Value::as_str) else {
+                break;
+            };
+            request = args(&[("cursor", Value::from(next))]);
+        }
+        let expected: Vec<Value> = all
+            .iter()
+            .filter(|i| {
+                !narrowed
+                    || [str_of(i, "first"), str_of(i, "second")]
+                        .contains(&c.id().to_string().as_str())
+            })
+            .cloned()
+            .collect();
+        assert_eq!(joined, expected);
+    }
+}
+
+#[test]
+fn bound_assessment_answers_order_and_mismatch_is_refused() {
+    let (h, _) = conflict_host(&[1, 2]);
+    let replies = session(h, &[call("integration_order", Value::object())]);
+    let (order, failed) = structured(&replies, 2);
+    assert!(!failed);
+    let unknowns = order
+        .get("unknowns")
+        .and_then(Value::as_array)
+        .expect("unknowns");
+    assert!(unknowns.is_empty());
+
+    let (h, _) = conflict_host(&[1]);
+    let cases = [
+        call("change_conflicts", Value::object()),
+        call("integration_order", Value::object()),
+    ];
+    let replies = session(h, &cases);
+    for id in [2, 3] {
+        let (value, failed) = structured(&replies, id);
+        assert!(failed);
+        assert_eq!(str_of(&value, "error"), "assessment_mismatch");
+    }
+}
+
+#[test]
+fn without_an_assessment_conflicts_are_unassessed() {
+    let (host, a, _) = host(&[MILL], 1);
+    let id = Value::from(a.id().to_string());
+    let cases = [
+        call("change_conflicts", args(&[("change", id)])),
+        call("change_conflicts", args(&[("depth", Value::from(2u64))])),
+    ];
+    let replies = session(host, &cases);
+    let (answer, failed) = structured(&replies, 2);
+    assert!(!failed);
+    assert_eq!(answer.get("assessment"), Some(&Value::Null));
+    let unknown = answer.pointer("/unknowns/0").expect("unknown");
+    assert_eq!(str_of(unknown, "kind"), "interaction_unassessed");
+    let (refused, failed) = structured(&replies, 3);
+    assert!(failed);
+    assert_eq!(str_of(&refused, "error"), "invalid_arguments");
 }

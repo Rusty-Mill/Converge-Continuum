@@ -101,6 +101,8 @@ name = "continuum-intel"
 version = "0.1.0"
 dependencies = [
  "continuum-closure",
+ "continuum-conflict",
+ "continuum-git",
  "continuum-graph",
  "continuum-impact",
  "continuum-kernel",
@@ -112,6 +114,9 @@ name = "continuum-intel-mcp"
 version = "0.1.0"
 dependencies = [
  "continuum-closure",
+ "continuum-conflict",
+ "continuum-deps",
+ "continuum-git",
  "continuum-graph",
  "continuum-impact",
  "continuum-intel",

@@ -11,6 +11,7 @@ pub use args::{DEFAULT_DEPTH, DEFAULT_NODES, DEFAULT_PAGE};
 
 use args::{Call, ToolKind};
 use continuum_closure::Closure;
+use continuum_conflict::Assessment;
 use continuum_graph::Graph;
 use continuum_intel::{IntelError, Intelligence, MAX_DEPTH, MAX_NODES, MAX_PAGE, Scope, Snapshot};
 use rusty_mcp_server::json::Value;
@@ -25,6 +26,9 @@ pub struct Host {
     pub closure: Closure,
     pub snapshot: Snapshot,
     pub scope: Scope,
+    /// A #902 conflict assessment of `closure`, if one was made; `change_conflicts`
+    /// reports interaction unassessed without it.
+    pub assessment: Option<Assessment>,
 }
 
 /// A server offering the read-only query tools over `host`. Serve it with
@@ -48,6 +52,13 @@ pub fn server(host: Host) -> Result<Server, BuildError> {
 
 fn run(host: &Host, kind: ToolKind, call: &CallToolParams) -> CallToolResult {
     let intel = Intelligence::new(&host.graph, &host.closure, host.snapshot);
+    let intel = match &host.assessment {
+        Some(assessment) => match intel.with_assessment(assessment) {
+            Ok(bound) => bound,
+            Err(e) => return failure(error_code(&e), &e.to_string()),
+        },
+        None => intel,
+    };
     let answer = match args::parse(kind, call.arguments.as_ref()) {
         Ok(Call::Query(request, budget)) => intel.query(&host.scope, request, budget),
         Ok(Call::Resume(cursor)) => intel.resume(&host.scope, &cursor),
@@ -81,6 +92,7 @@ fn error_code(e: &IntelError) -> &'static str {
         IntelError::Unauthorized => "unauthorized",
         IntelError::InvalidBudget => "invalid_budget",
         IntelError::StaleCursor => "stale_cursor",
+        IntelError::AssessmentMismatch => "assessment_mismatch",
         IntelError::Query(_) => "query_refused",
     }
 }
@@ -103,6 +115,12 @@ fn tool(kind: ToolKind) -> Tool {
             "Candidate integration order of the closure, with the reason for each position \
              and overlapping-path hints. A recommendation only."
         }
+        ToolKind::Conflicts => {
+            "Why closure members may conflict: every member pair (or those involving \
+             `change`) with its relation, classes (independent, structural_dependency, \
+             structural, semantic_risk, unknown), findings, and the evidence revisions and \
+             gaps of each side. No class proves semantic compatibility."
+        }
     };
     let mut tool = Tool::new(kind.name(), schema(kind));
     tool.description = Some(description.to_owned());
@@ -119,8 +137,10 @@ fn schema(kind: ToolKind) -> Value {
     let mut properties = Value::object();
     properties.insert("cursor", text("`next` from the previous page; use alone"));
     properties.insert("page", integer(1, MAX_PAGE, DEFAULT_PAGE, "items per page"));
-    if kind.takes_change() {
+    if kind.change_arg() != args::ChangeArg::None {
         properties.insert("change", text("cc-change:v1:sha256:<hex> id"));
+    }
+    if kind.takes_limits() {
         properties.insert(
             "depth",
             integer(0, MAX_DEPTH, DEFAULT_DEPTH, "max path edges"),

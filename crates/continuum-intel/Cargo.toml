@@ -6,9 +6,11 @@ publish = false
 
 [dependencies]
 continuum-closure = { path = "../continuum-closure" }
+continuum-conflict = { path = "../continuum-conflict" }
 continuum-graph = { path = "../continuum-graph" }
 continuum-impact = { path = "../continuum-impact" }
 continuum-kernel = { path = "../continuum-kernel" }
 
 [dev-dependencies]
+continuum-git = { path = "../continuum-git" }
 continuum-store = { path = "../continuum-store" }

@@ -3,10 +3,12 @@
 
 use crate::args::{ToolKind, encode_cursor};
 use continuum_closure::{Availability, Deferred, Incompatibility};
+use continuum_conflict::{Finding as Interaction, Gap, Kind, Pair, Participant, Relation as Order};
+use continuum_deps::Status;
 use continuum_graph::{Basis, Edge, NodeId};
 use continuum_impact::{Finding, Freshness, Relation, Step, Unknown};
 use continuum_intel::{Answer, Evidence, IntelError, Intelligence, Item, Scope};
-use continuum_kernel::{DependencyKind, GitPath};
+use continuum_kernel::{ChangeId, DependencyKind, GitObjectId, GitPath};
 use rusty_mcp_server::json::Value;
 
 /// One page as `structuredContent`.
@@ -28,9 +30,22 @@ pub fn answer(
         Some(cursor) => Value::from(encode_cursor(tool, cursor)),
         None => Value::Null,
     };
+    let assessment = match intel.assessment() {
+        Some(a) => {
+            let detector = a.detector();
+            let mut one = Value::object();
+            one.insert("id", a.id().to_string())
+                .insert("detector", detector.name)
+                .insert("version", detector.version)
+                .insert("method", detector.method);
+            one
+        }
+        None => Value::Null,
+    };
     let mut out = Value::object();
     out.insert("snapshot", answer.snapshot.0)
         .insert("closure", answer.closure.to_string())
+        .insert("assessment", assessment)
         .insert("revision", answer.revision.to_string())
         .insert("total", answer.total as u64)
         .insert("partial", answer.partial)
@@ -86,8 +101,114 @@ fn item(intel: &Intelligence<'_>, scope: &Scope, item: &Item) -> Result<Value, I
             out = evidence(e);
             out.insert("kind", "evidence");
         }
+        Item::Pair(p) => out = pair(intel, p),
     }
     Ok(out)
+}
+
+/// A classified pair; each side carries the evidence revisions and gap behind it.
+fn pair(intel: &Intelligence<'_>, p: &Pair) -> Value {
+    let kinds: Vec<Value> = p.kinds.iter().map(|k| Value::from(class(*k))).collect();
+    let findings: Vec<Value> = p.findings.iter().map(interaction).collect();
+    let mut sides = Value::object();
+    sides
+        .insert("first", side(&p.first, intel.participant(&p.first)))
+        .insert("second", side(&p.second, intel.participant(&p.second)));
+    let mut out = Value::object();
+    out.insert("kind", "pair")
+        .insert("first", p.first.to_string())
+        .insert("second", p.second.to_string())
+        .insert("relation", order(&p.relation))
+        .insert("classes", kinds)
+        .insert("findings", findings)
+        .insert("evidence", sides);
+    out
+}
+
+fn order(relation: &Order) -> Value {
+    match relation {
+        Order::Concurrent => Value::from("concurrent"),
+        Order::Ordered {
+            dependency,
+            dependent,
+        } => {
+            let mut out = Value::object();
+            out.insert("dependency", dependency.to_string())
+                .insert("dependent", dependent.to_string());
+            let mut wrapped = Value::object();
+            wrapped.insert("ordered", out);
+            wrapped
+        }
+    }
+}
+
+fn interaction(finding: &Interaction) -> Value {
+    let mut out = Value::object();
+    match finding {
+        Interaction::OverlappingPath { path: p, identical } => {
+            out.insert("kind", "overlapping_path")
+                .insert("path", path(p))
+                .insert("identical", *identical);
+        }
+        Interaction::NestedPath { file, nested } => {
+            out.insert("kind", "nested_path")
+                .insert("file", path(file))
+                .insert("nested", path(nested));
+        }
+        Interaction::SharedComponent {
+            package,
+            first,
+            second,
+        } => {
+            out.insert("kind", "shared_component")
+                .insert("package", package.as_str())
+                .insert("first", status(*first))
+                .insert("second", status(*second));
+        }
+    }
+    out
+}
+
+fn side(change: &ChangeId, participant: Option<&Participant>) -> Value {
+    let snapshots = participant.and_then(|p| p.evidence.as_ref());
+    let revision = |id: Option<&GitObjectId>| match id {
+        Some(id) => Value::from(hex(id)),
+        None => Value::Null,
+    };
+    let gap = match participant.and_then(|p| p.gap) {
+        Some(Gap::NoEvidence) => Value::from("no_evidence"),
+        Some(Gap::UnattributedPaths) => Value::from("unattributed_paths"),
+        None => Value::Null,
+    };
+    let mut out = Value::object();
+    out.insert("change", change.to_string())
+        .insert("base", revision(snapshots.map(|(b, _)| &b.revision)))
+        .insert("result", revision(snapshots.map(|(_, r)| &r.revision)))
+        .insert("gap", gap);
+    out
+}
+
+fn class(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Independent => "independent",
+        Kind::StructuralDependency => "structural_dependency",
+        Kind::Structural => "structural",
+        Kind::Dependency => "dependency",
+        Kind::SemanticRisk => "semantic_risk",
+        Kind::Unknown => "unknown",
+    }
+}
+
+fn status(status: Status) -> &'static str {
+    match status {
+        Status::Unknown => "unknown",
+        Status::Inferred => "inferred",
+        Status::Observed => "observed",
+    }
+}
+
+fn hex(id: &GitObjectId) -> String {
+    id.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn finding(
