@@ -95,7 +95,8 @@ pub struct Impact {
 pub struct Evidence {
     pub base: Snapshot,
     pub result: Snapshot,
-    /// Sorted by side, then path bytes.
+    /// One entry per owning member of a path; sorted by side, path bytes,
+    /// then package.
     pub paths: Vec<PathEvidence>,
     /// Sorted by side, then package name.
     pub impacts: Vec<Impact>,
@@ -129,13 +130,13 @@ pub fn attribute(base: Snapshot, result: Snapshot, modifications: &[Modification
     let mut paths = Vec::new();
     for modification in modifications {
         if modification.before.is_some() {
-            paths.push(classify(Side::Base, &base, &modification.path));
+            paths.extend(classify(Side::Base, &base, &modification.path));
         }
         if modification.after.is_some() {
-            paths.push(classify(Side::Result, &result, &modification.path));
+            paths.extend(classify(Side::Result, &result, &modification.path));
         }
     }
-    paths.sort_by(|a, b| (a.side, &a.path).cmp(&(b.side, &b.path)));
+    paths.sort_by(|a, b| (a.side, &a.path, &a.package).cmp(&(b.side, &b.path, &b.package)));
     paths.dedup();
     let mut impacts = impacts_for(Side::Base, &base, &paths);
     impacts.extend(impacts_for(Side::Result, &result, &paths));
@@ -147,25 +148,32 @@ pub fn attribute(base: Snapshot, result: Snapshot, modifications: &[Modification
     }
 }
 
-fn classify(side: Side, snapshot: &Snapshot, path: &GitPath) -> PathEvidence {
-    let (class, package) = match &snapshot.metadata {
-        Metadata::Absent { .. } => (PathClass::NoMetadata, None),
+/// One entry per member the path belongs to; a path that no member claims
+/// gets a single entry without a package.
+fn classify(side: Side, snapshot: &Snapshot, path: &GitPath) -> Vec<PathEvidence> {
+    let found = match &snapshot.metadata {
+        Metadata::Absent { .. } => vec![(PathClass::NoMetadata, None)],
         Metadata::Observed { workspace, .. } => classify_in(workspace, path.as_bytes()),
     };
-    PathEvidence {
-        side,
-        path: path.clone(),
-        status: class.status(),
-        class,
-        package,
-    }
+    found
+        .into_iter()
+        .map(|(class, package)| PathEvidence {
+            side,
+            path: path.clone(),
+            status: class.status(),
+            class,
+            package,
+        })
+        .collect()
 }
 
-fn classify_in(workspace: &Workspace, path: &[u8]) -> (PathClass, Option<String>) {
+fn classify_in(workspace: &Workspace, path: &[u8]) -> Vec<(PathClass, Option<String>)> {
     if WORKSPACE_INPUTS.contains(&path) {
-        return (PathClass::WorkspaceInput, None);
+        return vec![(PathClass::WorkspaceInput, None)];
     }
-    // Cargo names a target's source exactly, even outside the member's directory.
+    // Cargo names a target's source exactly, even outside the member's
+    // directory, and two members may share one source: every one counts.
+    let mut found: Vec<(PathClass, Option<String>)> = Vec::new();
     for package in &workspace.members {
         if let Some(target) = package.targets.iter().find(|t| t.src.as_bytes() == path) {
             let class = if target.is_build_script() {
@@ -173,9 +181,19 @@ fn classify_in(workspace: &Workspace, path: &[u8]) -> (PathClass, Option<String>
             } else {
                 PathClass::TargetRoot(target.name.clone())
             };
-            return (class, Some(package.name.clone()));
+            found.push((class, Some(package.name.clone())));
         }
     }
+    let (class, package) = classify_by_directory(workspace, path);
+    let claimed = found.iter().any(|(_, owner)| *owner == package);
+    if found.is_empty() || (package.is_some() && !claimed) {
+        found.push((class, package));
+    }
+    found
+}
+
+/// Containment: the longest member or non-member path dependency directory.
+fn classify_by_directory(workspace: &Workspace, path: &[u8]) -> (PathClass, Option<String>) {
     let owner = workspace
         .members
         .iter()

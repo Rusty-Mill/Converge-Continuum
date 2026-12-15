@@ -78,8 +78,10 @@ symlinks, gitlinks and non-UTF-8 paths are attributed by path bytes alone.
 | Outside every member | `Unowned` | Unknown | none |
 | Revision without metadata | `NoMetadata` | Unknown | none |
 
-An exact target source is matched first, across all members, since Cargo names
-it even outside the member's directory. Otherwise the owner is the longest
+A path gets one entry per member it belongs to. Every member with a target
+whose source is exactly the path claims it, since Cargo names it even outside
+the member's directory and two members may share one source; the directory
+owner is added when it is not among them. Otherwise the owner is the longest
 containing directory, member or non-member path dependency, so a nested member
 claims its own files and a root package claims the rest. A `Contained` file may
 not be compiled at all; containment over-approximates. Test, bench and example

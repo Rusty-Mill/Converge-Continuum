@@ -507,3 +507,54 @@ fn path_dependencies_outside_the_repository_are_marked() {
         .count();
     assert_eq!(outside, 1);
 }
+
+#[test]
+fn a_shared_target_source_impacts_every_member_using_it() {
+    let mut a = package("a", "a", vec![]);
+    a.targets.push(Target {
+        name: "shared".to_owned(),
+        kinds: vec!["bin".to_owned()],
+        src: "b/src/lib.rs".to_owned(),
+    });
+    let mut b = package("b", "b", vec![]);
+    b.targets.push(Target {
+        name: "b".to_owned(),
+        kinds: vec!["lib".to_owned()],
+        src: "b/src/lib.rs".to_owned(),
+    });
+    let c = package("c", "c", vec![on("b", DepKind::Normal, false, None)]);
+    let workspace = Workspace {
+        members: vec![a, b, c],
+    };
+    let evidence = run(&workspace, &[edit("b/src/lib.rs"), edit("b/src/util.rs")]);
+    let classes: Vec<_> = evidence
+        .paths
+        .iter()
+        .filter(|p| p.side == Side::Result)
+        .map(|p| {
+            (
+                p.path.as_bytes(),
+                p.class.clone(),
+                p.package.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            (
+                &b"b/src/lib.rs"[..],
+                PathClass::TargetRoot("shared".to_owned()),
+                "a".to_owned()
+            ),
+            (
+                &b"b/src/lib.rs"[..],
+                PathClass::TargetRoot("b".to_owned()),
+                "b".to_owned()
+            ),
+            (&b"b/src/util.rs"[..], PathClass::Contained, "b".to_owned()),
+        ]
+    );
+    let found = impacted(&evidence, Side::Result);
+    assert_eq!(names(&found), ["a", "b", "c"]);
+}
