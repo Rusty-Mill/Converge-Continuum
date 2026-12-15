@@ -87,6 +87,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-impact"
+version = "0.1.0"
+dependencies = [
+ "continuum-closure",
+ "continuum-graph",
+ "continuum-kernel",
+ "continuum-store",
+]
+
+[[package]]
 name = "continuum-kernel"
 version = "0.1.0"
 dependencies = [

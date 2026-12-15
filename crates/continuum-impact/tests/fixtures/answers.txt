@@ -1,0 +1,28 @@
+impact a: file:"repo:mill":"src/lib.rs" <= Touches change:cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca->file:"repo:mill":"src/lib.rs" declared
+impact a: symbol:"core::run" <= Touches change:cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca->file:"repo:mill":"src/lib.rs" declared / Defines file:"repo:mill":"src/lib.rs"->symbol:"core::run" current
+impact a: component:"repo:mill":"core" <= Touches change:cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca->file:"repo:mill":"src/lib.rs" declared / Owns component:"repo:mill":"core"->file:"repo:mill":"src/lib.rs" current
+impact a: test:"core::tests::run" <= Touches change:cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca->file:"repo:mill":"src/lib.rs" declared / Defines file:"repo:mill":"src/lib.rs"->symbol:"core::run" current / Covers test:"core::tests::run"->symbol:"core::run" current
+impact a: component:"repo:mill":"cli" <= Touches change:cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca->file:"repo:mill":"src/lib.rs" declared / Owns component:"repo:mill":"core"->file:"repo:mill":"src/lib.rs" current / UsesComponent component:"repo:mill":"cli"->component:"repo:mill":"core" stale@revision:"repo:mill"@1010101010101010101010101010101010101010
+impact a: component:"repo:mill":"app" <= Touches change:cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca->file:"repo:mill":"src/lib.rs" declared / Owns component:"repo:mill":"core"->file:"repo:mill":"src/lib.rs" current / UsesComponent component:"repo:mill":"cli"->component:"repo:mill":"core" stale@revision:"repo:mill"@1010101010101010101010101010101010101010 / UsesComponent component:"repo:mill":"app"->component:"repo:mill":"cli" current
+impact a: change:cc-change:v1:sha256:887b0f22f2f9c95afe3ce5fbcc2411b72b55161d08a86d27e528054789fe5a3a <= depends-on(optional) change:cc-change:v1:sha256:887b0f22f2f9c95afe3ce5fbcc2411b72b55161d08a86d27e528054789fe5a3a->change:cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca declared
+impact a: change:cc-change:v1:sha256:cd0826e3362afe751865ec4fc7327c6480e3e8a28f73eda0abb2ec8a843afcc7 <= depends-on(required) change:cc-change:v1:sha256:cd0826e3362afe751865ec4fc7327c6480e3e8a28f73eda0abb2ec8a843afcc7->change:cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca declared
+impact a: change:cc-change:v1:sha256:934578e8dba27c57dc5cf3e6b797e09bd1f81e7d52dc04a4ee414d39c7bd055c <= depends-on(required) change:cc-change:v1:sha256:cd0826e3362afe751865ec4fc7327c6480e3e8a28f73eda0abb2ec8a843afcc7->change:cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca declared / depends-on(required) change:cc-change:v1:sha256:934578e8dba27c57dc5cf3e6b797e09bd1f81e7d52dc04a4ee414d39c7bd055c->change:cc-change:v1:sha256:cd0826e3362afe751865ec4fc7327c6480e3e8a28f73eda0abb2ec8a843afcc7 declared
+related a: change:cc-change:v1:sha256:61843bca3513571e67e133fa50504da7d63f8a45830661dedf4c590972ba7cb3 Ancestry
+related a: change:cc-change:v1:sha256:887b0f22f2f9c95afe3ce5fbcc2411b72b55161d08a86d27e528054789fe5a3a Dependency
+related a: change:cc-change:v1:sha256:9fff798bb8c3b0399d6b14523cda58debef7711476234da1a660fc0ff85c253e SharedComponent
+related a: change:cc-change:v1:sha256:9fff798bb8c3b0399d6b14523cda58debef7711476234da1a660fc0ff85c253e Supersession
+related a: change:cc-change:v1:sha256:cd0826e3362afe751865ec4fc7327c6480e3e8a28f73eda0abb2ec8a843afcc7 SharedPath
+related a: change:cc-change:v1:sha256:cd0826e3362afe751865ec4fc7327c6480e3e8a28f73eda0abb2ec8a843afcc7 Dependency
+impact c: file:"repo:mill":"src/cli.rs" <= Touches change:cc-change:v1:sha256:934578e8dba27c57dc5cf3e6b797e09bd1f81e7d52dc04a4ee414d39c7bd055c->file:"repo:mill":"src/cli.rs" declared
+impact c: component:"repo:mill":"cli" <= Touches change:cc-change:v1:sha256:934578e8dba27c57dc5cf3e6b797e09bd1f81e7d52dc04a4ee414d39c7bd055c->file:"repo:mill":"src/cli.rs" declared / Owns component:"repo:mill":"cli"->file:"repo:mill":"src/cli.rs" stale@revision:"repo:mill"@1010101010101010101010101010101010101010
+impact c: component:"repo:mill":"app" <= Touches change:cc-change:v1:sha256:934578e8dba27c57dc5cf3e6b797e09bd1f81e7d52dc04a4ee414d39c7bd055c->file:"repo:mill":"src/cli.rs" declared / Owns component:"repo:mill":"cli"->file:"repo:mill":"src/cli.rs" stale@revision:"repo:mill"@1010101010101010101010101010101010101010 / UsesComponent component:"repo:mill":"app"->component:"repo:mill":"cli" current
+impact c unknown: uncovered file:"repo:mill":"src/cli.rs"
+related c: change:cc-change:v1:sha256:cd0826e3362afe751865ec4fc7327c6480e3e8a28f73eda0abb2ec8a843afcc7 Dependency
+related c: change:cc-change:v1:sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd Dependency
+impact e: file:"repo:mill":"docs/x.md" <= Touches change:cc-change:v1:sha256:595e99dd112af6579036daca5f6a5f5ff24262acb67a796e2687908aade348e9->file:"repo:mill":"docs/x.md" declared
+impact e unknown: unowned file:"repo:mill":"docs/x.md"
+impact e unknown: uncovered file:"repo:mill":"docs/x.md"
+order: cc-change:v1:sha256:595e99dd112af6579036daca5f6a5f5ff24262acb67a796e2687908aade348e9 after 0
+order: cc-change:v1:sha256:b015e49af2c4035d6e9779c22a09c240f359c1cd7a4d35ac79168cea99cf06ca after 0
+order: cc-change:v1:sha256:cd0826e3362afe751865ec4fc7327c6480e3e8a28f73eda0abb2ec8a843afcc7 after 1
+order: cc-change:v1:sha256:934578e8dba27c57dc5cf3e6b797e09bd1f81e7d52dc04a4ee414d39c7bd055c after 1
