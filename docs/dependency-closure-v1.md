@@ -29,7 +29,12 @@ history, #985) and the derived graph (#900). Ancestry (`parents`) and supersessi
   re-verified by the store on this read.
 - Order: every member after each of its dependencies that is a member (required or
   optional), ties broken by change ID bytes. The order is a function of the set.
-- `deferred` lists optional dependencies whose target is not a member.
+- `deferred` lists optional dependencies whose target is not a member, each with
+  the `Availability` observed in the store: `Available`, `Absent`,
+  `Incompatible(reason)` or `Corrupt`. Optional references are resolved and
+  classified this way, but never added. Availability is reported, not bound into
+  the closure identity: the set does not depend on it. A corrupt optional target is
+  a status, not a failure, and is left as found; an I/O failure still fails.
 
 The closure is pinned by exact IDs. A superseded change stays in the closure;
 choosing a replacement is a new resolution over new roots, never a silent
@@ -38,8 +43,9 @@ the same changes always yields an equal `Closure` and identity.
 
 ## Failures
 
-Nothing is written on any path and the first failure in ID-ordered traversal is
-reported, so failures are deterministic too.
+Nothing is written on any path. The traversal frontier is processed lowest change
+ID first, so the reported failure is a function of the stored changes and the
+roots, not of request order.
 
 | Error | Meaning |
 | --- | --- |
@@ -67,15 +73,14 @@ The specification lists "dependency declaration policy and whether change cycles
 can be resolved automatically" as an open decision. This slice:
 
 - **Optional dependencies do not pull a change in.** They only order members that
-  are present for another reason and are otherwise reported as `deferred`, whether
-  or not the target is stored. Open: whether an available optional dependency
-  should join the closure, and whether a deferred optional needs review.
+  are present for another reason and are otherwise reported as `deferred` with
+  their availability. Open: whether an available optional dependency should join
+  the closure, and whether a deferred optional (above all an absent, incompatible
+  or corrupt one) needs review or should block.
 - **Cycles are rejected, never resolved.** Regrouping changes before publication
   is the specification's remedy; any automatic resolution needs a decision.
 - **Missing required dependencies fail the whole resolution.** There is no partial
   closure. Open: whether a policy may waive one.
-- **Optional references to a corrupt change** outside the closure are not read and
-  so not reported. Open: whether resolution should scan them.
 
 ## Closure record
 
@@ -103,7 +108,9 @@ records belongs with the evidence history.
 and combined roots, repeat and permuted resolution, identity binding of roots and
 target revision, missing required dependencies and roots, invalid roots, a corrupt
 stored dependency left unrepaired, a substituting port, optional dependencies
-absent and present, ordering by an optional edge against ID order, repository and
+absent, present, incompatible and corrupt (availability not in the identity),
+ordering by an optional edge against ID order, repeat resolution over two
+adapters, a deterministic first failure among several, too many roots, repository and
 Git object format incompatibility, a superseded dependency kept exactly, and
 unchanged stored bytes and IDs. `tests/fixtures/closure-v1.{hex,id}` is an
 independently assembled Python `struct`/`hashlib` vector for the chain, including

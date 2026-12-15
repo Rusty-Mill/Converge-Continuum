@@ -189,18 +189,70 @@ fn unrelated_roots_resolve_independently_and_together() {
 fn repeat_resolution_is_deterministic() {
     let a = change(1, &[]);
     let b = change(2, &[required(&a)]);
-    let c = change(3, &[required(&a)]);
+    let c = change(3, &[required(&a), optional(&b)]);
     let roots = [b.id().clone(), c.id().clone()];
-    let first = resolve(&Memory::with(&[&a, &b, &c]), &target(), &roots).expect("first");
-    let again = resolve(&Memory::with(&[&c, &b, &a]), &target(), &roots).expect("again");
+    let memory = Memory::with(&[&a, &b, &c]);
+    let first = resolve(&memory, &target(), &roots).expect("first");
+    let again = resolve(&memory, &target(), &roots).expect("again");
     let permuted = [c.id().clone(), b.id().clone()];
-    let swapped = resolve(&Memory::with(&[&a, &b, &c]), &target(), &permuted).expect("swap");
+    let swapped = resolve(&memory, &target(), &permuted).expect("swap");
+    // A different adapter (on-disk, reference-checked) holding the same changes.
+    let scratch = Scratch::new("determinism");
+    let local = scratch.store();
+    for change in [&a, &b, &c] {
+        local.publish(change).expect("publish");
+    }
+    let adapter = resolve(&local, &target(), &roots).expect("local");
     assert_eq!(first, again);
     assert_eq!(first, swapped);
+    assert_eq!(first, adapter);
     assert_eq!(
         first.id().to_string().len(),
         "cc-closure:v1:sha256:".len() + 64
     );
+}
+
+#[test]
+fn first_failure_is_deterministic() {
+    let x = change(1, &[]);
+    let y = change(2, &[]);
+    let z = change(3, &[]);
+    let root = change(4, &[required(&x), required(&y)]);
+    let other = change(5, &[required(&z)]);
+    let store = Memory::with(&[&root, &other]);
+    // Several required changes are missing; the same one is reported every time,
+    // whatever the root order.
+    let mut reported = Vec::new();
+    for roots in [
+        [root.id().clone(), other.id().clone()],
+        [other.id().clone(), root.id().clone()],
+    ] {
+        for _ in 0..3 {
+            match resolve(&store, &target(), &roots) {
+                Err(ClosureError::MissingRequired { change, missing }) => {
+                    reported.push((change, missing))
+                }
+                other => panic!("expected MissingRequired, got {other:?}"),
+            }
+        }
+    }
+    assert!([x.id(), y.id(), z.id()].contains(&&reported[0].1));
+    assert!(reported.iter().all(|r| r == &reported[0]));
+}
+
+#[test]
+fn too_many_roots_fail_before_any_read() {
+    let roots: Vec<ChangeId> = (0..=MAX_ITEMS as u32)
+        .map(|n| {
+            let mut digest = [0u8; 32];
+            digest[..4].copy_from_slice(&n.to_be_bytes());
+            ChangeId::from_parts(1, 1, digest).expect("id")
+        })
+        .collect();
+    assert!(matches!(
+        resolve(&Memory::default(), &target(), &roots),
+        Err(ClosureError::LimitExceeded)
+    ));
 }
 
 #[test]
@@ -302,16 +354,63 @@ fn substituted_read_fails() {
 fn optional_dependency_is_deferred_not_pulled_in() {
     let a = change(1, &[]);
     let b = change(2, &[optional(&a)]);
-    let deferred = [Deferred {
-        change: b.id().clone(),
-        optional: a.id().clone(),
-    }];
+    let deferred = |availability| {
+        vec![Deferred {
+            change: b.id().clone(),
+            optional: a.id().clone(),
+            availability,
+        }]
+    };
     // Absent or present, an optional dependency adds no member.
-    for store in [Memory::with(&[&b]), Memory::with(&[&a, &b])] {
+    for (store, availability) in [
+        (Memory::with(&[&b]), Availability::Absent),
+        (Memory::with(&[&a, &b]), Availability::Available),
+    ] {
         let closure = resolve(&store, &target(), &[b.id().clone()]).expect("resolve");
         assert_eq!(ids(&closure), vec![b.id().clone()]);
-        assert_eq!(closure.deferred(), &deferred);
+        assert_eq!(closure.deferred(), deferred(availability).as_slice());
     }
+}
+
+#[test]
+fn availability_does_not_change_identity() {
+    let a = change(1, &[]);
+    let b = change(2, &[optional(&a)]);
+    let absent = resolve(&Memory::with(&[&b]), &target(), &[b.id().clone()]).expect("absent");
+    let present = resolve(&Memory::with(&[&a, &b]), &target(), &[b.id().clone()]).expect("present");
+    assert_eq!(absent.id(), present.id());
+    assert_ne!(absent.deferred(), present.deferred());
+}
+
+#[test]
+fn incompatible_optional_dependency_is_reported_not_fatal() {
+    let a = change_in("repo:other", false, 1, &[]);
+    let b = change(2, &[optional(&a)]);
+    let store = Memory::with(&[&a, &b]);
+    let closure = resolve(&store, &target(), &[b.id().clone()]).expect("resolve");
+    assert_eq!(ids(&closure), vec![b.id().clone()]);
+    assert_eq!(
+        closure.deferred()[0].availability,
+        Availability::Incompatible(Incompatibility::Repository)
+    );
+}
+
+#[test]
+fn corrupt_optional_dependency_is_reported_without_repair() {
+    let scratch = Scratch::new("corrupt-optional");
+    let store = scratch.store();
+    let a = change(1, &[]);
+    let b = change(2, &[optional(&a)]);
+    store.publish(&a).expect("publish a");
+    store.publish(&b).expect("publish b");
+    let path = store.object_path(a.id());
+    let mut bytes = fs::read(&path).expect("read");
+    bytes[0] ^= 0x01;
+    fs::write(&path, &bytes).expect("tamper");
+    let closure = resolve(&store, &target(), &[b.id().clone()]).expect("resolve");
+    assert_eq!(ids(&closure), vec![b.id().clone()]);
+    assert_eq!(closure.deferred()[0].availability, Availability::Corrupt);
+    assert_eq!(fs::read(&path).expect("reread"), bytes, "left as found");
 }
 
 #[test]
@@ -379,6 +478,8 @@ fn object_format_mismatch_is_incompatible() {
 }
 
 #[test]
+/// `resolve` takes no lineage, so supersession cannot be consulted; this shows a
+/// replacement recorded in lineage and present in the store is not pulled in.
 fn superseded_dependency_is_never_substituted() {
     let a = change(1, &[]);
     let revision = change(5, &[]);

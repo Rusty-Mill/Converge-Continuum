@@ -31,12 +31,25 @@ pub struct Target {
 }
 
 /// Why a member cannot be resolved against the target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Incompatibility {
     /// The change was published for a different repository.
     Repository,
     /// The change uses a different Git object format (SHA-1 versus SHA-256).
     ObjectFormat,
+}
+
+/// What the store holds for a deferred optional dependency, observed on this resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Availability {
+    /// Stored, verified and compatible with the target.
+    Available,
+    /// Not stored.
+    Absent,
+    /// Stored but for another repository or Git object format.
+    Incompatible(Incompatibility),
+    /// Stored bytes do not verify. Left as found.
+    Corrupt,
 }
 
 /// An optional dependency whose target is not in the closure. Never pulled in.
@@ -46,6 +59,8 @@ pub struct Deferred {
     pub change: ChangeId,
     /// The optional dependency left out of the closure.
     pub optional: ChangeId,
+    /// What the store held for `optional`; not bound into the closure identity.
+    pub availability: Availability,
 }
 
 /// Identity of a resolved closure: SHA-256 of its canonical bytes.
@@ -181,7 +196,8 @@ impl From<StoreError> for ClosureError {
 /// Resolve the closure of `roots` over required dependencies for `target`.
 ///
 /// Required dependencies are followed transitively; optional ones never add a
-/// member, they only order members already present and are otherwise `deferred`.
+/// member, they only order members already present and are otherwise `deferred`
+/// with the availability observed in the store.
 /// Integration status is not consulted: unintegrated changes resolve like any other.
 pub fn resolve<S: ChangeStore + ?Sized>(
     store: &S,
@@ -195,7 +211,7 @@ pub fn resolve<S: ChangeStore + ?Sized>(
         .map(|(id, change)| (id.clone(), dependency_ids(change)))
         .collect();
     let ordered = order::order(&graph).map_err(ClosureError::Cycle)?;
-    let deferred = deferred(&found);
+    let deferred = deferred(store, target, &found)?;
     let canonical = encode(target, &roots, &ordered)?;
     let members = ordered.iter().filter_map(|id| found.remove(id)).collect();
     Ok(Closure {
@@ -279,18 +295,24 @@ fn fetch<S: ChangeStore + ?Sized>(
 }
 
 fn check_target(target: &Target, change: &PublishedChange) -> Result<(), ClosureError> {
+    match incompatibility(target, change) {
+        None => Ok(()),
+        Some(reason) => Err(ClosureError::Incompatible {
+            change: change.id().clone(),
+            reason,
+        }),
+    }
+}
+
+fn incompatibility(target: &Target, change: &PublishedChange) -> Option<Incompatibility> {
     let base = change.manifest().base();
-    let reason = if base.repository != target.repository {
-        Incompatibility::Repository
+    if base.repository != target.repository {
+        Some(Incompatibility::Repository)
     } else if base.revision.format() != target.revision.format() {
-        Incompatibility::ObjectFormat
+        Some(Incompatibility::ObjectFormat)
     } else {
-        return Ok(());
-    };
-    Err(ClosureError::Incompatible {
-        change: change.id().clone(),
-        reason,
-    })
+        None
+    }
 }
 
 /// Every declared dependency, required or optional; ordering ignores non-members.
@@ -303,23 +325,51 @@ fn dependency_ids(change: &PublishedChange) -> BTreeSet<ChangeId> {
         .collect()
 }
 
-fn deferred(found: &BTreeMap<ChangeId, PublishedChange>) -> Vec<Deferred> {
-    let mut deferred: Vec<Deferred> = found
-        .iter()
-        .flat_map(|(id, change)| {
-            change
-                .manifest()
-                .dependencies()
-                .iter()
-                .filter(|d| !found.contains_key(&d.change))
-                .map(|d| Deferred {
-                    change: id.clone(),
-                    optional: d.change.clone(),
-                })
-        })
-        .collect();
+fn deferred<S: ChangeStore + ?Sized>(
+    store: &S,
+    target: &Target,
+    found: &BTreeMap<ChangeId, PublishedChange>,
+) -> Result<Vec<Deferred>, ClosureError> {
+    let mut deferred = Vec::new();
+    for (id, change) in found {
+        for dependency in change.manifest().dependencies() {
+            if dependency.kind != DependencyKind::Optional || found.contains_key(&dependency.change)
+            {
+                continue;
+            }
+            deferred.push(Deferred {
+                change: id.clone(),
+                optional: dependency.change.clone(),
+                availability: availability(store, target, &dependency.change)?,
+            });
+        }
+    }
     deferred.sort();
-    deferred
+    Ok(deferred)
+}
+
+/// Observe an optional target. Corruption is a status here; I/O failures still fail.
+fn availability<S: ChangeStore + ?Sized>(
+    store: &S,
+    target: &Target,
+    id: &ChangeId,
+) -> Result<Availability, ClosureError> {
+    let change = match store.get(id) {
+        Ok(Some(change)) => change,
+        Ok(None) => return Ok(Availability::Absent),
+        Err(StoreError::Corrupt { .. }) => return Ok(Availability::Corrupt),
+        Err(e) => return Err(e.into()),
+    };
+    if change.id() != id {
+        return Err(ClosureError::Substituted {
+            requested: id.clone(),
+            returned: change.id().clone(),
+        });
+    }
+    Ok(
+        incompatibility(target, &change)
+            .map_or(Availability::Available, Availability::Incompatible),
+    )
 }
 
 /// Canonical closure record, layout in `docs/dependency-closure-v1.md`.
@@ -328,6 +378,8 @@ fn encode(
     roots: &[ChangeId],
     ordered: &[ChangeId],
 ) -> Result<Vec<u8>, ClosureError> {
+    // The repository equals a validated member's (`check_target`), so it is already
+    // nonempty and NUL-free; only the length bound is rechecked here.
     if target.repository.len() > MAX_FIELD_BYTES {
         return Err(ClosureError::LimitExceeded);
     }
