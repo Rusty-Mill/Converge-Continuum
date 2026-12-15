@@ -21,17 +21,23 @@ pub const OWNERSHIP_SOURCE: &str = "continuum-deps/attribution";
 /// target source (observed), and `UsesComponent` for each member it depends on.
 /// A dependency edge is observed when some declaration of it is unconditional,
 /// otherwise inferred; dependency kinds (normal, dev, build) collapse into one
-/// edge. Absent metadata yields no observations, so earlier statements about
-/// those components stand until a later snapshot replaces them.
+/// edge.
+///
+/// `previous` is the snapshot the graph last received component statements
+/// from, if any. Every member of it that is no longer a member gets an
+/// observation with no edges at the new revision, so a removed or renamed
+/// component leaves no stale statement. Absent metadata yields no observations:
+/// nothing is known, so earlier statements stand.
 pub fn component_observations(
     repository: &Key,
+    previous: Option<&Snapshot>,
     snapshot: &Snapshot,
 ) -> Result<Vec<Observation>, Error> {
     let Metadata::Observed { workspace, .. } = &snapshot.metadata else {
         return Ok(Vec::new());
     };
     let uses = uses_by_dependent(workspace);
-    workspace
+    let mut observations = workspace
         .members
         .iter()
         .map(|package| {
@@ -46,38 +52,67 @@ pub fn component_observations(
                 edges.push(observed(edge(subject.clone(), EdgeKind::Owns, to)?));
             }
             for (dependency, status) in uses.get(&package.name).into_iter().flatten() {
+                let Some(basis) = basis(*status) else {
+                    continue;
+                };
                 let to = component(repository, dependency)?;
                 let edge = edge(subject.clone(), EdgeKind::UsesComponent, to)?;
-                edges.push(ObservedEdge {
-                    edge,
-                    basis: basis(*status),
-                });
+                edges.push(ObservedEdge { edge, basis });
             }
             observation(COMPONENT_SOURCE, subject, repository, snapshot, edges)
         })
+        .collect::<Result<Vec<_>, Error>>()?;
+    for name in retired(previous, workspace) {
+        let subject = component(repository, name)?;
+        observations.push(observation(
+            COMPONENT_SOURCE,
+            subject,
+            repository,
+            snapshot,
+            Vec::new(),
+        )?);
+    }
+    Ok(observations)
+}
+
+/// Members of `previous` that are not members of `current`.
+fn retired<'a>(previous: Option<&'a Snapshot>, current: &Workspace) -> Vec<&'a str> {
+    let Some(Snapshot {
+        metadata: Metadata::Observed { workspace, .. },
+        ..
+    }) = previous
+    else {
+        return Vec::new();
+    };
+    workspace
+        .members
+        .iter()
+        .map(|package| package.name.as_str())
+        .filter(|name| current.member(name).is_none())
         .collect()
 }
 
-/// One observation per changed path on `side`, stating which components own it:
-/// observed for a manifest or target source, inferred for containment. A path
-/// with no owning component (unowned, a workspace input, a non-member path
-/// dependency, or no metadata) gets an observation with no edges. That records
-/// that the attribution found no owner and replaces any earlier owner.
+/// The current owners of every path the change touched, stated at the result
+/// revision: one observation per path, so base and result never compete for
+/// one key. A path's owners are the components the result side attributes it
+/// to: observed for a manifest or target source, inferred for containment. A
+/// path with no owner there gets an observation with no edges. That covers a
+/// path deleted by the change, an unowned path, a workspace input, a
+/// non-member path dependency and absent metadata. It records that the
+/// attribution found no owner and replaces this source's earlier owner. It does
+/// not touch `Owns` edges that component statements assert.
 pub fn ownership_observations(
     repository: &Key,
     evidence: &Evidence,
-    side: Side,
 ) -> Result<Vec<Observation>, Error> {
-    let snapshot = match side {
-        Side::Base => &evidence.base,
-        Side::Result => &evidence.result,
-    };
-    let mut owners: BTreeMap<&GitPath, Vec<(&str, Status)>> = BTreeMap::new();
-    for path in evidence.paths.iter().filter(|p| p.side == side) {
+    let mut owners: BTreeMap<&GitPath, BTreeMap<&str, Status>> = BTreeMap::new();
+    for path in &evidence.paths {
         let entry = owners.entry(&path.path).or_default();
-        if let Some(package) = &path.package {
-            entry.push((package.as_str(), path.status));
-        }
+        let (Side::Result, Some(package)) = (path.side, &path.package) else {
+            continue;
+        };
+        let status = entry.entry(package.as_str()).or_insert(Status::Unknown);
+        *status = (*status).max(path.status);
     }
     owners
         .into_iter()
@@ -86,17 +121,24 @@ pub fn ownership_observations(
                 repository: repository.clone(),
                 path: path.clone(),
             };
-            let edges = packages
-                .into_iter()
-                .map(|(package, status)| {
-                    let from = component(repository, package)?;
-                    Ok(ObservedEdge {
-                        edge: edge(from, EdgeKind::Owns, subject.clone())?,
-                        basis: basis(status),
-                    })
-                })
-                .collect::<Result<Vec<_>, Error>>()?;
-            observation(OWNERSHIP_SOURCE, subject, repository, snapshot, edges)
+            let mut edges = Vec::new();
+            for (package, status) in packages {
+                let Some(basis) = basis(status) else {
+                    continue;
+                };
+                let from = component(repository, package)?;
+                edges.push(ObservedEdge {
+                    edge: edge(from, EdgeKind::Owns, subject.clone())?,
+                    basis,
+                });
+            }
+            observation(
+                OWNERSHIP_SOURCE,
+                subject,
+                repository,
+                &evidence.result,
+                edges,
+            )
         })
         .collect()
 }
@@ -134,11 +176,12 @@ fn owned_paths(package: &Package) -> Vec<String> {
     paths
 }
 
-/// Unknown never reaches here: only owned paths and member edges are projected.
-fn basis(status: Status) -> Basis {
+/// `Unknown` asserts nothing, so it projects no edge.
+fn basis(status: Status) -> Option<Basis> {
     match status {
-        Status::Observed => Basis::Observed,
-        Status::Inferred | Status::Unknown => Basis::Inferred,
+        Status::Observed => Some(Basis::Observed),
+        Status::Inferred => Some(Basis::Inferred),
+        Status::Unknown => None,
     }
 }
 

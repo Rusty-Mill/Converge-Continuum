@@ -2,8 +2,9 @@
 
 Implementation contract for Mill Board #901 (M2). It builds on
 [Git import](git-import-v1.md) and does not amend an approved architectural
-decision. Graph projection (#900) and validation selection (#990) are out of
-scope: this crate produces evidence, and selects or runs nothing.
+decision. It produces evidence and projects it into the [graph](graph-v1.md)
+(#1826, below). Validation selection (#990) is out of scope: this crate selects
+or runs nothing.
 
 ## Authority
 
@@ -116,21 +117,36 @@ observations. It is a pure function: the graph stays a disposable projection.
 
 | Function | Source key | Subject | Edges |
 | --- | --- | --- | --- |
-| `component_observations(repository, snapshot)` | `continuum-deps/cargo-metadata` | each member's `Component` | `ComponentOf` the repository and `Owns` its manifest and in-repository target sources (all `Observed`), plus `UsesComponent` per member dependency |
-| `ownership_observations(repository, evidence, side)` | `continuum-deps/attribution` | each changed `File` on that side | `Owns` from every owning member: `Observed` for a manifest or target source, `Inferred` for containment |
+| `component_observations(repository, previous, snapshot)` | `continuum-deps/cargo-metadata` | each member's `Component`, and each member of `previous` that is gone | `ComponentOf` the repository and `Owns` its manifest and in-repository target sources (all `Observed`), plus `UsesComponent` per member dependency; none for a removed member |
+| `ownership_observations(repository, evidence)` | `continuum-deps/attribution` | each changed `File`, at the result revision | `Owns` from every result-side owner: `Observed` for a manifest or target source, `Inferred` for containment |
 
 - A `UsesComponent` edge is `Observed` when any declaration of that pair is
-  unconditional, otherwise `Inferred`. Normal, dev and build kinds collapse into
+  unconditional, otherwise `Inferred`. `Unknown` evidence is never projected. Normal, dev and build kinds collapse into
   one edge, so the graph does not tell a dev edge apart. Propagation rules stay
   in `attribute`.
 - Observations are stamped with the snapshot's revision. Source keys are stable,
   so observing a later revision replaces the earlier statement about the same
   subject. The analyzer version is therefore not part of the key and stays on
   the `Snapshot`.
-- A changed path without an owner gets an observation with no edges. That records
-  "no owner found" and invalidates an earlier owner. It is not proof of no
-  effect: workspace inputs, non-member path dependencies and unknown paths
-  carry their impact in `Evidence`, not in the graph.
+- A member that `previous` had and `snapshot` lacks gets an observation with
+  no edges, so its earlier statement is replaced rather than left standing.
+  Pass the snapshot that produced the graph's current statements.
+- Ownership is stated once per path, from the result side only, so base and
+  result never compete for one `(source, subject)` key. Owners found on several
+  entries for one path merge, keeping the strongest basis.
+- A changed path without a result-side owner, including a deleted path, gets an
+  observation with no edges. That records "no owner found" and replaces this
+  source's earlier owner. It is not proof of no effect: workspace inputs,
+  non-member path dependencies and unknown paths carry their impact in
+  `Evidence`, not in the graph.
+- The two sources are independent. A component statement's `Owns` edges are not
+  touched by attribution, and the reverse; an edge two sources assert carries
+  both origins. Ownership of a path is only as fresh as the last change that
+  touched it: a later member move that leaves the path unchanged does not
+  restate it. Re-observe components to refresh manifest and target ownership.
+- Every observation stays within one repository, and the graph's per-fact limit
+  (`MAX_ITEMS` edges) applies: an oversized member or path fails with
+  `Error::Graph` instead of being truncated.
 - Absent metadata produces no component observations, so the last observed
   statement about each component stands until a later snapshot replaces it.
 - Change-scoped impact is not projected; reverse dependencies are a graph
@@ -158,9 +174,11 @@ analyzer kept on a rejected manifest.
 
 `tests/graph.rs` projects the same fixture and checks component edges and bases,
 reverse dependencies as a traversal, order-independent rebuild and full
-retraction, replacement when a later revision drops a dependency, gated and
-`[patch]`-named edges, absent metadata, and per-side file ownership, including
-paths with no owner and paths deleted at the base revision.
+retraction, retraction down to exactly the core change facts, replacement when
+a later revision drops a dependency or a member, gated and `[patch]`-named
+edges, absent metadata, a root package, single-repository subjects and
+endpoints, and result-side file ownership, including paths with no owner,
+deleted paths, duplicate entries and `Unknown` status.
 
 ## Limits
 

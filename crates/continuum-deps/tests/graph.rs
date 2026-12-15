@@ -2,14 +2,17 @@
 //! real `cargo metadata` output for this repository at 66575ba.
 use continuum_deps::{
     Analyzer, COMPONENT_SOURCE, Declared, DepKind, Metadata, OWNERSHIP_SOURCE, Package, Side,
-    Snapshot, Source, Target, Workspace, attribute, component_observations, ownership_observations,
-    parse_metadata,
+    Snapshot, Source, Status, Target, Workspace, attribute, component_observations,
+    ownership_observations, parse_metadata,
 };
 use continuum_graph::{
     Applied, Basis, Direction, Edge, EdgeKind, Fact, FactKey, Graph, Key, NodeId, Observation,
-    TraversalLimits,
+    SchemaError, TraversalLimits,
 };
-use continuum_kernel::{FileMode, FileState, GitObjectId, GitPath, Modification};
+use continuum_kernel::{
+    Annotations, FileMode, FileState, GitBase, GitObjectId, GitPath, Modification, Provenance,
+    WorkingChange,
+};
 
 const FIXTURE: &str = include_str!("fixtures/converge-continuum-66575ba.json");
 const REPO: &str = "repo:converge-continuum";
@@ -82,7 +85,8 @@ fn edit(path: &str) -> Modification {
 
 #[test]
 fn every_member_becomes_one_component_observation() {
-    let observations = component_observations(&repo(), &snapshot(0xbb, this_repo())).expect("ok");
+    let observations =
+        component_observations(&repo(), None, &snapshot(0xbb, this_repo())).expect("ok");
     let subjects: Vec<&NodeId> = observations.iter().map(Observation::subject).collect();
     assert_eq!(subjects.len(), 6);
     assert!(
@@ -151,7 +155,7 @@ fn every_member_becomes_one_component_observation() {
 #[test]
 fn reverse_dependencies_are_a_graph_traversal() {
     let graph =
-        graph_of(&component_observations(&repo(), &snapshot(0xbb, this_repo())).expect("ok"));
+        graph_of(&component_observations(&repo(), None, &snapshot(0xbb, this_repo())).expect("ok"));
     let limits = TraversalLimits {
         max_depth: 8,
         max_nodes: 64,
@@ -185,7 +189,8 @@ fn reverse_dependencies_are_a_graph_traversal() {
 
 #[test]
 fn rebuild_is_order_independent_and_retraction_empties_the_graph() {
-    let observations = component_observations(&repo(), &snapshot(0xbb, this_repo())).expect("ok");
+    let observations =
+        component_observations(&repo(), None, &snapshot(0xbb, this_repo())).expect("ok");
     let forward = graph_of(&observations);
     let mut reversed = observations.clone();
     reversed.reverse();
@@ -206,7 +211,7 @@ fn rebuild_is_order_independent_and_retraction_empties_the_graph() {
 #[test]
 fn re_observing_a_later_revision_replaces_the_statement() {
     let mut graph =
-        graph_of(&component_observations(&repo(), &snapshot(0xaa, this_repo())).expect("ok"));
+        graph_of(&component_observations(&repo(), None, &snapshot(0xaa, this_repo())).expect("ok"));
     let mut later = this_repo();
     let api = later
         .members
@@ -214,7 +219,7 @@ fn re_observing_a_later_revision_replaces_the_statement() {
         .find(|p| p.name == "continuum-api")
         .expect("api");
     api.dependencies.retain(|d| d.name != "continuum-store");
-    let observations = component_observations(&repo(), &snapshot(0xbb, later)).expect("ok");
+    let observations = component_observations(&repo(), None, &snapshot(0xbb, later)).expect("ok");
     let outcomes: Vec<Applied> = observations
         .iter()
         .map(|o| graph.apply(&Fact::Observation(o.clone())))
@@ -290,7 +295,8 @@ fn gated_and_patched_edges_are_inferred_and_kinds_collapse() {
             package("d", vec![]),
         ],
     };
-    let graph = graph_of(&component_observations(&repo(), &snapshot(1, workspace)).expect("ok"));
+    let graph =
+        graph_of(&component_observations(&repo(), None, &snapshot(1, workspace)).expect("ok"));
     let uses = |to: &str| edge(component("a"), EdgeKind::UsesComponent, component(to));
     assert_eq!(bases(&graph, &uses("b")), [Basis::Inferred]);
     assert_eq!(bases(&graph, &uses("c")), [Basis::Observed]);
@@ -312,14 +318,14 @@ fn absent_metadata_projects_no_components() {
         },
     };
     assert!(
-        component_observations(&repo(), &absent)
+        component_observations(&repo(), None, &absent)
             .expect("ok")
             .is_empty()
     );
 }
 
 #[test]
-fn changed_paths_state_their_owners_per_side() {
+fn changed_paths_state_their_result_side_owners() {
     let workspace = this_repo();
     let evidence = attribute(
         snapshot(0xaa, workspace.clone()),
@@ -331,7 +337,7 @@ fn changed_paths_state_their_owners_per_side() {
             edit("Cargo.lock"),
         ],
     );
-    let observations = ownership_observations(&repo(), &evidence, Side::Result).expect("ok");
+    let observations = ownership_observations(&repo(), &evidence).expect("ok");
     assert_eq!(observations.len(), 4);
     assert!(
         observations
@@ -381,7 +387,7 @@ fn changed_paths_state_their_owners_per_side() {
 
     // Ownership and component statements agree on a target source.
     let mut facts: Vec<Fact> = observations.into_iter().map(Fact::Observation).collect();
-    let components = component_observations(&repo(), &evidence.result).expect("ok");
+    let components = component_observations(&repo(), None, &evidence.result).expect("ok");
     facts.extend(components.into_iter().map(Fact::Observation));
     let graph = Graph::rebuild(facts);
     let owns = edge(
@@ -393,7 +399,7 @@ fn changed_paths_state_their_owners_per_side() {
 }
 
 #[test]
-fn deleted_paths_are_stated_at_the_base_revision() {
+fn deleted_paths_lose_their_owner_at_the_result_revision() {
     let workspace = this_repo();
     let deleted = Modification {
         after: None,
@@ -404,18 +410,195 @@ fn deleted_paths_are_stated_at_the_base_revision() {
         snapshot(0xbb, workspace),
         &[deleted],
     );
-    assert!(
-        ownership_observations(&repo(), &evidence, Side::Result)
-            .expect("ok")
-            .is_empty()
-    );
-    let base = ownership_observations(&repo(), &evidence, Side::Base).expect("ok");
-    assert_eq!(base.len(), 1);
+    let observations = ownership_observations(&repo(), &evidence).expect("ok");
+    assert_eq!(observations.len(), 1);
     assert_eq!(
-        *base[0].at(),
+        *observations[0].subject(),
+        file("crates/continuum-store/src/local.rs")
+    );
+    assert_eq!(
+        *observations[0].at(),
         NodeId::Revision {
             repository: repo(),
-            commit: GitObjectId::Sha1([0xaa; 20]),
+            commit: GitObjectId::Sha1([0xbb; 20]),
         }
     );
+    // An earlier owner from this source is replaced by "no owner".
+    assert!(observations[0].edges().is_empty());
+}
+
+#[test]
+fn removed_members_are_cleared_by_the_next_snapshot() {
+    let before = this_repo();
+    // A leaf member: nothing else in the workspace depends on it.
+    let mut after = before.clone();
+    after.members.retain(|p| p.name != "continuum-conformance");
+    let first = snapshot(0xaa, before);
+    let second = snapshot(0xbb, after);
+    let mut graph = graph_of(&component_observations(&repo(), None, &first).expect("ok"));
+    let next = component_observations(&repo(), Some(&first), &second).expect("ok");
+    assert_eq!(next.len(), 6);
+    let retired = next
+        .iter()
+        .find(|o| *o.subject() == component("continuum-conformance"))
+        .expect("retired statement");
+    assert!(retired.edges().is_empty());
+    for fact in &next {
+        graph.apply(&Fact::Observation(fact.clone()));
+    }
+    // The subject stays as a node with no statements about it.
+    let retired = component("continuum-conformance");
+    assert!(graph.neighbors(&retired, Direction::Outgoing).is_empty());
+    assert!(graph.neighbors(&retired, Direction::Incoming).is_empty());
+    assert!(!graph.contains(&file("crates/continuum-conformance/Cargo.toml")));
+}
+
+#[test]
+fn retracting_observations_leaves_exactly_the_core() {
+    let workspace = this_repo();
+    let change = WorkingChange {
+        base: GitBase {
+            repository: REPO.into(),
+            revision: GitObjectId::Sha1([0xaa; 20]),
+            tree: GitObjectId::Sha1([0xab; 20]),
+        },
+        modifications: vec![edit("crates/continuum-git/src/lib.rs")],
+        parents: Vec::new(),
+        dependencies: Vec::new(),
+        provenance: Provenance {
+            actor: "agent:deps-test".into(),
+            work_items: vec!["mill:1826".into()],
+        },
+        annotations: Annotations::default(),
+    }
+    .publish()
+    .expect("publish");
+    let evidence = attribute(
+        snapshot(0xaa, workspace.clone()),
+        snapshot(0xbb, workspace),
+        change.manifest().modifications(),
+    );
+    let mut observations = component_observations(&repo(), None, &evidence.result).expect("ok");
+    observations.extend(ownership_observations(&repo(), &evidence).expect("ok"));
+    let mut facts = vec![Fact::Change(change.clone())];
+    facts.extend(observations.iter().cloned().map(Fact::Observation));
+    let mut graph = Graph::rebuild(facts);
+    // The change touches a file the observations also own: shared node.
+    assert!(graph.contains(&file("crates/continuum-git/src/lib.rs")));
+    for observation in &observations {
+        let key = FactKey::Observation {
+            source: observation.source().clone(),
+            subject: observation.subject().clone(),
+        };
+        assert!(graph.retract(&key));
+    }
+    let core = Graph::rebuild([Fact::Change(change)]);
+    assert_eq!(graph, core);
+    assert_eq!(graph.to_string(), core.to_string());
+}
+
+#[test]
+fn every_subject_and_endpoint_is_in_the_given_repository() {
+    let workspace = this_repo();
+    let evidence = attribute(
+        snapshot(0xaa, workspace.clone()),
+        snapshot(0xbb, workspace),
+        &[
+            edit("crates/continuum-kernel/src/lib.rs"),
+            edit("docs/x.md"),
+        ],
+    );
+    let mut observations = component_observations(&repo(), None, &evidence.result).expect("ok");
+    observations.extend(ownership_observations(&repo(), &evidence).expect("ok"));
+    for observation in &observations {
+        assert_eq!(observation.subject().repository(), Some(&repo()));
+        for e in observation.edges() {
+            assert_eq!(e.edge.from().repository(), Some(&repo()));
+            assert_eq!(e.edge.to().repository(), Some(&repo()));
+        }
+    }
+    // The graph schema refuses an edge that crosses repositories.
+    let other = NodeId::File {
+        repository: Key::new("repo:other").expect("key"),
+        path: GitPath::new(b"x.rs".to_vec()).expect("path"),
+    };
+    assert_eq!(
+        Edge::new(component("continuum-kernel"), EdgeKind::Owns, other),
+        Err(SchemaError::CrossRepository)
+    );
+}
+
+#[test]
+fn a_root_package_owns_its_manifest_in_the_component_source_only() {
+    let mut root = package("root", vec![]);
+    root.dir = String::new();
+    root.targets = vec![
+        Target {
+            name: "root".to_owned(),
+            kinds: vec!["lib".to_owned()],
+            src: "src/lib.rs".to_owned(),
+        },
+        // Two targets sharing one source, and one naming the manifest itself.
+        Target {
+            name: "again".to_owned(),
+            kinds: vec!["bin".to_owned()],
+            src: "src/lib.rs".to_owned(),
+        },
+        Target {
+            name: "odd".to_owned(),
+            kinds: vec!["bin".to_owned()],
+            src: "Cargo.toml".to_owned(),
+        },
+    ];
+    let workspace = Workspace {
+        members: vec![root],
+    };
+    let result = snapshot(0xbb, workspace.clone());
+    let components = component_observations(&repo(), None, &result).expect("ok");
+    let owns: Vec<NodeId> = components[0]
+        .edges()
+        .iter()
+        .filter(|e| e.edge.kind() == EdgeKind::Owns)
+        .map(|e| e.edge.to().clone())
+        .collect();
+    assert_eq!(owns, [file("Cargo.toml"), file("src/lib.rs")]);
+    // Attribution classes the root manifest as a workspace input: no owner in
+    // its own source, while the component source keeps its observed edge.
+    let evidence = attribute(snapshot(0xaa, workspace), result, &[edit("Cargo.toml")]);
+    let ownership = ownership_observations(&repo(), &evidence).expect("ok");
+    assert!(ownership[0].edges().is_empty());
+    let mut facts: Vec<Fact> = components.into_iter().map(Fact::Observation).collect();
+    facts.extend(ownership.into_iter().map(Fact::Observation));
+    let graph = Graph::rebuild(facts);
+    let manifest = edge(component("root"), EdgeKind::Owns, file("Cargo.toml"));
+    assert_eq!(bases(&graph, &manifest), [Basis::Observed]);
+}
+
+#[test]
+fn duplicate_and_unknown_entries_do_not_break_ownership() {
+    let workspace = this_repo();
+    let mut evidence = attribute(
+        snapshot(0xaa, workspace.clone()),
+        snapshot(0xbb, workspace),
+        &[edit("crates/continuum-kernel/src/wire.rs")],
+    );
+    let result = evidence
+        .paths
+        .iter()
+        .find(|p| p.side == Side::Result)
+        .expect("result")
+        .clone();
+    let mut stronger = result.clone();
+    stronger.status = Status::Observed;
+    let mut unknown = result;
+    unknown.package = Some("continuum-git".to_owned());
+    unknown.status = Status::Unknown;
+    evidence.paths.extend([stronger, unknown]);
+    let observations = ownership_observations(&repo(), &evidence).expect("ok");
+    let edges: Vec<(NodeId, Basis)> = observations[0]
+        .edges()
+        .iter()
+        .map(|e| (e.edge.from().clone(), e.basis))
+        .collect();
+    assert_eq!(edges, [(component("continuum-kernel"), Basis::Observed)]);
 }
