@@ -151,8 +151,9 @@ observations. It is a pure function: the graph stays a disposable projection.
 - Every observation stays within one repository, and the graph's per-fact limit
   (`MAX_ITEMS` edges) applies: an oversized member or path fails with
   `Error::Graph` instead of being truncated.
-- Absent metadata produces no component observations, so the last observed
-  statement about each component stands until a later snapshot replaces it.
+- Absent metadata produces no observations from either source, so the last
+  observed statements about components and file ownership stand until usable
+  metadata replaces them.
 - Change-scoped impact is not projected; reverse dependencies are a graph
   traversal over incoming `UsesComponent` edges.
 
@@ -182,8 +183,8 @@ retraction, retraction down to exactly the core change facts, replacement when
 a later revision drops a dependency or a member, gated and `[patch]`-named
 edges, absent metadata, a root package, single-repository subjects and
 endpoints, a manifest edit that drops a target, and result-side file
-ownership, including paths with no owner,
-deleted paths, duplicate entries and `Unknown` status.
+ownership, including paths with no owner, deleted paths, duplicate entries,
+`Unknown` status and absent result metadata keeping earlier ownership.
 
 ## Limits
 

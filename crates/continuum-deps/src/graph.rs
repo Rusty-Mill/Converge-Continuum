@@ -102,12 +102,16 @@ fn retired<'a>(previous: Option<&'a Snapshot>, current: &Workspace) -> Vec<&'a s
 /// observed: a manifest edit that drops a target then also drops its ownership,
 /// though the target's source was not touched. Such a path, and every path with
 /// no containing member on the result side (deleted, unowned, a workspace
-/// input, a non-member path dependency, absent metadata) gets an observation
-/// with no edges, which replaces this source's earlier owner.
+/// input, a non-member path dependency) gets an observation with no edges,
+/// which replaces this source's earlier owner. Absent result metadata yields no
+/// observations: nothing is known, so earlier ownership stands.
 pub fn ownership_observations(
     repository: &Key,
     evidence: &Evidence,
 ) -> Result<Vec<Observation>, Error> {
+    if matches!(evidence.result.metadata, Metadata::Absent { .. }) {
+        return Ok(Vec::new());
+    }
     let mut owners: BTreeMap<&GitPath, BTreeMap<&str, Status>> = BTreeMap::new();
     for path in &evidence.paths {
         let entry = owners.entry(&path.path).or_default();

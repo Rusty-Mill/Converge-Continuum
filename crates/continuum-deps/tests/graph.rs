@@ -325,6 +325,41 @@ fn absent_metadata_projects_no_components() {
 }
 
 #[test]
+fn absent_metadata_keeps_earlier_ownership() {
+    let wire = "crates/continuum-kernel/src/wire.rs";
+    let first = snapshot(0xaa, this_repo());
+    let absent = Snapshot {
+        revision: GitObjectId::Sha1([0xbb; 20]),
+        metadata: Metadata::Absent {
+            reason: "cargo metadata failed".to_owned(),
+            analyzer: None,
+        },
+    };
+    let touched = attribute(first.clone(), first.clone(), &[edit(wire)]);
+    let facts: Vec<Fact> = component_observations(&repo(), None, &first)
+        .expect("ok")
+        .into_iter()
+        .chain(ownership_observations(&repo(), &touched).expect("ok"))
+        .map(Fact::Observation)
+        .collect();
+    let mut graph = Graph::rebuild(facts.clone());
+    // The same file is edited again where metadata is unavailable.
+    let unknown = attribute(first.clone(), absent.clone(), &[edit(wire)]);
+    let later: Vec<Observation> = component_observations(&repo(), Some(&first), &absent)
+        .expect("ok")
+        .into_iter()
+        .chain(ownership_observations(&repo(), &unknown).expect("ok"))
+        .collect();
+    assert!(later.is_empty());
+    for fact in later {
+        graph.apply(&Fact::Observation(fact));
+    }
+    assert_eq!(graph, Graph::rebuild(facts));
+    let owns = edge(component("continuum-kernel"), EdgeKind::Owns, file(wire));
+    assert_eq!(bases(&graph, &owns), [Basis::Inferred]);
+}
+
+#[test]
 fn changed_paths_state_their_result_side_owners() {
     let workspace = this_repo();
     let evidence = attribute(
