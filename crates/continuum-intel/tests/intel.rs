@@ -549,3 +549,32 @@ fn related_reasons_through_another_repository_are_withheld() {
     assert!(related(&both()).contains(&sharer));
     assert!(!related(&mill()).contains(&sharer));
 }
+
+#[test]
+fn an_observation_about_a_hidden_change_is_not_evidence() {
+    let mut f = fixture();
+    let foreign = change_in(OTHER, 9, &["lib.rs"], vec![]);
+    f.graph.apply(&Fact::Change(foreign.clone()));
+    // Observed at a mill revision, between mill nodes, but about a change of `other`.
+    let owns = edge(component(MILL, "core"), EdgeKind::Owns, file("src/a.rs"));
+    let subject = NodeId::Change(foreign.id().clone());
+    f.graph
+        .apply(&observe(MILL, subject.clone(), 0x11, vec![owns.clone()]));
+    let intel = Intelligence::new(&f.graph, &f.closure, Snapshot(1));
+    let mentions = |answer: &Answer| format!("{answer:?}").contains(&foreign.id().to_string());
+
+    let steps = intel.evidence(&mill(), &owns).expect("evidence");
+    assert_eq!(steps.evidence.len(), 1, "only the mill observation");
+    assert!(!format!("{steps:?}").contains(&foreign.id().to_string()));
+    let provenance = intel
+        .query(&mill(), Request::Provenance(owns.clone()), budget(8))
+        .expect("provenance");
+    assert!(provenance.withheld && !mentions(&provenance));
+    let impact = intel
+        .query(&mill(), Request::Impact(f.a.id().clone()), budget(MAX_PAGE))
+        .expect("impact");
+    assert!(!mentions(&impact));
+
+    let open = intel.evidence(&both(), &owns).expect("evidence");
+    assert_eq!(open.evidence.len(), 2);
+}
