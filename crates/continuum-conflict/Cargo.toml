@@ -1,0 +1,12 @@
+[package]
+name = "continuum-conflict"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-closure = { path = "../continuum-closure" }
+continuum-deps = { path = "../continuum-deps" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-store = { path = "../continuum-store" }
+sha2 = "0.10.9"
