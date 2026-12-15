@@ -49,7 +49,7 @@ pub fn answer(
         .insert("revision", answer.revision.to_string())
         .insert("total", answer.total as u64)
         .insert("partial", answer.partial)
-        .insert("withheld", answer.withheld as u64)
+        .insert("withheld", answer.withheld)
         .insert("next", next)
         .insert("items", items)
         .insert("unknowns", unknowns);
@@ -227,15 +227,17 @@ fn finding(
 fn steps(intel: &Intelligence<'_>, scope: &Scope, path: &[Step]) -> Result<Value, IntelError> {
     let mut out = Value::array();
     for step in path {
+        let support = intel.evidence(scope, &step.edge)?;
         let mut evidence = Value::array();
-        for e in intel.evidence(scope, &step.edge)? {
-            evidence.push(self::evidence(&e));
+        for e in &support.evidence {
+            evidence.push(self::evidence(e));
         }
         let mut one = Value::object();
         one.insert("edge", edge(&step.edge))
             .insert("basis", basis(step.basis))
             .insert("freshness", freshness(&step.freshness))
-            .insert("evidence", evidence);
+            .insert("evidence", evidence)
+            .insert("evidence_truncated", support.truncated);
         out.push(one);
     }
     Ok(out)
