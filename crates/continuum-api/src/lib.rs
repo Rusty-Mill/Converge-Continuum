@@ -5,8 +5,10 @@
 #![forbid(unsafe_code)]
 
 mod log;
+mod port;
 
 pub use log::{Bound, CommandLog, IdempotencyKey, InvalidKey, LocalCommandLog, LogError};
+pub use port::port_key;
 
 use continuum_kernel::{ChangeId, GitBase, Provenance, PublishedChange, WorkingChange};
 use continuum_store::{ChangeStore, Publication, StoreError};

@@ -1,0 +1,121 @@
+//! Unit rules of the shared vocabulary.
+
+use continuum_kernel::{ChangeId, HASH_SHA256, SCHEMA_VERSION};
+use continuum_ports::*;
+
+fn repo(name: &str) -> RepositoryId {
+    RepositoryId::new(name).expect("repository")
+}
+
+#[test]
+fn contract_versions_are_compatible_within_a_major() {
+    let v = |major, minor| ContractVersion { major, minor };
+    assert!(v(1, 2).satisfies(v(1, 0)));
+    assert!(v(1, 0).satisfies(v(1, 0)));
+    assert!(!v(1, 0).satisfies(v(1, 1)));
+    assert!(!v(2, 0).satisfies(v(1, 0)));
+    assert_eq!(
+        v(2, 0).require(CONTRACT),
+        Err(PortError::Unsupported(v(2, 0)))
+    );
+}
+
+#[test]
+fn grants_are_exact_per_permission_and_repository() {
+    let auth = AuthContext::new(
+        Principal::new("agent:a").expect("principal"),
+        [
+            (Permission::ReadChanges, repo("r1")),
+            (Permission::ReadChanges, repo("r2")),
+            (Permission::Promote, repo("r1")),
+        ],
+    );
+    assert!(auth.allows(Permission::Promote, &repo("r1")));
+    assert!(!auth.allows(Permission::Promote, &repo("r2")));
+    assert!(!auth.allows(Permission::AssessIntegration, &repo("r1")));
+    assert_eq!(
+        auth.require(Permission::PublishChanges, &repo("r1")),
+        Err(PortError::Forbidden {
+            permission: Permission::PublishChanges,
+            repository: repo("r1")
+        })
+    );
+    let scope: Vec<&str> = auth
+        .repositories(Permission::ReadChanges)
+        .map(RepositoryId::as_str)
+        .collect();
+    assert_eq!(scope, ["r1", "r2"]);
+    let empty = AuthContext::new(Principal::new("nobody").expect("principal"), []);
+    assert!(empty.require(Permission::ReadEvents, &repo("r1")).is_err());
+}
+
+#[test]
+fn names_reject_empty_oversized_and_control_text() {
+    assert!(RepositoryId::new("").is_err());
+    assert!(RepositoryId::new("a".repeat(257)).is_err());
+    assert!(RepositoryId::new("a".repeat(256)).is_ok());
+    assert!(Principal::new("bad\nname").is_err());
+    assert!(StreamName::new("ünïcode ok").is_ok());
+}
+
+#[test]
+fn idempotency_keys_match_the_change_api_rules() {
+    assert!(IdempotencyKey::new("").is_err());
+    assert!(IdempotencyKey::new("has space").is_err());
+    assert!(IdempotencyKey::new("é").is_err());
+    assert!(IdempotencyKey::new("k".repeat(MAX_KEY_BYTES)).is_ok());
+    assert!(IdempotencyKey::new("k".repeat(MAX_KEY_BYTES + 1)).is_err());
+}
+
+#[test]
+fn expected_versions_never_accept_a_mismatch() {
+    let v1 = Version::FIRST;
+    let v2 = v1.next().expect("v2");
+    assert_eq!(ExpectedVersion::Absent.check(None), Ok(()));
+    assert_eq!(ExpectedVersion::Exactly(v1).check(Some(v1)), Ok(()));
+    assert_eq!(
+        ExpectedVersion::Absent.check(Some(v1)),
+        Err(PortError::VersionConflict {
+            expected: ExpectedVersion::Absent,
+            actual: Some(v1)
+        })
+    );
+    assert!(ExpectedVersion::Exactly(v1).check(Some(v2)).is_err());
+    assert!(ExpectedVersion::Exactly(v1).check(None).is_err());
+    assert_eq!(ExpectedVersion::Absent.successor(), Ok(v1));
+    assert_eq!(ExpectedVersion::Exactly(v1).successor(), Ok(v2));
+    let last = Version::new(u64::MAX).expect("max");
+    assert!(ExpectedVersion::Exactly(last).successor().is_err());
+    assert_eq!(Version::new(0), None);
+}
+
+#[test]
+fn definitions_are_non_empty_sets() {
+    let id = |s| ChangeId::from_parts(SCHEMA_VERSION, HASH_SHA256, [s; 32]).expect("id");
+    assert!(TransactionDefinition::new(vec![]).is_err());
+    assert!(TransactionDefinition::new(vec![id(1), id(1)]).is_err());
+    assert_eq!(
+        TransactionDefinition::new(vec![id(2), id(1)])
+            .expect("ok")
+            .changes(),
+        [id(2), id(1)]
+    );
+    let t = |s: &str| TransactionId::new(s).expect("id");
+    assert!(GroupDefinition::new(vec![]).is_err());
+    assert!(
+        GroupDefinition::new(vec![
+            (t("a"), Version::FIRST),
+            (t("a"), Version::FIRST.next().expect("v2"))
+        ])
+        .is_err()
+    );
+    assert!(Limits::new(0, 1).is_err());
+    assert!(
+        Event::new(
+            EventKind::new("k").expect("kind"),
+            1,
+            vec![0; MAX_PAYLOAD + 1]
+        )
+        .is_err()
+    );
+}

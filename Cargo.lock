@@ -22,6 +22,7 @@ name = "continuum-api"
 version = "0.1.0"
 dependencies = [
  "continuum-kernel",
+ "continuum-ports",
  "continuum-store",
  "sha2",
 ]
@@ -131,6 +132,13 @@ name = "continuum-kernel"
 version = "0.1.0"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "continuum-ports"
+version = "0.1.0"
+dependencies = [
+ "continuum-kernel",
 ]
 
 [[package]]
