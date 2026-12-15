@@ -2,7 +2,7 @@
 //! `git -c` caller exports them) must not change what `CargoMetadata::observe`
 //! reads from a checkout. Its own test binary, holding one test, because it
 //! changes the process environment: do not add a second `#[test]` here.
-use continuum_deps::{CargoMetadata, Error};
+use continuum_deps::CargoMetadata;
 use continuum_kernel::GitObjectId;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -116,7 +116,7 @@ fn assert_dirty_mode_is_seen(cargo: &CargoMetadata, repo: &Repo, head: &GitObjec
     std::fs::set_permissions(&readme, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let result = cargo.observe(&repo.dir, head);
     assert!(
-        matches!(result, Err(Error::DirtyCheckout(_))),
+        matches!(result, Err(continuum_deps::Error::DirtyCheckout(_))),
         "ambient config hid a mode change: {result:?}"
     );
 }
