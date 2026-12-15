@@ -12,7 +12,7 @@ mod import;
 mod reconstruct;
 mod tree;
 
-pub use cli::GitCli;
+pub use cli::{GitCli, clear_ambient_env};
 pub use commit::Commit;
 pub use import::{ImportedChange, SourceRecord, import_commit};
 pub use reconstruct::{diff_trees, reconstruct_tree, verify_result_tree};

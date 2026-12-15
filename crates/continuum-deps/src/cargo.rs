@@ -139,17 +139,6 @@ const RUST_OVERRIDES: [&str; 6] = [
     "RUSTFLAGS",
 ];
 
-/// Variables that would point `git -C <checkout>` at another repository.
-const GIT_REDIRECTS: [&str; 7] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-];
-
 /// The work tree must hold exactly `HEAD`: no changes, untracked files,
 /// ignored files Cargo could discover (only a top-level `target/` is allowed),
 /// or index entries marked assume-unchanged or skip-worktree, which hide edits
@@ -207,9 +196,7 @@ fn ensure_status_clean(top: &Path) -> Result<(), Error> {
 
 fn git_output(dir: &Path, args: &[&str]) -> Result<Output, Error> {
     let mut command = Command::new("git");
-    for key in GIT_REDIRECTS {
-        command.env_remove(key);
-    }
+    continuum_git::clear_ambient_env(&mut command);
     let output = command
         .arg("-C")
         .arg(dir)

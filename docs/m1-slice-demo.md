@@ -117,7 +117,3 @@ proven only against its own base.
 - Blob content never enters the kernel. Rebuilding checks that after-state
   objects exist and have the right kind, but does not read blob bytes (see
   `conformance-v1.md`).
-- The production Git reader (`GitCli::open`) does not clear `GIT_DIR`-style
-  environment variables, and neither does the #897 test fixture. Only this
-  demo's fixture builder does. That is noted here as a possible follow-up, not
-  changed.

@@ -5,10 +5,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
+# Shares the one list of ambient Git variables its git children must not inherit.
+continuum-git = { path = "../continuum-git" }
 continuum-graph = { path = "../continuum-graph" }
 continuum-kernel = { path = "../continuum-kernel" }
 # Parses `cargo metadata --format-version 1`, Cargo's documented stable JSON.
 serde_json = "1.0.149"
-
-[dev-dependencies]
-continuum-git = { path = "../continuum-git" }
