@@ -97,6 +97,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-intel"
+version = "0.1.0"
+dependencies = [
+ "continuum-closure",
+ "continuum-graph",
+ "continuum-impact",
+ "continuum-kernel",
+ "continuum-store",
+]
+
+[[package]]
 name = "continuum-kernel"
 version = "0.1.0"
 dependencies = [
