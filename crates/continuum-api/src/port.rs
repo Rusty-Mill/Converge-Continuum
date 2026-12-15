@@ -52,14 +52,6 @@ fn publish_error(error: ApiError, key: &continuum_ports::IdempotencyKey) -> Port
     }
 }
 
-/// Map a read failure. Reads never write, so nothing was applied.
-fn read_error(error: ApiError) -> PortError {
-    match error {
-        ApiError::UnknownChange(id) => PortError::NotFound(Subject::Change(id)),
-        other => unavailable(Applied::No, other.to_string()),
-    }
-}
-
 impl<S: ChangeStore, L: CommandLog> ChangePort for ChangeApi<S, L> {
     fn contract(&self) -> ContractVersion {
         CONTRACT
@@ -82,10 +74,16 @@ impl<S: ChangeStore, L: CommandLog> ChangePort for ChangeApi<S, L> {
     }
 
     fn change(&self, auth: &AuthContext, id: &ChangeId) -> Result<PublishedChange, PortError> {
-        let change = self.get(id).map_err(read_error)?;
-        let repository = RepositoryId::new(change.manifest().base().repository.clone())?;
+        // Fail closed: until the change's repository is known and granted, every
+        // outcome (absent, unreadable, corrupt, unrepresentable repository) is the
+        // same `NotFound`, so no diagnostic leaks across repositories. Operators
+        // find damaged objects with `ChangeApi::verify` and `LocalChangeStore::scan`.
+        let hidden = || PortError::NotFound(Subject::Change(id.clone()));
+        let change = self.get(id).map_err(|_| hidden())?;
+        let repository =
+            RepositoryId::new(change.manifest().base().repository.clone()).map_err(|_| hidden())?;
         if !auth.allows(Permission::ReadChanges, &repository) {
-            return Err(PortError::NotFound(Subject::Change(id.clone())));
+            return Err(hidden());
         }
         Ok(change)
     }

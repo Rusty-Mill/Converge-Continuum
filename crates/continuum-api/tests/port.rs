@@ -3,7 +3,8 @@
 use continuum_api::{ChangeApi, LocalCommandLog, port_key};
 use continuum_kernel::*;
 use continuum_ports::{
-    AuthContext, ChangePort, IdempotencyKey, Permission, Principal, RepositoryId, compat,
+    AuthContext, ChangePort, IdempotencyKey, Permission, PortError, Principal, RepositoryId,
+    Subject, compat,
 };
 use continuum_store::LocalChangeStore;
 use std::{
@@ -101,4 +102,32 @@ fn port_keys_differ_per_principal_and_are_valid_log_keys() {
     let b = port_key(&writer("agent:b"), &key).expect("b");
     assert_ne!(a, b);
     assert_eq!(a.as_str().len(), 67);
+}
+
+#[test]
+fn unreadable_changes_are_not_found_for_every_caller() {
+    let scratch = Scratch::new("corrupt");
+    let api = scratch.open();
+    let auth = AuthContext::new(
+        Principal::new("agent:a").expect("principal"),
+        [
+            (Permission::PublishChanges, repo()),
+            (Permission::ReadChanges, repo()),
+        ],
+    );
+    let id = ChangePort::publish(
+        &api,
+        &auth,
+        &IdempotencyKey::new("k").expect("key"),
+        &draft(),
+    )
+    .expect("publish")
+    .change;
+    let store = LocalChangeStore::open(scratch.0.join("store")).expect("store");
+    fs::write(store.object_path(&id), b"garbage").expect("corrupt");
+    let nobody = AuthContext::new(Principal::new("nobody").expect("principal"), []);
+    for caller in [&nobody, &auth] {
+        let got = ChangePort::change(&api, caller, &id);
+        assert_eq!(got, Err(PortError::NotFound(Subject::Change(id.clone()))));
+    }
 }

@@ -130,3 +130,12 @@ fn suite_catches_unconditional_appends() {
     let violation = compat::event_port(&port, &repo()).expect_err("must fail");
     assert_eq!(violation.check, "event.append.expected");
 }
+
+#[test]
+fn execution_suite_accepts_limits_at_the_upper_bound() {
+    let spec = JobSpec {
+        limits: Limits::new(u32::MAX, 1).expect("limits"),
+        ..spec()
+    };
+    compat::execution_port(&MockExecution::new(), &spec).expect("compatible");
+}

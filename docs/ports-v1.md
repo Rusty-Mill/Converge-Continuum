@@ -89,7 +89,10 @@ maps the port key to a command-log key with `port_key`: `p1:` and the SHA-256 of
 the principal and key, so principals never share a binding and `lookup` still
 reconciles. Store and log failures during publish are `Applied::Unknown`; a
 missing parent or dependency is `NotFound(Change)` and keeps its key, so the
-same command succeeds once the reference is published.
+same command succeeds once the reference is published. A read fails closed: an
+object that is absent, unreadable, corrupt or names an unrepresentable repository
+is `NotFound` to every caller, since its repository grant cannot be checked;
+operators find damaged objects with `ChangeApi::verify` and `LocalChangeStore::scan`.
 
 Not yet adapted: `continuum-intel` and `continuum-intel-mcp` (the scope they take
 from callers today is `AuthContext::repositories(ReadIntelligence)`), the journal

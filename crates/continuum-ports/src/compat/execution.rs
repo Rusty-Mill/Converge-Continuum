@@ -21,7 +21,10 @@ pub fn execution_port(port: &dyn ExecutionPort, spec: &JobSpec) -> Checked {
     let watcher = caller("compat:watcher", repository, &[Permission::ReadJobs])?;
     let other = JobSpec {
         limits: Limits::new(
-            spec.limits.cpu_seconds().saturating_add(1),
+            spec.limits
+                .cpu_seconds()
+                .checked_add(1)
+                .unwrap_or(u32::MAX - 1),
             spec.limits.memory_mib(),
         )
         .map_err(|e| violation("suite.spec", e.to_string()))?,
