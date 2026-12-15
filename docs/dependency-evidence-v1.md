@@ -118,7 +118,7 @@ observations. It is a pure function: the graph stays a disposable projection.
 | Function | Source key | Subject | Edges |
 | --- | --- | --- | --- |
 | `component_observations(repository, previous, snapshot)` | `continuum-deps/cargo-metadata` | each member's `Component`, and each member of `previous` that is gone | `ComponentOf` the repository and `Owns` its manifest and in-repository target sources (all `Observed`), plus `UsesComponent` per member dependency; none for a removed member |
-| `ownership_observations(repository, evidence)` | `continuum-deps/attribution` | each changed `File`, at the result revision | `Owns` from every result-side owner: `Observed` for a manifest or target source, `Inferred` for containment |
+| `ownership_observations(repository, evidence)` | `continuum-deps/attribution` | each changed `File`, at the result revision | `Owns` from every result-side member whose directory contains it, `Inferred`; none for a manifest, target source or build script |
 
 - A `UsesComponent` edge is `Observed` when any declaration of that pair is
   unconditional, otherwise `Inferred`. `Unknown` evidence is never projected. Normal, dev and build kinds collapse into
@@ -139,11 +139,15 @@ observations. It is a pure function: the graph stays a disposable projection.
   source's earlier owner. It is not proof of no effect: workspace inputs,
   non-member path dependencies and unknown paths carry their impact in
   `Evidence`, not in the graph.
-- The two sources are independent. A component statement's `Owns` edges are not
-  touched by attribution, and the reverse; an edge two sources assert carries
-  both origins. Ownership of a path is only as fresh as the last change that
-  touched it: a later member move that leaves the path unchanged does not
-  restate it. Re-observe components to refresh manifest and target ownership.
+- Each `Owns` edge has one source. Manifests, target sources and build scripts
+  are owned only through component statements, which are restated whenever
+  metadata is observed, so a manifest edit that drops or moves a target also
+  drops its ownership even though the target's source was not touched.
+  Attribution states containment only. Containment of an untouched path is
+  only as fresh as the last change that touched it: a member that moves or
+  leaves keeps its inferred `Owns` of files it held until they are touched
+  again. Consumers that need current containment recompute it from the
+  component's directory.
 - Every observation stays within one repository, and the graph's per-fact limit
   (`MAX_ITEMS` edges) applies: an oversized member or path fails with
   `Error::Graph` instead of being truncated.
@@ -177,7 +181,8 @@ reverse dependencies as a traversal, order-independent rebuild and full
 retraction, retraction down to exactly the core change facts, replacement when
 a later revision drops a dependency or a member, gated and `[patch]`-named
 edges, absent metadata, a root package, single-repository subjects and
-endpoints, and result-side file ownership, including paths with no owner,
+endpoints, a manifest edit that drops a target, and result-side file
+ownership, including paths with no owner,
 deleted paths, duplicate entries and `Unknown` status.
 
 ## Limits

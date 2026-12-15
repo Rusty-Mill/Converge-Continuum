@@ -370,22 +370,13 @@ fn changed_paths_state_their_result_side_owners() {
             Basis::Inferred
         )]
     );
-    assert_eq!(
-        by_subject("crates/continuum-git/src/lib.rs"),
-        [(
-            edge(
-                component("continuum-git"),
-                EdgeKind::Owns,
-                file("crates/continuum-git/src/lib.rs")
-            ),
-            Basis::Observed
-        )]
-    );
+    // A target source is stated by the component source only.
+    assert!(by_subject("crates/continuum-git/src/lib.rs").is_empty());
     // No owner is a statement too: it replaces any earlier owner.
     assert!(by_subject("docs/git-import-v1.md").is_empty());
     assert!(by_subject("Cargo.lock").is_empty());
 
-    // Ownership and component statements agree on a target source.
+    // The component statement alone asserts a target source's owner.
     let mut facts: Vec<Fact> = observations.into_iter().map(Fact::Observation).collect();
     let components = component_observations(&repo(), None, &evidence.result).expect("ok");
     facts.extend(components.into_iter().map(Fact::Observation));
@@ -395,7 +386,46 @@ fn changed_paths_state_their_result_side_owners() {
         EdgeKind::Owns,
         file("crates/continuum-git/src/lib.rs"),
     );
-    assert_eq!(bases(&graph, &owns), [Basis::Observed, Basis::Observed]);
+    assert_eq!(bases(&graph, &owns), [Basis::Observed]);
+}
+
+#[test]
+fn a_manifest_edit_that_drops_a_target_drops_its_ownership() {
+    let lib = "crates/continuum-git/src/lib.rs";
+    let before = this_repo();
+    let first = snapshot(0xaa, before.clone());
+    // The target source was edited once, so attribution stated it.
+    let touched = attribute(first.clone(), first.clone(), &[edit(lib)]);
+    let mut facts: Vec<Fact> = component_observations(&repo(), None, &first)
+        .expect("ok")
+        .into_iter()
+        .chain(ownership_observations(&repo(), &touched).expect("ok"))
+        .map(Fact::Observation)
+        .collect();
+    // Then only the manifest changes: the library target is gone.
+    let mut after = before;
+    let git = after
+        .members
+        .iter_mut()
+        .find(|p| p.name == "continuum-git")
+        .expect("member");
+    git.targets.retain(|t| t.src != lib);
+    let second = snapshot(0xbb, after);
+    let manifest = attribute(
+        first.clone(),
+        second.clone(),
+        &[edit("crates/continuum-git/Cargo.toml")],
+    );
+    facts.extend(
+        component_observations(&repo(), Some(&first), &second)
+            .expect("ok")
+            .into_iter()
+            .chain(ownership_observations(&repo(), &manifest).expect("ok"))
+            .map(Fact::Observation),
+    );
+    let graph = Graph::rebuild(facts);
+    let owns = edge(component("continuum-git"), EdgeKind::Owns, file(lib));
+    assert!(bases(&graph, &owns).is_empty());
 }
 
 #[test]

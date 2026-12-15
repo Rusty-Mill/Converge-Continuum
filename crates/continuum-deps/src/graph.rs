@@ -5,7 +5,7 @@
 //! The source keys are therefore stable and carry no analyzer version. The
 //! version stays on the [`Snapshot`] the observation came from.
 use crate::Error;
-use crate::attribute::{Evidence, Side};
+use crate::attribute::{Evidence, PathClass, Side};
 use crate::model::{Metadata, Package, Snapshot, Status, Workspace};
 use continuum_graph::{Basis, Edge, EdgeKind, Key, NodeId, Observation, ObservedEdge};
 use continuum_kernel::GitPath;
@@ -92,15 +92,18 @@ fn retired<'a>(previous: Option<&'a Snapshot>, current: &Workspace) -> Vec<&'a s
         .collect()
 }
 
-/// The current owners of every path the change touched, stated at the result
-/// revision: one observation per path, so base and result never compete for
-/// one key. A path's owners are the components the result side attributes it
-/// to: observed for a manifest or target source, inferred for containment. A
-/// path with no owner there gets an observation with no edges. That covers a
-/// path deleted by the change, an unowned path, a workspace input, a
-/// non-member path dependency and absent metadata. It records that the
-/// attribution found no owner and replaces this source's earlier owner. It does
-/// not touch `Owns` edges that component statements assert.
+/// Containment ownership of every path the change touched, stated at the
+/// result revision: one observation per path, so base and result never compete
+/// for one key. Its owners are the members whose directory holds the path on
+/// the result side, inferred, since module inclusion is not checked.
+///
+/// Manifests, target sources and build scripts are left to
+/// [`component_observations`], which restates them whenever metadata is
+/// observed: a manifest edit that drops a target then also drops its ownership,
+/// though the target's source was not touched. Such a path, and every path with
+/// no containing member on the result side (deleted, unowned, a workspace
+/// input, a non-member path dependency, absent metadata) gets an observation
+/// with no edges, which replaces this source's earlier owner.
 pub fn ownership_observations(
     repository: &Key,
     evidence: &Evidence,
@@ -108,7 +111,9 @@ pub fn ownership_observations(
     let mut owners: BTreeMap<&GitPath, BTreeMap<&str, Status>> = BTreeMap::new();
     for path in &evidence.paths {
         let entry = owners.entry(&path.path).or_default();
-        let (Side::Result, Some(package)) = (path.side, &path.package) else {
+        let (Side::Result, PathClass::Contained, Some(package)) =
+            (path.side, &path.class, &path.package)
+        else {
             continue;
         };
         let status = entry.entry(package.as_str()).or_insert(Status::Unknown);
