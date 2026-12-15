@@ -41,9 +41,12 @@ target discovery. It runs `cargo metadata --format-version 1 --no-deps --offline
 afterwards (`CheckoutModified`), since a switch to another clean commit while
 Cargo ran would otherwise pass.
 
-Git runs with `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the other
-repository-redirecting variables removed. Cargo runs with every inherited
-`CARGO_*` variable except `CARGO_HOME` removed, and with `RUSTUP_TOOLCHAIN`,
+Git runs with every ambient repository-scoped variable removed (`GIT_DIR`,
+`GIT_WORK_TREE`, `GIT_INDEX_FILE`, the `-c` and `GIT_CONFIG_COUNT` config
+variables and the rest of `continuum_git::clear_ambient_env`'s list), so a
+hook's environment cannot redirect the checkout or hide changes from it.
+
+Cargo runs with every inherited `CARGO_*` variable except `CARGO_HOME` removed, and with `RUSTUP_TOOLCHAIN`,
 `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER` and `RUSTFLAGS` removed.
 
 `--no-deps` reads only manifests in the checkout: no registry index, no network,

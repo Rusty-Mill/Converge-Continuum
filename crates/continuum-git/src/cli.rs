@@ -41,7 +41,6 @@ pub struct GitCli {
 /// `GIT_CONFIG_NOSYSTEM` choose the user's own config, not the repository's;
 /// `GIT_CEILING_DIRECTORIES` and `GIT_DISCOVERY_ACROSS_FILESYSTEM` can only
 /// stop or extend the upward walk; the nearest repository still wins.
-/// The test fixture keeps a copy in `tests/support/mod.rs`.
 const AMBIENT_ENV: [&str; 15] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -60,11 +59,20 @@ const AMBIENT_ENV: [&str; 15] = [
     "GIT_NAMESPACE",
 ];
 
-fn git(git_dir: Option<&Path>) -> Command {
-    let mut command = Command::new("git");
+/// Clear every ambient repository-scoped Git variable on `command`, so a git
+/// child reads only the repository, and config, its arguments name. The one
+/// list for the workspace: every git child that names its own repository uses
+/// this.
+pub fn clear_ambient_env(command: &mut Command) -> &mut Command {
     for name in AMBIENT_ENV {
         command.env_remove(name);
     }
+    command
+}
+
+fn git(git_dir: Option<&Path>) -> Command {
+    let mut command = Command::new("git");
+    clear_ambient_env(&mut command);
     // Exact bytes only: no replace refs, and no on-demand fetch (Git 2.44+) that
     // would write promisor packs. Older Git ignores the latter; `open` rejects
     // partial clones so the read-only guarantee does not depend on it.
