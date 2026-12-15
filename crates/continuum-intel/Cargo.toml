@@ -10,6 +10,7 @@ continuum-conflict = { path = "../continuum-conflict" }
 continuum-graph = { path = "../continuum-graph" }
 continuum-impact = { path = "../continuum-impact" }
 continuum-kernel = { path = "../continuum-kernel" }
+continuum-ports = { path = "../continuum-ports" }
 
 [dev-dependencies]
 continuum-git = { path = "../continuum-git" }

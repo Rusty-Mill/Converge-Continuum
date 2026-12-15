@@ -108,6 +108,7 @@ dependencies = [
  "continuum-graph",
  "continuum-impact",
  "continuum-kernel",
+ "continuum-ports",
  "continuum-store",
 ]
 
@@ -123,6 +124,7 @@ dependencies = [
  "continuum-impact",
  "continuum-intel",
  "continuum-kernel",
+ "continuum-ports",
  "continuum-store",
  "rusty_mcp_server",
 ]

@@ -94,7 +94,18 @@ object that is absent, unreadable, corrupt or names an unrepresentable repositor
 is `NotFound` to every caller, since its repository grant cannot be checked;
 operators find damaged objects with `ChangeApi::verify` and `LocalChangeStore::scan`.
 
-Not yet adapted: `continuum-intel` and `continuum-intel-mcp` (the scope they take
-from callers today is `AuthContext::repositories(ReadIntelligence)`), the journal
-store (#985) as `EventPort`, and the transaction, execution and integration
-domains, which have no implementation yet.
+`continuum-intel` implements `IntelligencePort` for `Intelligence` and passes the
+suite (#1837). The caller's scope is `Scope::granted(auth)`, the repositories it
+holds `ReadIntelligence` on, never a caller-supplied list; `continuum-intel-mcp`
+hosts build their `Scope` the same way. A query must name the snapshot's target
+repository (another one is `Invalid`); a change outside the closure is
+`NotFound`. One page at the hard caps is served, and `complete` is false when a
+budget cut it, findings were withheld from the caller, or unknowns remain (for
+example an unassessed interaction). Each conflict kind of a pair is one
+`Finding::Conflict`; `ConflictClass` mirrors every `continuum_conflict::Kind`,
+including `Unknown`. Deferred optionals, order steps and edge evidence have no
+port finding in 1.0. Evidence is the closure identity, plus the assessment
+identity when one is bound.
+
+Not yet adapted: the journal store (#985) as `EventPort` (#1838), and the
+transaction, execution and integration domains, which have no implementation yet.
