@@ -1,0 +1,18 @@
+[package]
+name = "continuum-intel-mcp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-closure = { path = "../continuum-closure" }
+continuum-graph = { path = "../continuum-graph" }
+continuum-impact = { path = "../continuum-impact" }
+continuum-intel = { path = "../continuum-intel" }
+continuum-kernel = { path = "../continuum-kernel" }
+# Rusty Mill's first-party MCP server (re-exports rusty_json and rusty_mcp_proto):
+# no serde, no async runtime. Pinned to a rusty_mill main commit.
+rusty_mcp_server = { git = "https://github.com/Rusty-Mill/rusty_mill", rev = "86f509b8bb6c1030661521a1a8c5e81fbff58ef8" }
+
+[dev-dependencies]
+continuum-store = { path = "../continuum-store" }
