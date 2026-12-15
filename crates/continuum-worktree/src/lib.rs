@@ -168,6 +168,10 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// created only once the whole closure applies, and is removed again if any
 /// later step fails. Refs, the main work tree and its index are never touched.
 pub fn prepare(repo: &Path, scratch: &Path, closure: &Closure) -> Result<CandidateWorktree, Error> {
+    // Git runs with `-C repo`, so a relative scratch path would resolve
+    // against the repository, not the caller: fix both before any command.
+    let repo = &std::path::absolute(repo)?;
+    let scratch = &std::path::absolute(scratch)?;
     let target = closure.target();
     let mut reader = GitCli::open(repo)?;
     if reader.format() as u8 != target.revision.format() {

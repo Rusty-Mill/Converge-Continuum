@@ -19,6 +19,9 @@ into a candidate in a disposable Git worktree. Out of scope:
 ## Operation
 
 `prepare(repo, scratch, closure)` returns a `CandidateWorktree` or an `Error`.
+Both paths are made absolute against the caller's current directory first,
+because every `git` command runs with `-C <repo>`: a relative scratch path
+would otherwise land inside the repository's work tree.
 
 1. **Pin.** The base is the closure target's revision, read through `GitCli`
    ([git-import-v1.md](git-import-v1.md)) after its partial-clone refusal and
@@ -27,7 +30,10 @@ into a candidate in a disposable Git worktree. Out of scope:
    `reconstruct_tree` to the tree the previous member produced. Every `before`
    state must match that tree exactly, and every new path must be free. A change
    therefore applies to a newer mainline only where the paths it touches are
-   unchanged there; nothing is merged or guessed. Planning reads only.
+   unchanged there; nothing is merged or guessed. Planning reads only: the
+   trees an earlier member produced may exist nowhere in Git, so
+   `reconstruct_tree_objects` returns their bytes and later members read them
+   from an in-memory overlay in front of the repository.
 3. **Isolate.** Only once the whole closure applies, Git registers a new worktree:
    `git worktree add --detach --no-checkout <scratch>/candidate-<tree>-<pid>-<n> <base>`.
    It is detached, so no branch is created or moved, and Git refuses an existing,
