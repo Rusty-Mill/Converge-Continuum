@@ -5,10 +5,12 @@
 //! target revision; nothing here writes, resolves or authorizes. A #902 conflict
 //! [`Assessment`] of the same closure may be bound to answer why two changes
 //! conflict. Authentication is
-//! out of scope: the caller supplies an already-decided [`Scope`]. See
-//! `docs/intel-api-v1.md`.
+//! out of scope: the caller supplies an already-decided [`Scope`], usually
+//! [`Scope::granted`] from an authenticated `AuthContext`. `Intelligence` also
+//! implements `continuum_ports::IntelligencePort`. See `docs/intel-api-v1.md`.
 #![forbid(unsafe_code)]
 
+mod port;
 mod view;
 
 use continuum_closure::{Closure, ClosureId, Deferred};
@@ -75,6 +77,11 @@ impl Scope {
         Self {
             repositories: repositories.into_iter().collect(),
         }
+    }
+    /// The repositories `auth` holds `ReadIntelligence` on: the scope a port caller gets.
+    pub fn granted(auth: &continuum_ports::AuthContext) -> Self {
+        let repositories = auth.repositories(continuum_ports::Permission::ReadIntelligence);
+        Self::new(repositories.map(|r| r.as_str().to_owned()))
     }
     fn allows(&self, repository: &str) -> bool {
         self.repositories.contains(repository)

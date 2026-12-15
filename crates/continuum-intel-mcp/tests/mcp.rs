@@ -11,6 +11,7 @@ use continuum_kernel::{
     Annotations, ChangeId, Dependency, DependencyKind, FileMode, FileState, GitBase, GitObjectId,
     GitPath, Modification, Provenance, PublishedChange, WorkingChange,
 };
+use continuum_ports::{AuthContext, Permission, Principal, RepositoryId};
 use continuum_store::{ChangeStore, Publication, StoreError};
 use rusty_mcp_server::json::Value;
 use rusty_mcp_server::{StdioConfig, serve_lines};
@@ -154,10 +155,24 @@ fn host(scope: &[&str], snapshot: u64) -> (Host, PublishedChange, PublishedChang
         graph,
         closure,
         snapshot: Snapshot(snapshot),
-        scope: Scope::new(scope.iter().map(|s| s.to_string())),
+        scope: Scope::granted(&reader(scope)),
         assessment: None,
     };
     (host, a, b)
+}
+
+/// An authenticated caller allowed to read intelligence in `repositories`.
+fn reader(repositories: &[&str]) -> AuthContext {
+    let grant = |r: &&str| {
+        (
+            Permission::ReadIntelligence,
+            RepositoryId::new(*r).expect("repository"),
+        )
+    };
+    AuthContext::new(
+        Principal::new("agent:mcp").expect("principal"),
+        repositories.iter().map(grant),
+    )
 }
 
 /// No snapshots are supplied, so assessment never reads Git.
@@ -204,7 +219,7 @@ fn conflict_host(assessed_roots: &[usize]) -> (Host, [PublishedChange; 3]) {
         graph: Graph::rebuild(changes.clone().map(Fact::Change)),
         closure,
         snapshot: Snapshot(1),
-        scope: Scope::new([MILL.to_owned()]),
+        scope: Scope::granted(&reader(&[MILL])),
         assessment: Some(assessment.expect("assess")),
     };
     (host, changes)
