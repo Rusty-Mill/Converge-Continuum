@@ -95,8 +95,15 @@ pub struct FsArtifacts {
 }
 
 impl FsArtifacts {
-    /// Use `dir`, creating it and its private staging directory if needed.
+    /// Use `dir`, creating it and its private staging directory if needed. A
+    /// relative `dir` is fixed against the current directory now, because Git
+    /// later reads scratch files from here while running in the worktree.
     pub fn open(dir: &Path) -> Result<Self, FsError> {
+        let dir = &std::path::absolute(dir).map_err(|source| FsError {
+            op: "resolve artifact directory",
+            path: dir.to_path_buf(),
+            source,
+        })?;
         let staging = dir.join("staging");
         std::fs::create_dir_all(&staging).map_err(|source| FsError {
             op: "create artifact directory",
