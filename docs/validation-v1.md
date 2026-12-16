@@ -74,9 +74,12 @@ one that has more than one value today.
    that digest, it is read back and must hold the same bytes, otherwise
    `CorruptArtifact`. Evidence is returned only after every log is durable. An
    I/O error returns no evidence.
-6. **Unchanged candidate.** After the checks, the worktree's tree is computed
-   again. If a check changed the candidate's files, the run returns
-   `TreeChanged` and no evidence.
+6. **Unchanged candidate.** After the probe and after every check, before the
+   next process starts, the worktree's tree is computed again. If a process
+   changed the candidate's files, the run stops with `TreeChanged` and no
+   evidence, so every check starts on the bound tree. This is a guarantee
+   between processes. It is not a sandbox, and it proves nothing about writes
+   a process makes and undoes while it runs.
 
 A failed check does not stop the run, so every check is reported. A cancel
 stops the run at the canceled check. Later checks then have no result. A cancel

@@ -41,6 +41,7 @@ pub fn run(
     }
     verify_lock(dir, inputs)?;
     verify_toolchain(dir, inputs, artifacts, cancel)?;
+    unchanged(dir, inputs, artifacts)?;
     if cancel.load(Ordering::SeqCst) {
         return Err(Error::Canceled);
     }
@@ -48,15 +49,13 @@ pub fn run(
     let mut results = Vec::with_capacity(inputs.checks().len());
     for check in inputs.checks() {
         let result = run_check(dir, inputs, check, artifacts, cancel)?;
+        // Before the next process starts, so each one sees the bound tree.
+        unchanged(dir, inputs, artifacts)?;
         let stop = result.status == Status::Canceled;
         results.push(result);
         if stop {
             break;
         }
-    }
-    // A check that changed the candidate validated something else.
-    if !tree::holds(dir, inputs.tree(), artifacts.staging())? {
-        return Err(Error::TreeChanged);
     }
     Ok(Evidence {
         inputs: inputs.clone(),
@@ -65,6 +64,15 @@ pub fn run(
         started_ms,
         finished_ms: now_ms(),
     })
+}
+
+/// A process that changed the candidate's files leaves the next one, and the
+/// evidence, about another tree: stop with no evidence.
+fn unchanged(dir: &Path, inputs: &Inputs, artifacts: &FsArtifacts) -> Result<(), Error> {
+    match tree::holds(dir, inputs.tree(), artifacts.staging())? {
+        true => Ok(()),
+        false => Err(Error::TreeChanged),
+    }
 }
 
 fn verify_lock(dir: &Path, inputs: &Inputs) -> Result<(), Error> {

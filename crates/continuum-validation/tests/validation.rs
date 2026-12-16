@@ -710,6 +710,50 @@ fn a_check_that_changes_the_candidate_yields_no_evidence() {
 }
 
 #[test]
+fn a_change_between_checks_stops_before_the_next_one_starts() {
+    let fx = Fixture::new();
+    let group = fx.group();
+    let worktree = fx.prepare(&group);
+    let mark = fx.repo.root.join("next-started");
+    // The second check would restore the file, so start and end agree.
+    let checks = vec![
+        sh("generate", "echo b0 > b.txt"),
+        sh("restore", "echo b1 > b.txt; touch \"$MARK\""),
+    ];
+    let mut req = requirements(checks);
+    req.environment
+        .push(("MARK".into(), mark.display().to_string()));
+    let inputs = bind(&applied(&group, &worktree, "agent:a"), &worktree, req);
+    assert!(matches!(
+        run(&worktree, &inputs, &fx.artifacts(), &AtomicBool::new(false)),
+        Err(Error::TreeChanged)
+    ));
+    assert!(!mark.exists(), "the next check started on a changed tree");
+}
+
+#[test]
+fn a_probe_that_changes_the_candidate_runs_no_check() {
+    let fx = Fixture::new();
+    let group = fx.group();
+    let worktree = fx.prepare(&group);
+    let mark = fx.repo.root.join("check-started");
+    let mut req = requirements(vec![sh("check", "touch \"$MARK\"")]);
+    req.toolchain = Toolchain::new(sh("probe", "echo b0 > b.txt; echo tool 1.0"), "tool 1.0")
+        .expect("toolchain");
+    req.environment
+        .push(("MARK".into(), mark.display().to_string()));
+    let inputs = bind(&applied(&group, &worktree, "agent:a"), &worktree, req);
+    assert!(matches!(
+        run(&worktree, &inputs, &fx.artifacts(), &AtomicBool::new(false)),
+        Err(Error::TreeChanged)
+    ));
+    assert!(
+        !mark.exists(),
+        "a check started after the probe changed the tree"
+    );
+}
+
+#[test]
 fn an_overlong_toolchain_probe_is_not_compared_as_a_prefix() {
     let fx = Fixture::new();
     let group = fx.group();
