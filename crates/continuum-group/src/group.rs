@@ -50,6 +50,8 @@ pub enum GroupError {
     MemberCount(usize),
     /// The same transaction is pinned twice.
     DuplicateTransaction(TransactionId),
+    /// A record's manifest does not hash to its recorded digest.
+    DigestMismatch(TransactionId),
     /// A member targets another repository, branch or base than the first.
     MixedTarget(TransactionId),
     /// A change is carried by two members.
@@ -77,6 +79,9 @@ impl fmt::Display for GroupError {
                 write!(f, "group needs 1 to {MAX_GROUP_MEMBERS} members, got {n}")
             }
             Self::DuplicateTransaction(t) => write!(f, "transaction {t} pinned twice"),
+            Self::DigestMismatch(t) => {
+                write!(f, "transaction {t}: manifest does not match its digest")
+            }
             Self::MixedTarget(t) => write!(
                 f,
                 "transaction {t} targets another repository, branch or base"
@@ -128,7 +133,8 @@ impl Group {
     ///
     /// All members must share one repository, branch and base (initial
     /// atomicity is one repository), carry disjoint changes and carry every
-    /// change any member `requires`.
+    /// change any member `requires`. Each manifest must hash to its recorded
+    /// digest, so the pins name exactly the manifests the group was built from.
     pub fn assemble(
         combination: Combination,
         members: &[TransactionVersion],
@@ -147,6 +153,9 @@ impl Group {
         for (index, member) in members.iter().enumerate() {
             if !seen.insert(&member.id) {
                 return Err(GroupError::DuplicateTransaction(member.id.clone()));
+            }
+            if member.manifest.digest() != member.digest {
+                return Err(GroupError::DigestMismatch(member.id.clone()));
             }
             if member.manifest.target() != target || member.repository != target.repository {
                 return Err(GroupError::MixedTarget(member.id.clone()));

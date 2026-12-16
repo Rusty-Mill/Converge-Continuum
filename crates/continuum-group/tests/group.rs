@@ -383,6 +383,7 @@ fn members_must_share_one_target_and_carry_disjoint_changes() {
     elsewhere.manifest = elsewhere.manifest.clone().with_membership(
         Membership::new(target, membership.changes().to_vec(), []).expect("membership"),
     );
+    elsewhere.digest = elsewhere.manifest.digest();
     assert_eq!(
         Group::assemble(Combination::Ordered, &[t1, elsewhere]),
         Err(GroupError::MixedTarget(tx("T-other")))
@@ -397,6 +398,29 @@ fn hand_built_records_do_not_pass_as_recorded_versions() {
     forged.digest = forged.manifest.digest();
     let g = group(Combination::Ordered, &[&forged]);
     assert!(matches!(f.materialize(&g), Err(Error::PinMismatch)));
+}
+
+#[test]
+fn a_manifest_that_does_not_match_its_digest_is_refused() {
+    let f = Fixture::new();
+    let recorded = f.define("T-rename", &f.manifest(&[&f.rename], &[]));
+    let mut altered = recorded.clone();
+    altered.manifest = f.manifest(&[&f.other], &[]);
+    assert_eq!(
+        Group::assemble(Combination::Ordered, &[altered]),
+        Err(GroupError::DigestMismatch(tx("T-rename")))
+    );
+    let mut unchecked = recorded;
+    unchecked.manifest = unchecked
+        .manifest
+        .clone()
+        .with_checks([])
+        .expect("no checks");
+    assert_eq!(
+        Group::assemble(Combination::Ordered, &[unchecked]),
+        Err(GroupError::DigestMismatch(tx("T-rename"))),
+        "dropping checks changes the manifest too"
+    );
 }
 
 #[test]
