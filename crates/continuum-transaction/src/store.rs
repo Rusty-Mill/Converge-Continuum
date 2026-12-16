@@ -113,15 +113,24 @@ struct State {
 impl State {
     /// Apply every journal event after the cursor to the read model.
     ///
-    /// Events are read first and folded only after the replay succeeds, so a
-    /// failed read leaves the model and cursor as they were. A fold failure
-    /// marks the model stale: every later call fails until a reopen.
+    /// Events are read first and folded only after the replay succeeds. Any
+    /// failure, read or fold, marks the model stale: every later call fails
+    /// until a reopen, so no check runs against a model behind the journal.
     fn catch_up(&mut self) -> Result<(), ReplayError<(u64, Malformed)>> {
         let mut pending = Vec::new();
-        let cursor = self.journal.replay(self.cursor, |event| {
+        let replayed = self.journal.replay(self.cursor, |event| {
             pending.push(event.clone());
             Ok::<(), (u64, Malformed)>(())
-        })?;
+        });
+        let cursor = match replayed {
+            Ok(cursor) => cursor,
+            Err(e) => {
+                // Committed events may be unread: refuse further use until a
+                // reopen rather than check new writes against a partial model.
+                self.stale = true;
+                return Err(e);
+            }
+        };
         for event in &pending {
             if let Err(e) = apply(&mut self.histories, event) {
                 self.stale = true;

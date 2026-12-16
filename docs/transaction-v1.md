@@ -96,9 +96,10 @@ match its repository and ID, or a version out of order fails the open with
 `Corrupt { seq }`. Nothing is repaired.
 
 After a define, the store catches up by reading the new events first and folding
-them only once the read succeeds, so a failed read leaves the model as it was. If
-a fold fails, the model is marked stale and every later call is
-`Unavailable { applied: No }` until the store is reopened.
+them only once the read succeeds. If the read or a fold fails, the model is
+marked stale and every later call, define or read, is
+`Unavailable { applied: No }` until the store is reopened, so no expected-version
+or evidence check ever runs against a model behind the journal.
 
 **Shared journal, one writer.** The journal is single-writer per directory (it
 holds `LOCK`), and `Transactions` owns its `Journal`. Other domains share the
