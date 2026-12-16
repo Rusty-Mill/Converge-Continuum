@@ -103,7 +103,7 @@ impl From<continuum_worktree::Error> for Error {
 /// Needs `AssessIntegration` on the group's repository, and `ReadChanges` for
 /// the transaction reads. In order: every pin must still be its transaction's
 /// latest version (`StaleTransaction`) and the recorded versions must assemble
-/// into this exact group (`PinMismatch`); the authoritative branch in `repo`
+/// into a group equal to this one in every field (`PinMismatch`); the authoritative branch in `repo`
 /// must still name the base (`StaleBase`); the closure of the carried changes
 /// is resolved at the base and checked with [`Group::check_closure`].
 pub fn resolve<C: ChangePort, S: ChangeStore + ?Sized>(
@@ -126,7 +126,7 @@ pub fn resolve<C: ChangePort, S: ChangeStore + ?Sized>(
         }
         latest.push(record);
     }
-    if Group::assemble(group.combination(), &latest)?.id() != group.id() {
+    if Group::assemble(group.combination(), &latest)? != *group {
         return Err(Error::PinMismatch);
     }
     let actual = GitCli::open(repo)?.resolve_commit(group.branch().as_str())?;

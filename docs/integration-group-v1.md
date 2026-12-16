@@ -33,6 +33,7 @@ promotion (#910), cross-repository atomicity.
 | --- | --- |
 | `MemberCount` | 1 to 256 members (the Integration port's `MAX_GROUP_MEMBERS`) |
 | `DuplicateTransaction` | each transaction once |
+| `DigestMismatch` | each manifest hashes to its recorded digest |
 | `MixedTarget` | every member has the first member's repository, branch and base |
 | `DuplicateChange` | no change is carried by two members |
 | `Uncarried` | every change a member `requires` is carried by some member |
@@ -100,7 +101,9 @@ group is refused; the remedy is to declare the dependency.
    else `StaleTransaction { pinned, latest }`. A newer version means the
    membership or decisions changed, so the old group is out of date.
 3. Recorded versions: the latest records must assemble into this exact group,
-   else `PinMismatch`. A group assembled from hand-built records is refused here.
+   else `PinMismatch`: the rebuilt group must equal this one in every field, not only its ID.
+   `assemble` itself refuses a record whose manifest does not hash to its digest
+   (`DigestMismatch`), so a group cannot carry a manifest other than the one it pins.
 4. Base: the branch in `repo` must still name the base, else `StaleBase { actual }`.
 5. Closure: `continuum_closure::resolve` of the carried changes at the base,
    then `check_closure`.
@@ -148,6 +151,7 @@ change store and real transactions:
 - uncarried declared and undeclared requirements;
 - order against a dependency and a shared path in a `Compatible` group;
 - one target, distinct changes and distinct transactions;
-- hand-built records refused, `AssessIntegration` required, and the port view.
+- hand-built records and manifests that do not match their digest refused,
+  `AssessIntegration` required, and the port view.
 
 `src/group.rs` unit test: the identity encoding against the hand-assembled layout.
