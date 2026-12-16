@@ -4,7 +4,7 @@ use continuum_journal::{
     Command, CommandKey, Cursor, EventKind, ExpectedVersion, Journal, JournalError, NewEvent,
     RecordedEvent, ReplayError, StreamId,
 };
-use continuum_ports::{AuthContext, EvidenceRef, Principal, RepositoryId};
+use continuum_ports::{AuthContext, EvidenceRef, Permission, Principal, RepositoryId};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +15,10 @@ use crate::{
     AuthorityError, Refusal,
     codec::{self, Event},
     evaluate::{GrantState, PolicyAt, evaluate},
-    model::{Decision, DecisionRecord, Grant, GrantId, Level, Millis, Policy, Request, Stage},
+    model::{
+        Decision, DecisionRecord, Denial, Grant, GrantId, Level, Millis, Policy, Request, Stage,
+        Verdict,
+    },
 };
 
 const SCHEMA: u16 = 1;
@@ -58,6 +61,8 @@ struct State {
     grants: BTreeMap<GrantId, GrantState>,
     /// Latest decision time per repository: decision times never go backwards.
     last_at: BTreeMap<RepositoryId, Millis>,
+    /// Decisions accepted on replay, in journal order.
+    decisions: Vec<Decision>,
     /// Journal sequence numbers of `authority.*` events that confer nothing.
     rejected: Vec<u64>,
 }
@@ -127,7 +132,7 @@ impl Authority {
             cosigner: None,
             policy: Policy::initial(admins),
         };
-        self.state.check(&event)?;
+        self.state.check(&event, self.clock.now())?;
         self.commit_policy(journal, repository, 0, event)
     }
 
@@ -152,7 +157,7 @@ impl Authority {
             cosigner: cosigner.map(|c| c.principal().clone()),
             policy: next,
         };
-        self.state.check(&event)?;
+        self.state.check(&event, self.clock.now())?;
         self.commit_policy(journal, repository, expected, event)
     }
 
@@ -176,7 +181,7 @@ impl Authority {
             issuer: auth.principal().clone(),
             grant,
         };
-        match self.state.check(&event) {
+        match self.state.check(&event, self.clock.now()) {
             Err(AuthorityError::Refused(Refusal::AlreadyIssued)) => return Ok(id),
             other => other?,
         }
@@ -202,7 +207,7 @@ impl Authority {
             approver: approver.clone(),
             evidence,
         };
-        match self.state.check(&event) {
+        match self.state.check(&event, self.clock.now()) {
             Err(AuthorityError::Refused(Refusal::AlreadyApproved))
                 if self.state.approval(grant, approver) == Some(&evidence) =>
             {
@@ -239,7 +244,7 @@ impl Authority {
             grant: *grant,
             by: auth.principal().clone(),
         };
-        match self.state.check(&event) {
+        match self.state.check(&event, self.clock.now()) {
             Err(AuthorityError::Refused(Refusal::Revoked)) => return Ok(()),
             other => other?,
         }
@@ -320,20 +325,10 @@ impl Authority {
         Ok(Decision { id, record })
     }
 
-    /// The audited decisions, in journal order, from decision events on their streams.
-    pub fn decisions(journal: &Journal) -> Result<Vec<Decision>, AuthorityError> {
-        let mut out = Vec::new();
-        replay(journal, Cursor::START, |recorded, event| {
-            let Ok(event) = event else { return };
-            if !event_on_its_stream(recorded, &event) {
-                return;
-            }
-            if let Event::Decision(record) = event {
-                let id = codec::decision_id(&record);
-                out.push(Decision { id, record });
-            }
-        })?;
-        Ok(out)
+    /// The audited decisions accepted on replay, in journal order. Catches up first.
+    pub fn decisions(&mut self, journal: &Journal) -> Result<&[Decision], AuthorityError> {
+        self.sync(journal)?;
+        Ok(&self.state.decisions)
     }
 
     fn commit_policy(
@@ -393,8 +388,9 @@ impl Authority {
     /// the new cursor only if replay completes: a failure leaves both unchanged.
     fn sync(&mut self, journal: &Journal) -> Result<(), AuthorityError> {
         let mut next = self.state.clone();
+        let now = self.clock.now();
         let cursor = replay(journal, self.cursor, |recorded, event| {
-            next.apply(recorded, event);
+            next.apply(recorded, event, now);
         })?;
         self.state = next;
         self.cursor = cursor;
@@ -429,7 +425,11 @@ impl State {
 
     /// The rules of the command that writes `event`, against this state. Commands
     /// check them before writing; replay checks them again before applying.
-    fn check(&self, event: &Event) -> Result<(), AuthorityError> {
+    ///
+    /// A decision must be one this state would have produced at its own time, no
+    /// later than `now`: so a written-in decision can neither claim an impossible
+    /// verdict nor push the clock high-water mark into the future.
+    fn check(&self, event: &Event, now: Millis) -> Result<(), AuthorityError> {
         let refuse = |r| Err(AuthorityError::Refused(r));
         match event {
             Event::Policy {
@@ -481,8 +481,39 @@ impl State {
                 }
                 Ok(())
             }
-            Event::Decision(_) => Ok(()),
+            Event::Decision(record) => self.check_decision(record, now),
         }
+    }
+
+    fn check_decision(&self, record: &DecisionRecord, now: Millis) -> Result<(), AuthorityError> {
+        let repository = &record.target.repository;
+        let not_earlier = self
+            .last_at
+            .get(repository)
+            .is_none_or(|&last| record.at >= last);
+        if record.at > now || !not_earlier {
+            return Err(AuthorityError::Refused(Refusal::InvalidDecision));
+        }
+        // The actor's `Promote` grant is not in the record; the verdict says
+        // whether it was held, and every other input is replayed state.
+        let held = record.verdict != Verdict::Denied(Denial::MissingPromoteGrant);
+        let grants = held.then(|| (Permission::Promote, repository.clone()));
+        let auth = AuthContext::new(record.actor.clone(), grants);
+        let request = Request {
+            target: record.target.clone(),
+            evidence: record.evidence.clone(),
+            grant: record.grant,
+        };
+        let policy = self.policy(repository);
+        let grant = record.grant.and_then(|id| self.grants.get(&id));
+        let (verdict, approvals) = evaluate(&auth, policy, grant, &request, record.at);
+        let same = verdict == record.verdict
+            && approvals == record.approvals
+            && policy.map(|p| p.version) == record.policy_version;
+        if !same {
+            return Err(AuthorityError::Refused(Refusal::InvalidDecision));
+        }
+        Ok(())
     }
 
     fn check_policy(
@@ -536,9 +567,11 @@ impl State {
     }
 
     /// Apply one replayed event, or record it as rejected.
-    fn apply(&mut self, recorded: &RecordedEvent, event: Result<Event, codec::Bad>) {
+    fn apply(&mut self, recorded: &RecordedEvent, event: Result<Event, codec::Bad>, now: Millis) {
         let accepted = event.ok().filter(|e| {
-            recorded.schema == SCHEMA && event_on_its_stream(recorded, e) && self.check(e).is_ok()
+            recorded.schema == SCHEMA
+                && event_on_its_stream(recorded, e)
+                && self.check(e, now).is_ok()
         });
         let Some(event) = accepted else {
             self.rejected.push(recorded.seq);
@@ -574,11 +607,10 @@ impl State {
                 }
             }
             Event::Decision(record) => {
-                let last = self
-                    .last_at
-                    .entry(record.target.repository)
-                    .or_insert(record.at);
-                *last = (*last).max(record.at);
+                self.last_at
+                    .insert(record.target.repository.clone(), record.at);
+                let id = codec::decision_id(&record);
+                self.decisions.push(Decision { id, record });
             }
         }
     }

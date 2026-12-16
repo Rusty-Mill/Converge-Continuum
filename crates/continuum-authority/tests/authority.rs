@@ -595,7 +595,11 @@ fn every_attempt_is_audited_even_identical_ones() {
             .expect("attempt");
         made.push(d);
     }
-    let audit = Authority::decisions(&f.journal).expect("decisions");
+    let audit = f
+        .authority
+        .decisions(&f.journal)
+        .expect("decisions")
+        .to_vec();
     assert_eq!(audit, made);
     assert_eq!(audit.len(), 4);
     assert_eq!(
@@ -679,7 +683,7 @@ fn state_survives_restart_and_skips_or_rejects_foreign_writes() {
     let journal = Journal::open(journal_dir.join("j")).expect("reopen").0;
     let clock = TestClock::default();
     clock.set(1_000);
-    let reloaded = Authority::load(&journal, Box::new(clock)).expect("reload");
+    let mut reloaded = Authority::load(&journal, Box::new(clock)).expect("reload");
     let state = reloaded.grant(&f.grant).expect("grant survives");
     assert!(
         !state.revoked,
@@ -691,7 +695,7 @@ fn state_survives_restart_and_skips_or_rejects_foreign_writes() {
         Some(f.version)
     );
     assert_eq!(reloaded.rejected().len(), 2);
-    let audit = Authority::decisions(&journal).expect("decisions");
+    let audit = reloaded.decisions(&journal).expect("decisions").to_vec();
     assert_eq!(audit, vec![allowed]);
 }
 
@@ -778,4 +782,63 @@ fn branch_names_follow_git_rules() {
     ] {
         assert!(Branch::new(bad).is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn a_written_in_decision_is_rejected_unless_the_state_would_produce_it() {
+    // `g` has an allowed decision at 1500 and a denied one at 9000, made the
+    // legitimate way. Written into a journal with the same policy but no grant,
+    // and a clock at 1000, neither is one that state could have produced.
+    let mut g = Fixture::new();
+    g.clock.set(1_500);
+    let bot = auth("bot", true);
+    let request = g.request();
+    g.authority
+        .authorize(&mut g.journal, &bot, request)
+        .expect("allowed in g");
+    let (stream, allowed) = last_event(&g.journal, "authority.decision");
+    g.clock.set(9_000);
+    let request = g.request();
+    g.authority
+        .authorize(&mut g.journal, &bot, request)
+        .expect("expired in g");
+    let (_, future) = last_event(&g.journal, "authority.decision");
+
+    let dir = Dir::new();
+    let mut journal = dir.journal();
+    let clock = TestClock::default();
+    clock.set(1_000);
+    let mut f = Authority::load(&journal, Box::new(clock.clone())).expect("load");
+    let demo = repo("demo");
+    let v = f
+        .install(&mut journal, &demo, set(&ADMINS))
+        .expect("install");
+    f.change_policy(&mut journal, &admin(), Some(&admin2()), &demo, v, policy())
+        .expect("widen");
+    raw(
+        &mut journal,
+        "forged/allowed",
+        &stream,
+        "authority.decision",
+        allowed,
+    );
+    raw(
+        &mut journal,
+        "forged/future",
+        &stream,
+        "authority.decision",
+        future,
+    );
+    assert!(f.decisions(&journal).expect("decisions").is_empty());
+    assert_eq!(f.rejected().len(), 2);
+    // The future-dated record did not move the clock high-water mark.
+    let request = Request {
+        target: target(),
+        evidence: vec![],
+        grant: None,
+    };
+    let (d, _) = f
+        .authorize(&mut journal, &bot, request)
+        .expect("not ClockRegressed");
+    assert_eq!(d.record.verdict, denied(Denial::NoAuthorization));
 }

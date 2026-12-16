@@ -51,6 +51,8 @@ pub enum Refusal {
     Expired,
     /// A grant's actor may not approve it.
     SelfApproval,
+    /// A decision event this state could not have produced, or dated in the future.
+    InvalidDecision,
     /// The approver already approved with other evidence.
     AlreadyApproved,
     Revoked,

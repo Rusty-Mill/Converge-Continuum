@@ -102,7 +102,7 @@ attempts are each recorded: stage, target, actor, validation evidence, grant id,
 policy version, the approvals that counted (approver and evidence reference),
 time and verdict. Its id is the SHA-256 of that
 encoding; the journal's hash chain makes the history tamper-evident.
-`Authority::decisions` lists them. The resulting authoritative revision is
+`Authority::decisions` lists the accepted ones. The resulting authoritative revision is
 recorded by #910's outcome events, which reference the decision id.
 
 ## Storage
@@ -124,7 +124,14 @@ so a read failure leaves state and cursor unchanged. Each `authority.*` event is
 checked again against the rules of the command that writes it, on that
 command's stream. An event that fails (a direct journal write that skipped the
 rules, a malformed payload, a wrong stream or schema) confers nothing and is
-listed by `Authority::rejected`; it never stops the journal from loading.
+listed by `Authority::rejected`; it never stops the journal from loading. A
+decision event must be one the replayed state would have produced at its own
+time: the same verdict, counted approvals and policy version, re-derived with
+`evaluate` (the record's verdict says whether the actor held `Promote`), dated
+no later than the clock at replay and not before the repository's previous
+decision. So a written-in decision can neither claim an impossible `Allowed` nor
+push the clock high-water mark into the future. `Authority::decisions` lists
+only accepted decisions.
 Events of other kinds are skipped, so the journal is shared with other
 components. Time-dependent rules (expiry at approval) are checked by the
 command only.
@@ -141,7 +148,9 @@ mutually elevating and stale policy changes refused; install limited to the
 initial policy; issuing and revoking rights; identical attempts each audited;
 state rebuilt after restart with foreign kinds skipped and malformed or
 off-stream authority events rejected; a forged policy event by a non-admin
-written straight to the policy stream confers nothing; branch name rules.
+written straight to the policy stream confers nothing; written-in decisions
+(an impossible `Allowed`, a future date) rejected without moving the clock
+mark; branch name rules.
 
 Limitations: principals are deterministic local names; authentication is the
 `AuthContext` builder's job. A grant is not consumed by a promotion, so a permit
