@@ -127,11 +127,14 @@ rules, a malformed payload, a wrong stream or schema) confers nothing and is
 listed by `Authority::rejected`; it never stops the journal from loading. A
 decision event must be one the replayed state would have produced at its own
 time: the same verdict, counted approvals and policy version, re-derived with
-`evaluate` (the record's verdict says whether the actor held `Promote`), dated
-no later than the clock at replay and not before the repository's previous
-decision. So a written-in decision can neither claim an impossible `Allowed` nor
-push the clock high-water mark into the future. `Authority::decisions` lists
-only accepted decisions.
+`evaluate` (the record's verdict says whether the actor held `Promote`), and not
+dated before the repository's previous decision. So a written-in decision cannot
+claim an impossible `Allowed`. Its time is not compared with the clock, so the
+accepted history does not depend on when it is loaded: a decision dated after
+the clock (a clock that ran back across a restart) is kept and blocks new
+decisions with `ClockRegressed` until the clock passes it. That fails closed: a
+direct journal writer can deny service this way but cannot gain authority.
+`Authority::decisions` lists only accepted decisions.
 Events of other kinds are skipped, so the journal is shared with other
 components. Time-dependent rules (expiry at approval) are checked by the
 command only.
@@ -149,8 +152,9 @@ initial policy; issuing and revoking rights; identical attempts each audited;
 state rebuilt after restart with foreign kinds skipped and malformed or
 off-stream authority events rejected; a forged policy event by a non-admin
 written straight to the policy stream confers nothing; written-in decisions
-(an impossible `Allowed`, a future date) rejected without moving the clock
-mark; branch name rules.
+the state could not have produced rejected without moving the clock mark;
+history dated after a regressed clock kept, failing closed after restart;
+branch name rules.
 
 Limitations: principals are deterministic local names; authentication is the
 `AuthContext` builder's job. A grant is not consumed by a promotion, so a permit

@@ -132,7 +132,7 @@ impl Authority {
             cosigner: None,
             policy: Policy::initial(admins),
         };
-        self.state.check(&event, self.clock.now())?;
+        self.state.check(&event)?;
         self.commit_policy(journal, repository, 0, event)
     }
 
@@ -157,7 +157,7 @@ impl Authority {
             cosigner: cosigner.map(|c| c.principal().clone()),
             policy: next,
         };
-        self.state.check(&event, self.clock.now())?;
+        self.state.check(&event)?;
         self.commit_policy(journal, repository, expected, event)
     }
 
@@ -181,7 +181,7 @@ impl Authority {
             issuer: auth.principal().clone(),
             grant,
         };
-        match self.state.check(&event, self.clock.now()) {
+        match self.state.check(&event) {
             Err(AuthorityError::Refused(Refusal::AlreadyIssued)) => return Ok(id),
             other => other?,
         }
@@ -207,7 +207,7 @@ impl Authority {
             approver: approver.clone(),
             evidence,
         };
-        match self.state.check(&event, self.clock.now()) {
+        match self.state.check(&event) {
             Err(AuthorityError::Refused(Refusal::AlreadyApproved))
                 if self.state.approval(grant, approver) == Some(&evidence) =>
             {
@@ -244,7 +244,7 @@ impl Authority {
             grant: *grant,
             by: auth.principal().clone(),
         };
-        match self.state.check(&event, self.clock.now()) {
+        match self.state.check(&event) {
             Err(AuthorityError::Refused(Refusal::Revoked)) => return Ok(()),
             other => other?,
         }
@@ -388,9 +388,8 @@ impl Authority {
     /// the new cursor only if replay completes: a failure leaves both unchanged.
     fn sync(&mut self, journal: &Journal) -> Result<(), AuthorityError> {
         let mut next = self.state.clone();
-        let now = self.clock.now();
         let cursor = replay(journal, self.cursor, |recorded, event| {
-            next.apply(recorded, event, now);
+            next.apply(recorded, event);
         })?;
         self.state = next;
         self.cursor = cursor;
@@ -426,10 +425,12 @@ impl State {
     /// The rules of the command that writes `event`, against this state. Commands
     /// check them before writing; replay checks them again before applying.
     ///
-    /// A decision must be one this state would have produced at its own time, no
-    /// later than `now`: so a written-in decision can neither claim an impossible
-    /// verdict nor push the clock high-water mark into the future.
-    fn check(&self, event: &Event, now: Millis) -> Result<(), AuthorityError> {
+    /// A decision must be one this state would have produced at its own time, and
+    /// not earlier than the repository's previous decision, so a written-in decision
+    /// cannot claim an impossible verdict. Its time is not compared with the clock:
+    /// a decision dated after the clock is kept, and blocks new decisions with
+    /// `ClockRegressed` until the clock passes it (fail closed).
+    fn check(&self, event: &Event) -> Result<(), AuthorityError> {
         let refuse = |r| Err(AuthorityError::Refused(r));
         match event {
             Event::Policy {
@@ -481,17 +482,17 @@ impl State {
                 }
                 Ok(())
             }
-            Event::Decision(record) => self.check_decision(record, now),
+            Event::Decision(record) => self.check_decision(record),
         }
     }
 
-    fn check_decision(&self, record: &DecisionRecord, now: Millis) -> Result<(), AuthorityError> {
+    fn check_decision(&self, record: &DecisionRecord) -> Result<(), AuthorityError> {
         let repository = &record.target.repository;
         let not_earlier = self
             .last_at
             .get(repository)
             .is_none_or(|&last| record.at >= last);
-        if record.at > now || !not_earlier {
+        if !not_earlier {
             return Err(AuthorityError::Refused(Refusal::InvalidDecision));
         }
         // The actor's `Promote` grant is not in the record; the verdict says
@@ -567,11 +568,9 @@ impl State {
     }
 
     /// Apply one replayed event, or record it as rejected.
-    fn apply(&mut self, recorded: &RecordedEvent, event: Result<Event, codec::Bad>, now: Millis) {
+    fn apply(&mut self, recorded: &RecordedEvent, event: Result<Event, codec::Bad>) {
         let accepted = event.ok().filter(|e| {
-            recorded.schema == SCHEMA
-                && event_on_its_stream(recorded, e)
-                && self.check(e, now).is_ok()
+            recorded.schema == SCHEMA && event_on_its_stream(recorded, e) && self.check(e).is_ok()
         });
         let Some(event) = accepted else {
             self.rejected.push(recorded.seq);

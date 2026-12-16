@@ -786,9 +786,9 @@ fn branch_names_follow_git_rules() {
 
 #[test]
 fn a_written_in_decision_is_rejected_unless_the_state_would_produce_it() {
-    // `g` has an allowed decision at 1500 and a denied one at 9000, made the
+    // `g` has an allowed decision at 1500 and an expired one at 9000, made the
     // legitimate way. Written into a journal with the same policy but no grant,
-    // and a clock at 1000, neither is one that state could have produced.
+    // neither is one that state could have produced.
     let mut g = Fixture::new();
     g.clock.set(1_500);
     let bot = auth("bot", true);
@@ -831,7 +831,7 @@ fn a_written_in_decision_is_rejected_unless_the_state_would_produce_it() {
     );
     assert!(f.decisions(&journal).expect("decisions").is_empty());
     assert_eq!(f.rejected().len(), 2);
-    // The future-dated record did not move the clock high-water mark.
+    // The rejected future-dated record did not move the clock high-water mark.
     let request = Request {
         target: target(),
         evidence: vec![],
@@ -841,4 +841,37 @@ fn a_written_in_decision_is_rejected_unless_the_state_would_produce_it() {
         .authorize(&mut journal, &bot, request)
         .expect("not ClockRegressed");
     assert_eq!(d.record.verdict, denied(Denial::NoAuthorization));
+}
+
+#[test]
+fn history_dated_after_the_clock_fails_closed_after_restart() {
+    // An expired decision at 2000; after restart the clock reads 1000, inside the
+    // grant's window. Replay keeps the history, so the grant stays unusable.
+    let mut f = Fixture::new();
+    let bot = auth("bot", true);
+    f.clock.set(2_000);
+    assert_eq!(f.decide(&bot, f.request()), denied(Denial::Expired));
+    let request = f.request();
+    let journal_dir = f.dir.0.clone();
+    drop(f.authority);
+    drop(f.journal);
+
+    let mut journal = Journal::open(journal_dir.join("j")).expect("reopen").0;
+    let clock = TestClock::default();
+    clock.set(1_000);
+    let mut reloaded = Authority::load(&journal, Box::new(clock.clone())).expect("reload");
+    assert!(reloaded.rejected().is_empty());
+    let r = reloaded.authorize(&mut journal, &bot, request.clone());
+    assert!(matches!(
+        r,
+        Err(AuthorityError::ClockRegressed {
+            last: Millis(2_000),
+            now: Millis(1_000)
+        })
+    ));
+    clock.set(2_000);
+    let (d, _) = reloaded
+        .authorize(&mut journal, &bot, request)
+        .expect("clock caught up");
+    assert_eq!(d.record.verdict, denied(Denial::Expired));
 }
