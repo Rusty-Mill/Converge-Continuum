@@ -9,9 +9,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::Error;
 use crate::evidence::{CheckResult, Evidence, FsArtifacts, Status};
 use crate::inputs::{Check, Field, Inputs};
+use crate::{Error, tree};
 
 const RUNNER: &str = concat!("continuum-validation ", env!("CARGO_PKG_VERSION"));
 const POLL: Duration = Duration::from_millis(5);
@@ -36,6 +36,9 @@ pub fn run(
         return Err(Error::Mismatch(field));
     }
     let dir = worktree.path();
+    if !tree::holds(dir, inputs.tree(), artifacts.staging())? {
+        return Err(Error::Mismatch(Field::Tree));
+    }
     verify_lock(dir, inputs)?;
     verify_toolchain(dir, inputs, artifacts, cancel)?;
     if cancel.load(Ordering::SeqCst) {
@@ -50,6 +53,10 @@ pub fn run(
         if stop {
             break;
         }
+    }
+    // A check that changed the candidate validated something else.
+    if !tree::holds(dir, inputs.tree(), artifacts.staging())? {
+        return Err(Error::TreeChanged);
     }
     Ok(Evidence {
         inputs: inputs.clone(),
@@ -93,7 +100,10 @@ fn verify_toolchain(
     if status == Status::Canceled {
         return Err(Error::Canceled);
     }
+    // `finish` keeps one byte past the limit, so a longer output is visible
+    // here and never compared as a prefix.
     let matches = status == Status::Passed
+        && printed.len() as u64 <= inputs.max_log_bytes()
         && String::from_utf8_lossy(&printed).trim() == toolchain.expected();
     match matches {
         true => Ok(()),
@@ -176,12 +186,9 @@ fn supervise(
         source,
     };
     let status = loop {
-        if let Some(exit) = child.try_wait().map_err(wait_error)? {
-            break match exit.success() {
-                true => Status::Passed,
-                false => Status::Failed { code: exit.code() },
-            };
-        }
+        let exit = child.try_wait().map_err(wait_error)?;
+        // The bounds apply whether or not the process has exited by this
+        // poll: an exit seen late is not a pass within the timeout.
         let cut = if started.elapsed() >= check.timeout() {
             Some(Status::TimedOut)
         } else if cancel.load(Ordering::SeqCst) {
@@ -192,8 +199,16 @@ fn supervise(
             None
         };
         if let Some(status) = cut {
-            kill(&mut child).map_err(wait_error)?;
+            if exit.is_none() {
+                kill(&mut child).map_err(wait_error)?;
+            }
             break status;
+        }
+        if let Some(exit) = exit {
+            break match exit.success() {
+                true => Status::Passed,
+                false => Status::Failed { code: exit.code() },
+            };
         }
         std::thread::sleep(POLL);
     };

@@ -15,6 +15,7 @@ mod evidence;
 mod gate;
 mod inputs;
 mod run;
+mod tree;
 
 pub use evidence::{Artifacts, CheckResult, Evidence, FsArtifacts, LogRef, Status};
 pub use gate::{Ready, Refusal, gate};
@@ -51,6 +52,13 @@ pub enum Error {
         source: io::Error,
     },
     Store(FsError),
+    /// A check changed the candidate's files; its results describe another tree.
+    TreeChanged,
+    /// A `git` process failed while reading the worktree.
+    Git {
+        args: String,
+        stderr: String,
+    },
     /// A stored log under a digest holds other bytes.
     CorruptArtifact(PathBuf),
 }
@@ -77,6 +85,8 @@ impl fmt::Display for Error {
                 write!(f, "validation: {op} {}: {source}", path.display())
             }
             Self::Store(source) => write!(f, "validation: {source}"),
+            Self::TreeChanged => f.write_str("validation: a check changed the candidate"),
+            Self::Git { args, stderr } => write!(f, "validation: git {args}: {stderr}"),
             Self::CorruptArtifact(path) => {
                 write!(f, "validation: stored log {} is corrupt", path.display())
             }

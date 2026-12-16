@@ -656,3 +656,90 @@ fn rejects_malformed_requirements() {
     assert!(Lock::of("../Cargo.lock", LOCK).is_err());
     assert!(Lock::of("/etc/passwd", LOCK).is_err());
 }
+
+#[test]
+fn refuses_a_worktree_whose_files_differ_from_the_candidate() {
+    let fx = Fixture::new();
+    let group = fx.group();
+    let worktree = fx.prepare(&group);
+    let inputs = bind(
+        &applied(&group, &worktree, "agent:a"),
+        &worktree,
+        requirements(standard()),
+    );
+    let artifacts = fx.artifacts();
+    let never = AtomicBool::new(false);
+    let objects = || fx.repo.git(&["count-objects", "-v"], b"");
+    let before = objects();
+
+    let a = worktree.path().join("a.txt");
+    std::fs::write(&a, b"a1 edited\n").expect("edit");
+    assert!(matches!(
+        run(&worktree, &inputs, &artifacts, &never),
+        Err(Error::Mismatch(Field::Tree))
+    ));
+    std::fs::write(&a, b"a1\n").expect("restore");
+
+    let extra = worktree.path().join("extra.txt");
+    std::fs::write(&extra, b"new\n").expect("add");
+    assert!(matches!(
+        run(&worktree, &inputs, &artifacts, &never),
+        Err(Error::Mismatch(Field::Tree))
+    ));
+    std::fs::remove_file(&extra).expect("remove");
+
+    assert!(validate(&worktree, &inputs, &artifacts).passed());
+    assert_eq!(objects(), before, "reading the worktree wrote objects");
+}
+
+#[test]
+fn a_check_that_changes_the_candidate_yields_no_evidence() {
+    let fx = Fixture::new();
+    let group = fx.group();
+    let worktree = fx.prepare(&group);
+    let checks = vec![sh("sneaky", "echo b0 > b.txt"), sh("combined", "true")];
+    let inputs = bind(
+        &applied(&group, &worktree, "agent:a"),
+        &worktree,
+        requirements(checks),
+    );
+    assert!(matches!(
+        run(&worktree, &inputs, &fx.artifacts(), &AtomicBool::new(false)),
+        Err(Error::TreeChanged)
+    ));
+}
+
+#[test]
+fn an_overlong_toolchain_probe_is_not_compared_as_a_prefix() {
+    let fx = Fixture::new();
+    let group = fx.group();
+    let worktree = fx.prepare(&group);
+    let mut req = requirements(standard());
+    req.toolchain = Toolchain::new(sh("probe", "echo tool 1.0 WRONG"), "tool 1.0").expect("t");
+    req.max_log_bytes = 8;
+    let inputs = bind(&applied(&group, &worktree, "agent:a"), &worktree, req);
+    assert!(matches!(
+        run(&worktree, &inputs, &fx.artifacts(), &AtomicBool::new(false)),
+        Err(Error::Mismatch(Field::Toolchain))
+    ));
+}
+
+#[test]
+fn an_exit_after_the_timeout_is_not_a_pass() {
+    let fx = Fixture::new();
+    let group = fx.group();
+    let worktree = fx.prepare(&group);
+    let late = Check::new(
+        "late",
+        &["sh", "-c", "sleep 0.05"],
+        Duration::from_millis(1),
+    )
+    .expect("check");
+    let inputs = bind(
+        &applied(&group, &worktree, "agent:a"),
+        &worktree,
+        requirements(vec![late]),
+    );
+    let evidence = validate(&worktree, &inputs, &fx.artifacts());
+    assert_eq!(statuses(&evidence), vec![Status::TimedOut]);
+}

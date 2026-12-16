@@ -49,16 +49,24 @@ one that has more than one value today.
 
 1. **Same candidate.** The worktree's candidate must match the inputs, otherwise
    `Mismatch(Repository | Base | Closure | Members | Tree)`. Nothing runs.
+   The files are checked too, not only the record: Git computes the tree of the
+   worktree's files as they are now (tracked and untracked, ignored files
+   excepted) and it must equal the bound tree, otherwise `Mismatch(Tree)`. This
+   uses a private index and object directory, with the repository's objects as
+   a read-only alternate, so nothing is written to the repository.
 2. **Same lock.** The lock file in the worktree must exist and hash to the bound
    digest, otherwise `Mismatch(Lock)`.
 3. **Same toolchain.** The probe runs under the same rules as a check. Its
    trimmed stdout must equal the bound version, otherwise `Mismatch(Toolchain)`.
+   Output longer than the log limit never matches, so a prefix cannot pass.
 4. **Checks.** Each check runs in the worktree root in order. The environment
    is cleared and only the bound one is set, so `PATH` and `HOME` must be bound
    if a check needs them. Stdin is closed. Stdout and stderr go to one log. The
    check runs in its own process group. Every 5 ms the runner tests the check's
    timeout, the cancel flag and the log size, and kills the process on any of
-   them. Once the check ends, its whole process group is killed, so a check
+   them. The bounds also apply to an exit seen at a poll: a process that exited
+   after its timeout, or after a cancel, is `TimedOut` or `Canceled`, never
+   `Passed`. Once the check ends, its whole process group is killed, so a check
    leaves no process behind.
 5. **Durable logs.** Each log, cut at the limit, is published by its SHA-256
    through `continuum_store::durable`: staged, fsynced, hard-linked without
@@ -66,6 +74,9 @@ one that has more than one value today.
    that digest, it is read back and must hold the same bytes, otherwise
    `CorruptArtifact`. Evidence is returned only after every log is durable. An
    I/O error returns no evidence.
+6. **Unchanged candidate.** After the checks, the worktree's tree is computed
+   again. If a check changed the candidate's files, the run returns
+   `TreeChanged` and no evidence.
 
 A failed check does not stop the run, so every check is reported. A cancel
 stops the run at the canceled check. Later checks then have no result. A cancel
@@ -134,4 +145,7 @@ contracts) and #987 (integration groups) were not done when this was built.
 - Ending the group after a normal exit happens just after the check's process
   is reaped. In that window the group ID could, in principle, be reused if no
   member of the group is left.
+- Ignored files (per the candidate's `.gitignore`) are not compared with the
+  tree, so build output such as `target/` may exist. An ignored file that a
+  check reads as input is not bound.
 - Logs are kept forever. Retention is not set here.
