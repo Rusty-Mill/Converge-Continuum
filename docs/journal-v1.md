@@ -152,6 +152,41 @@ commit as it happened (tested).
 protocol in `continuum_store::durable`. An existing artifact is verified, never
 rewritten; corrupt bytes are reported and left as found. `get` re-verifies.
 
+## Per-stream reads
+
+`read_stream(stream, after, limit)` returns that stream's events with version
+above `after`, oldest first. The journal keeps each stream's commit list in
+memory (rebuilt on open), so a read touches and re-verifies only that stream's
+frames.
+
+## EventPort adapter
+
+`JournalEventPort` implements `continuum_ports::EventPort` (#1838) over one
+journal behind a mutex, and passes `compat::event_port`.
+
+- Authorization first: `AppendEvents` or `ReadEvents` on the stream's repository.
+- A port stream is the journal stream `ev1:` plus SHA-256 of
+  `converge.continuum/port-event-stream\0` and the length-prefixed repository and
+  stream name, so repositories never share a stream.
+- A port key is the journal key `pk1:` plus SHA-256 of
+  `converge.continuum/port-event-key\0` and the length-prefixed principal and
+  key, so principals never share a binding. The journal's fingerprint then
+  gives replay (same request) and `IdempotencyConflict` (another request).
+- `Absent` maps to `NoStream` and `Exactly(v)` to `Exact(v)`; positions are
+  stream versions.
+- Every port event is journal kind `port.event` with the port schema. Its payload
+  is a u16 envelope version (1), then the repository, stream name, port kind and
+  port payload, each with a u32 length. Port names allow Unicode and up to 256
+  bytes, which journal names do not; keeping them in the payload keeps the
+  journal readable on its own. A read checks that the envelope names the stream
+  it asked for.
+- Errors: a refused command is `Invalid`, `IdempotencyConflict` or
+  `VersionConflict`. A poisoned or locked journal is `Unavailable { applied: No }`.
+  Any other append failure is `Unavailable { applied: Unknown }`: reconcile by
+  reading or retrying with the same key. Read failures are `Applied::No`.
+- No retention exists, so `CursorExpired` cannot occur yet; a cursor past the
+  head is `Invalid`.
+
 ## Integrity and retention hooks
 
 `verify()` re-reads the journal and reports referenced artifacts that are

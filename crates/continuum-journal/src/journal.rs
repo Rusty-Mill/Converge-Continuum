@@ -108,6 +108,8 @@ pub struct Journal {
     index: Vec<Entry>,
     streams: BTreeMap<StreamId, u64>,
     keys: HashMap<CommandKey, (Digest, usize)>,
+    /// Commit indexes per stream, in order: the per-stream read index.
+    stream_commits: HashMap<StreamId, Vec<usize>>,
     referenced: BTreeSet<ArtifactId>,
     poisoned: bool,
 }
@@ -143,6 +145,7 @@ impl Journal {
             index: Vec::new(),
             streams: BTreeMap::new(),
             keys: HashMap::new(),
+            stream_commits: HashMap::new(),
             referenced: BTreeSet::new(),
             poisoned: false,
         };
@@ -174,6 +177,35 @@ impl Journal {
     /// Version of `stream`'s latest event; 0 when it has none.
     pub fn stream_version(&self, stream: &StreamId) -> u64 {
         self.streams.get(stream).copied().unwrap_or(0)
+    }
+
+    /// Up to `limit` events of `stream` with version above `after`, oldest first.
+    /// Reads and re-verifies only that stream's frames.
+    pub fn read_stream(
+        &self,
+        stream: &StreamId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<RecordedEvent>, JournalError> {
+        let Some(commits) = self.stream_commits.get(stream) else {
+            return Ok(Vec::new());
+        };
+        let start = commits.partition_point(|&i| self.index[i].last_version <= after);
+        let mut out = Vec::new();
+        for &i in &commits[start..] {
+            if out.len() >= limit {
+                break;
+            }
+            let prev = i.checked_sub(1).map_or(ZERO, |p| self.index[p].digest);
+            let commit = read_frame(&self.file, &self.path(), &self.index[i], &prev)?;
+            out.extend(
+                commit
+                    .events()
+                    .filter(|e| e.version > after)
+                    .take(limit - out.len()),
+            );
+        }
+        Ok(out)
     }
 
     /// The receipt of the command committed under `key`, if any.
@@ -366,6 +398,10 @@ impl Journal {
         } = commit.command;
         self.referenced
             .extend(events.iter().flat_map(|e| e.artifacts.iter().copied()));
+        self.stream_commits
+            .entry(stream.clone())
+            .or_default()
+            .push(self.index.len());
         self.streams.insert(stream, last_version);
         self.keys.insert(key, (fp, self.index.len()));
         self.index.push(Entry {
