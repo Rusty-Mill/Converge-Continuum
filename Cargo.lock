@@ -100,6 +100,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-group"
+version = "0.1.0"
+dependencies = [
+ "continuum-api",
+ "continuum-closure",
+ "continuum-git",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "continuum-transaction",
+ "continuum-worktree",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-impact"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,18 @@
+[package]
+name = "continuum-group"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-closure = { path = "../continuum-closure" }
+continuum-git = { path = "../continuum-git" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-ports = { path = "../continuum-ports" }
+continuum-store = { path = "../continuum-store" }
+continuum-transaction = { path = "../continuum-transaction" }
+continuum-worktree = { path = "../continuum-worktree" }
+sha2 = "0.10.9"
+
+[dev-dependencies]
+continuum-api = { path = "../continuum-api" }
