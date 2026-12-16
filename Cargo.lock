@@ -182,6 +182,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-planner"
+version = "0.1.0"
+dependencies = [
+ "continuum-api",
+ "continuum-closure",
+ "continuum-git",
+ "continuum-graph",
+ "continuum-group",
+ "continuum-impact",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "continuum-transaction",
+ "continuum-worktree",
+]
+
+[[package]]
 name = "continuum-ports"
 version = "0.1.0"
 dependencies = [

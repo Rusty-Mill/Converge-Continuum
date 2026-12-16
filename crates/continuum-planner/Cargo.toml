@@ -1,0 +1,20 @@
+[package]
+name = "continuum-planner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-closure = { path = "../continuum-closure" }
+continuum-git = { path = "../continuum-git" }
+continuum-graph = { path = "../continuum-graph" }
+continuum-group = { path = "../continuum-group" }
+continuum-impact = { path = "../continuum-impact" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-ports = { path = "../continuum-ports" }
+continuum-store = { path = "../continuum-store" }
+continuum-transaction = { path = "../continuum-transaction" }
+continuum-worktree = { path = "../continuum-worktree" }
+
+[dev-dependencies]
+continuum-api = { path = "../continuum-api" }
