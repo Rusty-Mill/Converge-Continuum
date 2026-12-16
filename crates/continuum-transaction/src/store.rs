@@ -29,6 +29,7 @@ pub const EVENT_KIND: &str = "transaction.version-defined";
 /// Payload schema of [`EVENT_KIND`].
 pub const EVENT_SCHEMA: u16 = 1;
 
+const STREAM_PREFIX: &str = "tx/";
 const STREAM_DOMAIN: &[u8] = b"converge.continuum/transaction-stream\0";
 const KEY_DOMAIN: &[u8] = b"converge.continuum/transaction-define-key\0";
 
@@ -38,7 +39,10 @@ pub fn stream_of(repository: &RepositoryId, id: &TransactionId) -> Result<Stream
     let mut bytes = Vec::new();
     wire::put_text(&mut bytes, repository.as_str());
     wire::put_text(&mut bytes, id.as_str());
-    let name = format!("tx/{}", wire::hex(&wire::sha256(STREAM_DOMAIN, &bytes)));
+    let name = format!(
+        "{STREAM_PREFIX}{}",
+        wire::hex(&wire::sha256(STREAM_DOMAIN, &bytes))
+    );
     StreamId::new(name)
 }
 
@@ -102,33 +106,54 @@ struct State {
     journal: Journal,
     cursor: Cursor,
     histories: Histories,
+    /// Set when the read model may be behind a committed event; only a reopen clears it.
+    stale: bool,
 }
 
 impl State {
     /// Apply every journal event after the cursor to the read model.
+    ///
+    /// Events are read first and folded only after the replay succeeds, so a
+    /// failed read leaves the model and cursor as they were. A fold failure
+    /// marks the model stale: every later call fails until a reopen.
     fn catch_up(&mut self) -> Result<(), ReplayError<(u64, Malformed)>> {
-        let histories = &mut self.histories;
-        self.cursor = self
-            .journal
-            .replay(self.cursor, |event| apply(histories, event))?;
+        let mut pending = Vec::new();
+        let cursor = self.journal.replay(self.cursor, |event| {
+            pending.push(event.clone());
+            Ok::<(), (u64, Malformed)>(())
+        })?;
+        for event in &pending {
+            if let Err(e) = apply(&mut self.histories, event) {
+                self.stale = true;
+                return Err(ReplayError::Apply(e));
+            }
+        }
+        self.cursor = cursor;
         Ok(())
     }
 
-    fn latest(&self, repository: &RepositoryId, id: &TransactionId) -> Option<Version> {
-        self.histories
-            .get(&(repository.clone(), id.clone()))
-            .and_then(|h| h.last())
-            .map(|v| v.version)
+    fn usable(&self) -> Result<(), PortError> {
+        if self.stale {
+            return Err(unavailable(
+                Applied::No,
+                "transaction read model is stale; reopen the store",
+            ));
+        }
+        Ok(())
     }
 }
 
-/// Fold one journal event into the read model. Events of other kinds belong to
-/// other domains and are skipped; a transaction stream holds only this kind.
+/// Fold one journal event into the read model. Events of other kinds on other
+/// streams belong to other domains and are skipped; a `tx/` stream holds only
+/// transaction versions, so anything else there is corruption.
 fn apply(histories: &mut Histories, event: &RecordedEvent) -> Result<(), (u64, Malformed)> {
+    let corrupt = |why| (event.seq, Malformed(why));
     if event.kind.as_str() != EVENT_KIND {
+        if event.stream.as_str().starts_with(STREAM_PREFIX) {
+            return Err(corrupt("foreign event on a transaction stream"));
+        }
         return Ok(());
     }
-    let corrupt = |why| (event.seq, Malformed(why));
     if event.schema != EVENT_SCHEMA {
         return Err(corrupt("unsupported event schema"));
     }
@@ -190,6 +215,36 @@ fn unavailable(applied: Applied, detail: impl Into<String>) -> PortError {
     }
 }
 
+/// Evidence bindings are stated by the caller, so the store refuses the one
+/// misuse it can see: an evidence object that an earlier version of this
+/// transaction recorded for a different membership.
+fn check_evidence(
+    histories: &Histories,
+    repository: &RepositoryId,
+    id: &TransactionId,
+    manifest: &Manifest,
+) -> Result<(), PortError> {
+    let Some(history) = histories.get(&(repository.clone(), id.clone())) else {
+        return Ok(());
+    };
+    let current = manifest.membership().digest();
+    for item in manifest.evidence() {
+        let reused = history.iter().find(|v| {
+            v.manifest.membership().digest() != current
+                && v.manifest.evidence().any(|e| e.evidence == item.evidence)
+        });
+        if let Some(earlier) = reused {
+            return Err(PortError::Invalid(format!(
+                "evidence {} validated {} at {}, not this membership",
+                item.evidence,
+                earlier.manifest.membership().digest(),
+                earlier.version
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A name this crate derives failed validation: nothing was written.
 fn internal(e: InvalidName) -> PortError {
     unavailable(Applied::No, e.to_string())
@@ -227,6 +282,7 @@ impl<C: ChangePort> Transactions<C> {
             journal,
             cursor: Cursor::START,
             histories: BTreeMap::new(),
+            stale: false,
         };
         state.catch_up().map_err(|e| match e {
             ReplayError::Journal(e) => OpenError::Journal(e),
@@ -240,9 +296,12 @@ impl<C: ChangePort> Transactions<C> {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>, PortError> {
-        self.state
-            .lock()
-            .map_err(|_| unavailable(Applied::Unknown, "transaction state lock poisoned"))
+        self.state.lock().map_err(|_| {
+            unavailable(
+                Applied::No,
+                "transaction state lock poisoned; reopen the store",
+            )
+        })
     }
 
     /// Record `manifest` as the next version of `id` in its target repository.
@@ -277,9 +336,12 @@ impl<C: ChangePort> Transactions<C> {
             }],
         };
         let mut state = self.lock()?;
+        state.usable()?;
         if state.journal.lookup(&command.key).is_none() {
-            expected.check(state.latest(repository, id))?;
+            let actual = Version::new(state.journal.stream_version(&command.stream));
+            expected.check(actual)?;
             self.check_references(auth, manifest)?;
+            check_evidence(&state.histories, repository, id, manifest)?;
         }
         let receipt = state
             .journal
@@ -300,7 +362,11 @@ impl<C: ChangePort> Transactions<C> {
     fn check_references(&self, auth: &AuthContext, manifest: &Manifest) -> Result<(), PortError> {
         let repository = &manifest.target().repository;
         for id in manifest.membership().references() {
-            let change = self.changes.change(auth, id)?;
+            // Nothing is written yet, so no lookup failure leaves an unknown outcome.
+            let change = self.changes.change(auth, id).map_err(|e| match e {
+                PortError::Unavailable { detail, .. } => unavailable(Applied::No, detail),
+                other => other,
+            })?;
             if change.manifest().base().repository != repository.as_str() {
                 return Err(PortError::Invalid(format!(
                     "change {id} targets another repository than {repository}"
@@ -319,6 +385,7 @@ impl<C: ChangePort> Transactions<C> {
     ) -> Result<Vec<TransactionVersion>, PortError> {
         auth.require(Permission::ReadChanges, repository)?;
         let state = self.lock()?;
+        state.usable()?;
         state
             .histories
             .get(&(repository.clone(), id.clone()))
@@ -335,10 +402,17 @@ impl<C: ChangePort> Transactions<C> {
         repository: &RepositoryId,
         id: &TransactionId,
     ) -> Result<TransactionVersion, PortError> {
-        let mut history = self.history(auth, repository, id)?;
-        history.pop().ok_or_else(|| {
-            PortError::NotFound(Subject::Transaction(repository.clone(), id.clone()))
-        })
+        auth.require(Permission::ReadChanges, repository)?;
+        let state = self.lock()?;
+        state.usable()?;
+        state
+            .histories
+            .get(&(repository.clone(), id.clone()))
+            .and_then(|h| h.last())
+            .cloned()
+            .ok_or_else(|| {
+                PortError::NotFound(Subject::Transaction(repository.clone(), id.clone()))
+            })
     }
 
     /// Exactly version `version` of `id`, as it was defined.
@@ -351,6 +425,7 @@ impl<C: ChangePort> Transactions<C> {
     ) -> Result<TransactionVersion, PortError> {
         auth.require(Permission::ReadChanges, repository)?;
         let state = self.lock()?;
+        state.usable()?;
         let index = usize::try_from(version.get() - 1).ok();
         state
             .histories

@@ -25,11 +25,14 @@ pub(crate) fn put_u16(out: &mut Vec<u8>, n: u16) {
 
 pub(crate) fn put_u32(out: &mut Vec<u8>, n: usize) {
     // Every count is bounded far below u32::MAX by the types that write it.
+    debug_assert!(u32::try_from(n).is_ok(), "count {n} over u32");
     out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_be_bytes());
 }
 
-/// A text field of at most `u16::MAX` bytes, length first.
+/// A text field, length first. Callers pass only validated names of at most
+/// 256 bytes, so the length always fits.
 pub(crate) fn put_text(out: &mut Vec<u8>, text: &str) {
+    debug_assert!(text.len() <= usize::from(u16::MAX), "text over u16 length");
     put_u16(out, u16::try_from(text.len()).unwrap_or(u16::MAX));
     out.extend_from_slice(text.as_bytes());
 }

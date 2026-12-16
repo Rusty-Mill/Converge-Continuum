@@ -516,6 +516,31 @@ mod tests {
     }
 
     #[test]
+    fn encoding_is_pinned_with_every_field() {
+        let membership = Membership::new(
+            Target {
+                base: GitObjectId::Sha256([0x33; 32]),
+                ..target()
+            },
+            vec![change(2), change(1)],
+            [change(9), change(8)],
+        )
+        .expect("membership");
+        let m = Manifest::new(
+            membership,
+            [CheckName::new("test").expect("check")],
+            [PolicyRef::new("policy:default@3").expect("policy")],
+        )
+        .expect("manifest");
+        let proof = evidence(&m, 4);
+        let m = m.with_evidence(proof).expect("evidence");
+        assert_eq!(
+            m.digest().to_string(),
+            "cc-manifest:v1:sha256:e3b5e1c2b63da01cf9a8f35ddac31071978059989b118f2ef59db70559fe53aa"
+        );
+    }
+
+    #[test]
     fn decoding_refuses_non_canonical_bytes() {
         let m = manifest(&["a", "b"], &[]);
         let bytes = m.to_bytes();

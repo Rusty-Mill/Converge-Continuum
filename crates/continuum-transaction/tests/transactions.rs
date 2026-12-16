@@ -474,6 +474,21 @@ fn membership_change_produces_a_version_without_the_old_evidence() {
         vec![proof]
     );
     assert_eq!(history[1].manifest.evidence().count(), 0);
+
+    // Relabelling v1's evidence as if it validated the new membership is refused.
+    let forged = Evidence {
+        evidence: proof.evidence,
+        membership: v2.membership().digest(),
+    };
+    let v3 = v2
+        .clone()
+        .with_evidence(forged)
+        .expect("caller-stated binding");
+    assert!(matches!(
+        store.define(&auth, &key("k3"), &t, &v3, exactly(2)),
+        Err(PortError::Invalid(_))
+    ));
+    assert_eq!(store.history(&auth, &repo(), &t).expect("history").len(), 2);
 }
 
 #[test]
@@ -563,10 +578,11 @@ fn other_domains_share_the_journal() {
 
 #[test]
 fn damaged_transaction_events_refuse_to_open() {
-    let cases: [(&str, u16, Vec<u8>); 3] = [
+    let cases: [(&str, u16, Vec<u8>); 4] = [
         ("garbage", EVENT_SCHEMA, b"not a manifest".to_vec()),
         ("schema", EVENT_SCHEMA + 1, vec![]),
         ("stream", EVENT_SCHEMA, Vec::new()),
+        ("foreign", 1, b"opaque".to_vec()),
     ];
     for (name, schema, mut payload) in cases {
         let scratch = Scratch::new(name);
@@ -581,10 +597,15 @@ fn damaged_transaction_events_refuse_to_open() {
                 .as_str()
                 .into();
         }
+        let kind = if name == "foreign" {
+            "group.defined"
+        } else {
+            EVENT_KIND
+        };
         {
             let (mut journal, _) = Journal::open(scratch.journal()).expect("journal");
             journal
-                .append(foreign_event("bad", &on, EVENT_KIND, schema, &payload))
+                .append(foreign_event("bad", &on, kind, schema, &payload))
                 .expect("append");
         }
         let opened = Transactions::open(scratch.journal(), scratch.api());

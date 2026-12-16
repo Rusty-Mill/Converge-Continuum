@@ -32,7 +32,7 @@ changes, and the published changes it references are only read, never altered.
 
 | Part | Content | Role |
 | --- | --- | --- |
-| Target | repository, branch (`refs/...`), base revision | membership |
+| Target | repository, branch (`refs/...`; Git ref-format rules are not checked, as nothing here touches refs), base revision | membership |
 | Changes | 1 to 4096 change IDs, in integration order, each once | membership |
 | Requires | up to 1024 change IDs the members depend on but the transaction does not carry; disjoint from changes | membership |
 | Checks | up to 1024 validation requirements of the combined candidate | decision |
@@ -45,8 +45,16 @@ changes and requires. Evidence is held only for the manifest's own membership:
 `with_evidence` refuses evidence whose binding names another membership
 (`StaleEvidence`), and `with_membership` clears evidence whenever the membership
 differs, including a new base. Changing checks or policies is a decision: it
-keeps the evidence, and it is still a new manifest and a new version. A manifest
-carrying evidence for another membership cannot be built or decoded.
+keeps the evidence, and it is still a new manifest and a new version. The
+encoding stores evidence without its binding, so a decoded manifest's evidence
+is always bound to that manifest's membership.
+
+The binding itself is stated by the caller (`Evidence` names the membership it
+claims to validate); nothing here can inspect the evidence object. The store
+refuses the misuse it can see: a define whose evidence an earlier version of the
+same transaction recorded for a different membership is `Invalid`. Verifying
+that evidence really validated a candidate belongs to the validation records
+that produce it (#987 and later).
 
 ## Encoding
 
@@ -82,10 +90,22 @@ keys are scoped per principal. The expected version is part of the command: the
 same key with another expected version is a conflict.
 
 On open, the read model is rebuilt by replaying the journal from the start.
-Events of other kinds belong to other domains and are skipped. A transaction
-event with another payload schema, an undecodable payload, a stream that does not
+Events of other kinds on other streams belong to other domains and are
+skipped. Any other kind on a `tx/` stream, or a transaction event with another payload schema, an undecodable payload, a stream that does not
 match its repository and ID, or a version out of order fails the open with
 `Corrupt { seq }`. Nothing is repaired.
+
+After a define, the store catches up by reading the new events first and folding
+them only once the read succeeds, so a failed read leaves the model as it was. If
+a fold fails, the model is marked stale and every later call is
+`Unavailable { applied: No }` until the store is reopened.
+
+**Shared journal, one writer.** The journal is single-writer per directory (it
+holds `LOCK`), and `Transactions` owns its `Journal`. Other domains share the
+same history, and their events are skipped on replay. But while transactions
+are open, no other domain can append to that journal. A shared writer handle
+across domains is a decision for the first card that needs two domains live at
+once (#987 groups).
 
 ## Define
 
@@ -103,13 +123,16 @@ order:
    in another repository is `Invalid`.
 
 A refused define writes nothing and binds no key, so the same command succeeds
-once a missing change is published. A failed journal write is
-`Unavailable { applied: Unknown }`: reconcile by retrying with the same key.
+once a missing change is published. A Change port failure during the reference
+check is `Unavailable { applied: No }`, since nothing has been written yet. A
+failed journal write is `Unavailable { applied: Unknown }` and poisons the
+journal: reopen the store (`Transactions::open`), then retry with the same key,
+which returns the original result if the write landed.
 
 ## Reads
 
 `latest`, `version` (an exact earlier version, as defined) and `history` need
-`ReadChanges` on the repository, else `Forbidden`; an unknown transaction or
+`ReadChanges` on the repository, as `TransactionPort::transaction` does, else `Forbidden`; an unknown transaction or
 version is `NotFound(Transaction)`. Each record carries the version, manifest,
 manifest digest, defining principal and journal sequence number.
 
@@ -126,7 +149,8 @@ to it would drop those fields, so this card does not adapt it. Widening
 insertion order, round trip, pinned digest, member order in the identity,
 refusal at every truncation point and of trailing bytes, unknown schema and
 unsorted sets, membership validation, and evidence invalidation by membership
-and base changes but not by decisions.
+and base changes but not by decisions. Two pinned digests: SHA-1 base with no
+evidence, and SHA-256 base with requires and evidence.
 
 `tests/transactions.rs`, against the real `ChangeApi` and journal: version
 history and exact earlier versions; independent transactions with one
@@ -134,6 +158,7 @@ definition; expected-version conflicts and four threads racing on one version
 with exactly one winner; replay after newer versions, key conflicts and
 per-principal keys; missing member and required changes, retry after publishing
 and foreign-repository changes; authorization order and unreadable changes;
-evidence dropped on a membership version; restart rebuilding identical
+evidence dropped on a membership version, and relabelled evidence refused; restart rebuilding identical
 histories, keys and versions; foreign events in the shared journal; and
-damaged transaction events refusing the open.
+damaged transaction events, or a foreign event on a transaction stream,
+refusing the open. The stale-model path is not failure-injected.
