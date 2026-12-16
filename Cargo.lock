@@ -154,6 +154,7 @@ dependencies = [
 name = "continuum-journal"
 version = "0.1.0"
 dependencies = [
+ "continuum-ports",
  "continuum-store",
  "sha2",
 ]
@@ -177,6 +178,18 @@ name = "continuum-store"
 version = "0.1.0"
 dependencies = [
  "continuum-kernel",
+]
+
+[[package]]
+name = "continuum-transaction"
+version = "0.1.0"
+dependencies = [
+ "continuum-api",
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "sha2",
 ]
 
 [[package]]

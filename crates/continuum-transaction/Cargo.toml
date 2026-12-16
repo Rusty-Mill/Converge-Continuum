@@ -1,0 +1,15 @@
+[package]
+name = "continuum-transaction"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-journal = { path = "../continuum-journal" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-ports = { path = "../continuum-ports" }
+sha2 = "0.10.9"
+
+[dev-dependencies]
+continuum-api = { path = "../continuum-api" }
+continuum-store = { path = "../continuum-store" }
