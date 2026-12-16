@@ -5,7 +5,9 @@ mod support;
 use continuum_closure::{ClosureError, resolve};
 use continuum_git::{GitCli, ObjectReader, hex, import_commit};
 use continuum_kernel::{FileMode, FileState, GitPath, Modification};
-use continuum_worktree::{BaseCheck, Error, Structural, check_expected_base, prepare};
+use continuum_worktree::{
+    BaseCheck, Error, Structural, check_expected_base, plan_candidate, prepare,
+};
 use support::{KEY, Memory, Repo, del, put, read, run};
 #[test]
 fn applies_to_a_newer_mainline_without_touching_authority() {
@@ -365,4 +367,35 @@ fn object_format_mismatch_is_refused() {
         prepare(&other, &sha256.scratch(), &closure),
         Err(Error::FormatMismatch)
     ));
+}
+
+#[test]
+fn planning_alone_gives_the_same_candidate_and_no_worktree() {
+    let repo = Repo::new();
+    let m0 = repo.commit(None, &[put("100644", "a.txt", b"a0\n")]);
+    let first = repo.commit(Some(&m0), &[put("100644", "a.txt", b"a1\n")]);
+    let second = repo.commit(Some(&first), &[put("100644", "b.txt", b"b1\n")]);
+    repo.set_main(&m0);
+    let a = repo.change(&first, &[]);
+    let b = repo.change(&second, &[&a]);
+    let closure = resolve(
+        &Memory::with(&[&a, &b]),
+        &repo.target(&m0),
+        &[b.id().clone()],
+    )
+    .expect("closure");
+    let before = (repo.authority(), repo.git(&["count-objects"], b""));
+
+    let planned = plan_candidate(&repo.dir(), &closure).expect("plan");
+    assert_eq!(
+        (repo.authority(), repo.git(&["count-objects"], b"")),
+        before,
+        "planning wrote nothing"
+    );
+    assert_eq!(repo.worktrees(), 1);
+    assert_eq!(hex(&planned.tree), repo.tree(&second));
+
+    let worktree = prepare(&repo.dir(), &repo.scratch(), &closure).expect("prepare");
+    assert_eq!(worktree.candidate(), &planned);
+    worktree.remove().expect("remove");
 }

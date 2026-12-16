@@ -72,6 +72,9 @@ The adapter writes only:
 - tree objects that `write-tree` creates,
 - the files in the worktree.
 
+`plan_candidate(repo, closure)` runs steps 1 and 2 only and returns the same
+`Candidate` without a worktree. It writes nothing, not even tree objects.
+
 It writes no ref: `for-each-ref`, the main `HEAD`, the main index and the work
 tree status are unchanged, and the tests assert this. The new tree objects are
 unreferenced, so ordinary `git gc` reclaims them once the worktree is gone.
