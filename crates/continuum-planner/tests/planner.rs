@@ -5,10 +5,11 @@ mod support;
 
 use continuum_api::{ChangeApi, LocalCommandLog};
 use continuum_git::hex;
+use continuum_git::{GitCli, import_commit};
 use continuum_graph::{Basis, Edge, EdgeKind, Fact, Graph, Key, NodeId, Observation, ObservedEdge};
 use continuum_group::{Combination, GroupId};
 use continuum_impact::{Relation, Unknown};
-use continuum_kernel::{ChangeId, GitPath, PublishedChange};
+use continuum_kernel::{ChangeId, Dependency, DependencyKind, GitPath, PublishedChange};
 use continuum_planner::{Block, Blocked, Contention, Plan, Proposal, plan};
 use continuum_ports::{
     AuthContext, ExpectedVersion, IdempotencyKey, Permission, Principal, RepositoryId,
@@ -92,6 +93,29 @@ impl Fixture {
         let change = self.repo.change(&commit, deps);
         self.store.publish(&change).expect("publish");
         (commit, change)
+    }
+
+    /// Like `change`, with dependencies of the given kinds.
+    fn change_with(
+        &self,
+        parent: &str,
+        files: &[support::File],
+        deps: &[(&PublishedChange, DependencyKind)],
+    ) -> PublishedChange {
+        let commit = self.repo.commit(Some(parent), files);
+        let mut reader = GitCli::open(&self.repo.dir()).expect("open");
+        let mut imported =
+            import_commit(&mut reader, KEY, &self.repo.oid(&commit), &[]).expect("import");
+        imported.change.dependencies = deps
+            .iter()
+            .map(|(d, kind)| Dependency {
+                change: d.id().clone(),
+                kind: *kind,
+            })
+            .collect();
+        let change = imported.change.publish().expect("publish");
+        self.store.publish(&change).expect("store");
+        change
     }
 
     fn define_at(
@@ -441,6 +465,38 @@ fn transactions_that_need_each_other_on_one_path_are_blocked() {
         plan.blocked
     );
     assert_eq!(plan.blocked.len(), 2);
+}
+
+#[test]
+fn optional_dependencies_inside_a_group_order_its_members() {
+    let f = Fixture::new();
+    let base = f.base.clone();
+    let (shared_at, shared) = f.change(&base, &[put("100644", "c.txt", b"c\n")], &[]);
+    let (created, first) = f.change(&shared_at, &[put("100644", "p.txt", b"1\n")], &[&shared]);
+    // Optional on `first`: it does not pull it in, but orders it first.
+    let second = f.change_with(
+        &created,
+        &[put("100644", "p.txt", b"2\n")],
+        &[
+            (&shared, DependencyKind::Required),
+            (&first, DependencyKind::Optional),
+        ],
+    );
+    let eligible = [
+        (tx("T-a"), f.define("T-a", &[&second], &[&shared])),
+        (tx("T-b"), f.define("T-b", &[&first], &[&shared])),
+        (tx("T-c"), f.define("T-c", &[&shared], &[])),
+    ];
+    let plan = f.plan(&eligible, None);
+    assert!(plan.blocked.is_empty(), "{:?}", plan.blocked);
+    assert_eq!(plan.proposals.len(), 1);
+    let proposal = &plan.proposals[0];
+    assert_eq!(proposal.group.combination(), Combination::Ordered);
+    assert_eq!(members(proposal), ["T-c", "T-b", "T-a"]);
+    assert_eq!(
+        order(proposal),
+        [shared.id().clone(), first.id().clone(), second.id().clone()]
+    );
 }
 
 #[test]

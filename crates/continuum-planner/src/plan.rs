@@ -498,16 +498,48 @@ fn combine<'a>(members: &[&'a Live]) -> Option<(Combination, Vec<&'a Live>)> {
     if !overlapping {
         return Some((Combination::Compatible, members.to_vec()));
     }
+    let after = ordering_needs(members);
     let mut placed: BTreeSet<&TransactionId> = BTreeSet::new();
     let mut ordered = Vec::with_capacity(members.len());
     while ordered.len() < members.len() {
         let next = members.iter().find(|m| {
-            !placed.contains(&m.record.id) && m.needs.iter().all(|n| placed.contains(n))
+            !placed.contains(&m.record.id)
+                && after
+                    .get(&m.record.id)
+                    .into_iter()
+                    .flatten()
+                    .all(|n| placed.contains(n))
         })?;
         placed.insert(&next.record.id);
         ordered.push(*next);
     }
     Some((Combination::Ordered, ordered))
+}
+
+/// What each member must follow in an `Ordered` group: its needs, plus every
+/// member carrying a change one of its own changes depends on, optionally or
+/// not. An optional dependency only orders changes already in the group, but
+/// in the combined closure it does order them, so the member order must agree.
+fn ordering_needs<'a>(
+    members: &[&'a Live],
+) -> BTreeMap<&'a TransactionId, BTreeSet<&'a TransactionId>> {
+    let carrier: BTreeMap<&ChangeId, &TransactionId> = members
+        .iter()
+        .flat_map(|m| m.carried.iter().map(move |c| (c.id(), &m.record.id)))
+        .collect();
+    members
+        .iter()
+        .map(|m| {
+            let own = &m.record.id;
+            let declared = m
+                .carried
+                .iter()
+                .flat_map(|c| c.manifest().dependencies())
+                .filter_map(|d| carrier.get(&d.change).copied())
+                .filter(|t| *t != own);
+            (own, m.needs.iter().chain(declared).collect())
+        })
+        .collect()
 }
 
 fn paths(changes: &[PublishedChange]) -> BTreeSet<&GitPath> {

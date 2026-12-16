@@ -38,7 +38,9 @@ transaction ID, and listing a transaction twice is `DuplicateTransaction`.
 5. **Groups.** Transactions connected by needs form one group, so a group is
    never split and never flattened into a change list. A group whose members
    touch no common path is `Compatible`. Otherwise it is `Ordered`, each member
-   after those it needs, ties by transaction ID; when no such order exists the
+   after those it needs and after every member carrying a change one of its
+   changes depends on, optionally or not (inside the group an optional
+   dependency orders the closure too), ties by transaction ID; when no such order exists the
    whole group is blocked (`TransactionCycle`: regroup the changes).
 6. **Candidate.** `continuum_group::resolve` re-checks the group and its closure
    (a refusal blocks the group as `Group`), then `plan_candidate` computes the
@@ -106,6 +108,7 @@ transactions:
 - reproducibility under reversed input and repetition;
 - superseded and stale-base versions, a change carried twice, a candidate that
   does not apply, and two transactions that need each other on one path;
+- an optional dependency between members ordering an `Ordered` group;
 - graph evidence relating proposals by a shared component and a shared path;
 - `AssessIntegration` required and duplicate pins refused.
 
