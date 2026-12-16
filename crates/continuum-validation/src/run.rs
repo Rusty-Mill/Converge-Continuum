@@ -23,8 +23,9 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// toolchain probe must match `inputs`; otherwise nothing runs and the
 /// mismatched [`Field`] is returned. Each check then runs with exactly the
 /// bound environment, no stdin, and its own timeout and log limit. Setting
-/// `cancel` stops the running check and the run. Every log is durable before
-/// the evidence is returned, and an I/O failure returns no evidence at all.
+/// `cancel` stops the running check and the run; set before the first check
+/// starts, it returns [`Error::Canceled`] and no evidence. Every log is durable
+/// before the evidence is returned, and an I/O failure returns no evidence.
 pub fn run(
     worktree: &CandidateWorktree,
     inputs: &Inputs,
@@ -37,6 +38,9 @@ pub fn run(
     let dir = worktree.path();
     verify_lock(dir, inputs)?;
     verify_toolchain(dir, inputs, artifacts, cancel)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Error::Canceled);
+    }
     let started_ms = now_ms();
     let mut results = Vec::with_capacity(inputs.checks().len());
     for check in inputs.checks() {

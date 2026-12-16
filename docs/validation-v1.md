@@ -69,7 +69,8 @@ one that has more than one value today.
 
 A failed check does not stop the run, so every check is reported. A cancel
 stops the run at the canceled check. Later checks then have no result. A cancel
-before the first check, during the probe, is `Error::Canceled`.
+set before the first check starts, including during the probe, is
+`Error::Canceled` with no evidence.
 
 | Status | Meaning |
 | --- | --- |
