@@ -369,7 +369,7 @@ fn missing_and_foreign_change_references_are_refused() {
         store.define(&auth, &key("k"), &t, &missing_member, ABSENT),
         Err(PortError::NotFound(Subject::Change(unpublished.clone())))
     );
-    let missing_requirement = manifest(&c[..1], &[unpublished.clone()]);
+    let missing_requirement = manifest(&c[..1], std::slice::from_ref(&unpublished));
     assert_eq!(
         store.define(&auth, &key("k"), &t, &missing_requirement, ABSENT),
         Err(PortError::NotFound(Subject::Change(unpublished.clone())))
@@ -405,7 +405,7 @@ fn missing_and_foreign_change_references_are_refused() {
     )
     .expect("publish foreign")
     .change;
-    let mixed = manifest(&[foreign.clone()], &[]);
+    let mixed = manifest(std::slice::from_ref(&foreign), &[]);
     assert!(matches!(
         store.define(&foreign_auth, &key("mixed"), &tx("T-mixed"), &mixed, ABSENT),
         Err(PortError::Invalid(_))
