@@ -9,6 +9,7 @@ mod artifacts;
 mod codec;
 mod ids;
 mod journal;
+mod port;
 
 pub use artifacts::{ArtifactError, ArtifactScan, ArtifactStore, Stored};
 pub use codec::{
@@ -17,6 +18,7 @@ pub use codec::{
 };
 pub use ids::{ArtifactId, CommandKey, Digest, EventKind, InvalidName, MAX_NAME, StreamId};
 pub use journal::{Cursor, IntegrityReport, Journal, Outcome, Receipt, Recovery, ReplayError};
+pub use port::JournalEventPort;
 
 use continuum_store::durable::FsError;
 use std::{fmt, path::PathBuf};

@@ -144,6 +144,7 @@ dependencies = [
 name = "continuum-journal"
 version = "0.1.0"
 dependencies = [
+ "continuum-ports",
  "continuum-store",
  "sha2",
 ]
