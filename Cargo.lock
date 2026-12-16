@@ -181,6 +181,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-transaction"
+version = "0.1.0"
+dependencies = [
+ "continuum-api",
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-validation"
 version = "0.1.0"
 dependencies = [
@@ -191,14 +203,6 @@ dependencies = [
  "continuum-ports",
  "continuum-store",
  "continuum-worktree",
-name = "continuum-transaction"
-version = "0.1.0"
-dependencies = [
- "continuum-api",
- "continuum-journal",
- "continuum-kernel",
- "continuum-ports",
- "continuum-store",
  "sha2",
 ]
 
