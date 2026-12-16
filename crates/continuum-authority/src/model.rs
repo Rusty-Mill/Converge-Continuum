@@ -13,17 +13,18 @@ pub struct Millis(pub u64);
 /// Longest accepted branch name, in bytes.
 pub const MAX_BRANCH: usize = 255;
 
-/// A target branch name (`main`, `release/1.0`): 1 to 255 bytes of visible ASCII,
-/// not starting with `-` or `/`, without `..`. Compared exactly.
+/// A target branch name (`main`, `release/1.0`), without `refs/heads/`. 1 to 255
+/// bytes, following `git check-ref-format --branch` for plain names: visible ASCII
+/// without `~^:?*[\`, no `..`, `@{`, `//`, empty or dot-leading components, no
+/// component ending in `.lock`, no leading `-` and no trailing `/` or `.`, and
+/// not `@` or `refs/...`. Compared exactly.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Branch(String);
 
 impl Branch {
     pub fn new(name: impl Into<String>) -> Result<Self, AuthorityError> {
         let name = name.into();
-        let visible = name.bytes().all(|b| b.is_ascii_graphic());
-        let shaped = !name.starts_with(['-', '/']) && !name.contains("..");
-        if name.is_empty() || name.len() > MAX_BRANCH || !visible || !shaped {
+        if !plain_branch(&name) {
             return Err(AuthorityError::Invalid("Branch: not a plain branch name"));
         }
         Ok(Self(name))
@@ -31,6 +32,24 @@ impl Branch {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn plain_branch(name: &str) -> bool {
+    let chars = name
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !b"~^:?*[\\".contains(&b));
+    let components = name
+        .split('/')
+        .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"));
+    (1..=MAX_BRANCH).contains(&name.len())
+        && chars
+        && components
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && name != "@"
+        && !name.starts_with("refs/")
 }
 
 impl fmt::Display for Branch {
@@ -62,8 +81,8 @@ pub struct Policy {
     pub approvers: BTreeSet<Principal>,
     /// Distinct approvals a grant needs.
     pub min_approvals: NonZeroU8,
-    /// Principals who may change this policy. A change never adds its own author
-    /// to `admins` or `approvers`.
+    /// Principals who may change this policy. A change that broadens authority needs
+    /// two of them and never adds either to `admins` or `approvers`.
     pub admins: BTreeSet<Principal>,
 }
 
@@ -214,8 +233,8 @@ pub struct DecisionRecord {
     pub grant: Option<GrantId>,
     /// Current policy version, if the repository has a policy.
     pub policy_version: Option<u64>,
-    /// Approvals that counted toward the verdict.
-    pub approvals: Vec<EvidenceRef>,
+    /// Approvals that counted toward the verdict: who approved, and their evidence.
+    pub approvals: Vec<(Principal, EvidenceRef)>,
     pub at: Millis,
     pub verdict: Verdict,
 }

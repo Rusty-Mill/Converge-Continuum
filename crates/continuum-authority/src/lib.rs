@@ -12,7 +12,7 @@ mod codec;
 mod evaluate;
 mod model;
 
-pub use authority::{Authority, Permit};
+pub use authority::{Authority, Clock, Permit, SystemClock};
 pub use evaluate::{GrantState, PolicyAt, evaluate};
 pub use model::{
     Branch, Decision, DecisionId, DecisionRecord, Denial, Grant, GrantId, Level, MAX_BRANCH,
@@ -28,17 +28,27 @@ pub enum Refusal {
     /// `install` on a repository that already has a policy.
     PolicyExists,
     NoPolicy,
+    /// Only [`Policy::initial`] may be installed.
+    NotInitial,
+    /// A policy needs at least one admin.
+    NoAdmin,
     /// Only a current admin may change the policy.
     NotAdmin,
     /// Level 3 (autonomous integration) cannot be put in force in this version.
     LevelThreeUnavailable,
-    /// A broadening change may not add its own author to approvers or admins.
+    /// A broadening change needs a second, different current admin as cosigner.
+    NeedsCosigner,
+    /// A broadening change may not add its author or cosigner to approvers or admins.
     SelfElevation,
     /// The caller is not a current approver (or admin, where that suffices).
     NotApprover,
     /// The grant names an older policy version.
     StalePolicy,
     UnknownGrant,
+    /// The grant was already issued; `issue` returns its id.
+    AlreadyIssued,
+    /// The grant has expired.
+    Expired,
     /// A grant's actor may not approve it.
     SelfApproval,
     /// The approver already approved with other evidence.
@@ -60,9 +70,11 @@ pub enum AuthorityError {
     /// The journal failed. After an append failure the outcome is unknown: reopen
     /// the journal and [`Authority::load`] before retrying.
     Journal(JournalError),
-    /// An `authority.*` event in the journal does not decode or does not follow.
-    Corrupt {
-        why: &'static str,
+    /// The clock reads earlier than a decision already recorded for the
+    /// repository. Nothing was recorded.
+    ClockRegressed {
+        last: Millis,
+        now: Millis,
     },
 }
 
@@ -76,7 +88,11 @@ impl fmt::Display for AuthorityError {
                 "authority: policy is at version {actual}, expected {expected}"
             ),
             Self::Journal(e) => write!(f, "authority: {e}"),
-            Self::Corrupt { why } => write!(f, "authority: journal event is corrupt: {why}"),
+            Self::ClockRegressed { last, now } => write!(
+                f,
+                "authority: clock reads {} ms, before the last decision at {} ms",
+                now.0, last.0
+            ),
         }
     }
 }

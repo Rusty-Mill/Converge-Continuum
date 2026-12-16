@@ -31,14 +31,15 @@ pub fn evaluate(
     grant: Option<&GrantState>,
     request: &Request,
     now: Millis,
-) -> (Verdict, Vec<EvidenceRef>) {
+) -> (Verdict, Vec<(Principal, EvidenceRef)>) {
     match check(auth, policy, grant, request, now) {
         Ok(approvals) => (Verdict::Allowed, approvals),
         Err((denial, approvals)) => (Verdict::Denied(denial), approvals),
     }
 }
 
-type Denied = (Denial, Vec<EvidenceRef>);
+type Counted = Vec<(Principal, EvidenceRef)>;
+type Denied = (Denial, Counted);
 
 fn deny(denial: Denial) -> Denied {
     (denial, Vec::new())
@@ -50,7 +51,7 @@ fn check(
     grant: Option<&GrantState>,
     request: &Request,
     now: Millis,
-) -> Result<Vec<EvidenceRef>, Denied> {
+) -> Result<Counted, Denied> {
     let target = &request.target;
     if !auth.allows(Permission::Promote, &target.repository) {
         return Err(deny(Denial::MissingPromoteGrant));
@@ -92,11 +93,11 @@ fn check(
     if &g.actor != auth.principal() {
         return Err(deny(Denial::WrongScope(ScopeField::Actor)));
     }
-    let counted: Vec<EvidenceRef> = state
+    let counted: Counted = state
         .approvals
         .iter()
         .filter(|(who, _)| policy.approvers.contains(*who) && *who != &g.actor)
-        .map(|(_, evidence)| *evidence)
+        .map(|(who, evidence)| (who.clone(), *evidence))
         .collect();
     let need = policy.min_approvals.get();
     if counted.len() < usize::from(need) {

@@ -43,10 +43,12 @@ pub fn decision_id(record: &DecisionRecord) -> DecisionId {
 /// One authority event, as stored in the journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// A policy version. `author` is `None` for the installed first version.
+    /// A policy version. `author` is `None` for the installed first version;
+    /// `cosigner` is the second admin of a broadening change.
     Policy {
         repository: RepositoryId,
         author: Option<Principal>,
+        cosigner: Option<Principal>,
         policy: Policy,
     },
     Grant {
@@ -91,10 +93,12 @@ impl Event {
             Self::Policy {
                 repository,
                 author,
+                cosigner,
                 policy,
             } => {
                 w.str(repository.as_str());
                 w.opt(author.as_ref(), |w, p| w.str(p.as_str()));
+                w.opt(cosigner.as_ref(), |w, p| w.str(p.as_str()));
                 w.policy(policy);
             }
             Self::Grant { issuer, grant } => {
@@ -128,6 +132,7 @@ impl Event {
                 Ok(Self::Policy {
                     repository: r.repository()?,
                     author: r.opt(Reader::principal)?,
+                    cosigner: r.opt(Reader::principal)?,
                     policy: r.policy()?,
                 })
             })(),
@@ -238,7 +243,10 @@ impl Writer {
         self.evidence(&d.evidence);
         self.opt(d.grant.as_ref(), |w, g| w.raw(&g.0));
         self.opt(d.policy_version.as_ref(), |w, v| w.u64(*v));
-        self.evidence(&d.approvals);
+        self.list(d.approvals.iter(), |w, (who, e)| {
+            w.str(who.as_str());
+            w.raw(&e.0);
+        });
         self.u64(d.at.0);
         self.verdict(&d.verdict);
     }
@@ -328,12 +336,10 @@ impl Reader<'_> {
         get: impl FnMut(&mut Self) -> Result<T, Bad>,
     ) -> Result<BTreeSet<T>, Bad> {
         let items = self.list(get)?;
-        let n = items.len();
-        let set: BTreeSet<T> = items.into_iter().collect();
-        if set.len() != n {
-            return Err("duplicate set member");
+        if items.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("set not in strictly increasing order");
         }
-        Ok(set)
+        Ok(items.into_iter().collect())
     }
     fn principal(&mut self) -> Result<Principal, Bad> {
         Principal::new(self.str()?).map_err(|_| "invalid principal")
@@ -412,7 +418,7 @@ impl Reader<'_> {
             evidence: self.evidence()?,
             grant: self.opt(|r| r.array().map(GrantId))?,
             policy_version: self.opt(Self::u64)?,
-            approvals: self.evidence()?,
+            approvals: self.list(|r| Ok((r.principal()?, EvidenceRef(r.array()?))))?,
             at: Millis(self.u64()?),
             verdict: self.verdict()?,
         })

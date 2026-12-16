@@ -6,7 +6,10 @@ use continuum_journal::{
 };
 use continuum_ports::{AuthContext, EvidenceRef, Principal, RepositoryId};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use crate::{
     AuthorityError, Refusal,
@@ -16,6 +19,23 @@ use crate::{
 };
 
 const SCHEMA: u16 = 1;
+
+/// Where decision times come from. The authority reads it itself, so the party
+/// being authorized cannot choose the time its grant is checked at.
+pub trait Clock {
+    fn now(&self) -> Millis;
+}
+
+/// The system wall clock. A time before the Unix epoch reads as 0.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Millis {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        Millis(since.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)))
+    }
+}
 
 /// Proof that a promotion was allowed when prepared. The only way to reach the
 /// promotion-boundary check, [`Authority::recheck`].
@@ -31,25 +51,47 @@ impl Permit {
     }
 }
 
+/// The projection of the journal's `authority.*` events.
+#[derive(Clone, Debug, Default)]
+struct State {
+    policies: BTreeMap<RepositoryId, (u64, Policy)>,
+    grants: BTreeMap<GrantId, GrantState>,
+    /// Latest decision time per repository: decision times never go backwards.
+    last_at: BTreeMap<RepositoryId, Millis>,
+    /// Journal sequence numbers of `authority.*` events that confer nothing.
+    rejected: Vec<u64>,
+}
+
 /// Promotion authority for every repository in one journal.
 ///
 /// State is a projection of the journal's `authority.*` events: each call first
 /// catches up from the last applied cursor, so other writers of the same journal
-/// (through their own `Authority`) are seen. Events of other kinds are skipped.
-#[derive(Debug)]
+/// are seen. Every event is re-checked against the rules of the command that
+/// writes it, on the stream that command uses; one that fails (a direct journal
+/// write that skipped the rules, a malformed payload, a wrong stream) confers
+/// nothing and is listed by [`Authority::rejected`]. Events of other kinds are skipped.
 pub struct Authority {
     cursor: Cursor,
-    policies: BTreeMap<RepositoryId, (u64, Policy)>,
-    grants: BTreeMap<GrantId, GrantState>,
+    state: State,
+    clock: Box<dyn Clock>,
+}
+
+impl fmt::Debug for Authority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Authority")
+            .field("cursor", &self.cursor)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Authority {
-    /// Rebuild state from the whole journal.
-    pub fn load(journal: &Journal) -> Result<Self, AuthorityError> {
+    /// Rebuild state from the whole journal. Decisions take their time from `clock`.
+    pub fn load(journal: &Journal, clock: Box<dyn Clock>) -> Result<Self, AuthorityError> {
         let mut authority = Self {
             cursor: Cursor::START,
-            policies: BTreeMap::new(),
-            grants: BTreeMap::new(),
+            state: State::default(),
+            clock,
         };
         authority.sync(journal)?;
         Ok(authority)
@@ -57,103 +99,61 @@ impl Authority {
 
     /// The current policy of `repository` and its version.
     pub fn policy(&self, repository: &RepositoryId) -> Option<PolicyAt<'_>> {
-        self.policies
-            .get(repository)
-            .map(|(version, policy)| PolicyAt {
-                version: *version,
-                policy,
-            })
+        self.state.policy(repository)
     }
 
     pub fn grant(&self, id: &GrantId) -> Option<&GrantState> {
-        self.grants.get(id)
+        self.state.grants.get(id)
     }
 
-    /// Install the first policy of `repository`: operator configuration, not a
-    /// principal's action. Refused once a policy exists. Returns version 1.
+    /// Sequence numbers of `authority.*` events that were refused when replayed.
+    pub fn rejected(&self) -> &[u64] {
+        &self.state.rejected
+    }
+
+    /// Install [`Policy::initial`] for `repository` with `admins`: operator
+    /// configuration. It promotes nothing; widening it needs two admins
+    /// ([`Authority::change_policy`]). Refused once a policy exists. Returns its version.
     pub fn install(
         &mut self,
         journal: &mut Journal,
         repository: &RepositoryId,
-        policy: Policy,
+        admins: BTreeSet<Principal>,
     ) -> Result<u64, AuthorityError> {
         self.sync(journal)?;
-        if self.policies.contains_key(repository) {
-            return Err(AuthorityError::Refused(Refusal::PolicyExists));
-        }
-        check_policy(&policy)?;
         let event = Event::Policy {
             repository: repository.clone(),
             author: None,
-            policy,
+            cosigner: None,
+            policy: Policy::initial(admins),
         };
-        let key = format!("authority/policy/{}/1", digest_hex(repository.as_str()));
-        self.commit(
-            journal,
-            &key,
-            &policy_stream(repository)?,
-            ExpectedVersion::NoStream,
-            event,
-        )?;
-        Ok(1)
+        self.state.check(&event)?;
+        self.commit_policy(journal, repository, 0, event)
     }
 
     /// Replace the policy of `repository` at version `expected` with `next`.
     ///
-    /// Only a current admin may change it. Level 3 is refused. A change that gives
-    /// anyone more authority may not add its own author to `approvers` or `admins`:
-    /// no principal grants itself broader authority. Returns the new version.
+    /// `auth` must be a current admin. A change that gives anyone more authority
+    /// also needs `cosigner`, a different current admin, and may not add either of
+    /// them to `approvers` or `admins`. Level 3 is refused. Returns the new version.
     pub fn change_policy(
         &mut self,
         journal: &mut Journal,
         auth: &AuthContext,
+        cosigner: Option<&AuthContext>,
         repository: &RepositoryId,
         expected: u64,
         next: Policy,
     ) -> Result<u64, AuthorityError> {
         self.sync(journal)?;
-        let Some((actual, current)) = self.policies.get(repository) else {
-            return Err(AuthorityError::Refused(Refusal::NoPolicy));
-        };
-        let author = auth.principal();
-        if !current.admins.contains(author) {
-            return Err(AuthorityError::Refused(Refusal::NotAdmin));
-        }
-        check_policy(&next)?;
-        if *actual != expected {
-            return Err(AuthorityError::PolicyConflict {
-                expected,
-                actual: *actual,
-            });
-        }
-        let gains = |old: &std::collections::BTreeSet<Principal>,
-                     new: &std::collections::BTreeSet<Principal>| {
-            new.contains(author) && !old.contains(author)
-        };
-        let self_grant =
-            gains(&current.approvers, &next.approvers) || gains(&current.admins, &next.admins);
-        if current.broadened_by(&next) && self_grant {
-            return Err(AuthorityError::Refused(Refusal::SelfElevation));
-        }
-        let version = expected + 1;
         let event = Event::Policy {
             repository: repository.clone(),
-            author: Some(author.clone()),
+            author: Some(auth.principal().clone()),
+            cosigner: cosigner.map(|c| c.principal().clone()),
             policy: next,
         };
-        let key = format!(
-            "authority/policy/{}/{version}",
-            digest_hex(repository.as_str())
-        );
-        let stream = policy_stream(repository)?;
-        self.commit(
-            journal,
-            &key,
-            &stream,
-            ExpectedVersion::Exact(expected),
-            event,
-        )?;
-        Ok(version)
+        self.state.check(&event)?;
+        self.commit_policy(journal, repository, expected, event)
     }
 
     /// Issue a manual grant under the current policy. The issuer must be one of its
@@ -171,35 +171,23 @@ impl Authority {
                 "Grant: expires must follow not_before",
             ));
         }
-        let policy = self.current(&grant.target.repository)?;
-        let issuer = auth.principal();
-        if !policy.policy.approvers.contains(issuer) && !policy.policy.admins.contains(issuer) {
-            return Err(AuthorityError::Refused(Refusal::NotApprover));
-        }
         let id = codec::grant_id(&grant);
-        if self.grants.contains_key(&id) {
-            return Ok(id);
-        }
-        if grant.policy_version != policy.version {
-            return Err(AuthorityError::Refused(Refusal::StalePolicy));
-        }
         let event = Event::Grant {
-            issuer: issuer.clone(),
+            issuer: auth.principal().clone(),
             grant,
         };
+        match self.state.check(&event) {
+            Err(AuthorityError::Refused(Refusal::AlreadyIssued)) => return Ok(id),
+            other => other?,
+        }
         let key = format!("authority/grant/{}", hex(&id.0));
-        self.commit(
-            journal,
-            &key,
-            &grant_stream(&id)?,
-            ExpectedVersion::NoStream,
-            event,
-        )?;
+        self.commit(journal, &key, ExpectedVersion::NoStream, event)?;
         Ok(id)
     }
 
     /// Record the caller's approval of `grant`, with its evidence. The caller must
-    /// be a current approver and not the grant's actor.
+    /// be a current approver and not the grant's actor, and the grant must be live:
+    /// not revoked, not expired, issued under the current policy.
     pub fn approve(
         &mut self,
         journal: &mut Journal,
@@ -208,42 +196,34 @@ impl Authority {
         evidence: EvidenceRef,
     ) -> Result<(), AuthorityError> {
         self.sync(journal)?;
-        let state = self.live_grant(grant)?;
         let approver = auth.principal();
-        if &state.grant.actor == approver {
-            return Err(AuthorityError::Refused(Refusal::SelfApproval));
-        }
-        let repository = &state.grant.target.repository;
-        if !self
-            .current(repository)?
-            .policy
-            .approvers
-            .contains(approver)
-        {
-            return Err(AuthorityError::Refused(Refusal::NotApprover));
-        }
-        if let Some(existing) = state.approvals.get(approver) {
-            if *existing == evidence {
-                return Ok(());
-            }
-            return Err(AuthorityError::Refused(Refusal::AlreadyApproved));
-        }
-        let mut hash = Sha256::new();
-        hash.update(grant.0);
-        hash.update(approver.as_str().as_bytes());
-        let key = format!("authority/approval/{}", hex(&hash.finalize()));
         let event = Event::Approval {
             grant: *grant,
             approver: approver.clone(),
             evidence,
         };
-        self.commit(
-            journal,
-            &key,
-            &grant_stream(grant)?,
-            ExpectedVersion::Any,
-            event,
-        )
+        match self.state.check(&event) {
+            Err(AuthorityError::Refused(Refusal::AlreadyApproved))
+                if self.state.approval(grant, approver) == Some(&evidence) =>
+            {
+                return Ok(());
+            }
+            other => other?,
+        }
+        if let Some(state) = self.state.grants.get(grant) {
+            if self.clock.now() >= state.grant.expires {
+                return Err(AuthorityError::Refused(Refusal::Expired));
+            }
+            let current = self.state.policy(&state.grant.target.repository);
+            if current.map(|p| p.version) != Some(state.grant.policy_version) {
+                return Err(AuthorityError::Refused(Refusal::StalePolicy));
+            }
+        }
+        let mut hash = Sha256::new();
+        hash.update(grant.0);
+        hash.update(approver.as_str().as_bytes());
+        let key = format!("authority/approval/{}", hex(&hash.finalize()));
+        self.commit(journal, &key, ExpectedVersion::Any, event)
     }
 
     /// Revoke `grant`. Its actor, or a current approver or admin, may revoke it.
@@ -255,31 +235,16 @@ impl Authority {
         grant: &GrantId,
     ) -> Result<(), AuthorityError> {
         self.sync(journal)?;
-        let Some(state) = self.grants.get(grant) else {
-            return Err(AuthorityError::Refused(Refusal::UnknownGrant));
-        };
-        if state.revoked {
-            return Ok(());
-        }
-        let by = auth.principal();
-        let policy = self.current(&state.grant.target.repository)?.policy;
-        let may =
-            &state.grant.actor == by || policy.approvers.contains(by) || policy.admins.contains(by);
-        if !may {
-            return Err(AuthorityError::Refused(Refusal::NotApprover));
-        }
-        let key = format!("authority/revocation/{}", hex(&grant.0));
         let event = Event::Revocation {
             grant: *grant,
-            by: by.clone(),
+            by: auth.principal().clone(),
         };
-        self.commit(
-            journal,
-            &key,
-            &grant_stream(grant)?,
-            ExpectedVersion::Any,
-            event,
-        )
+        match self.state.check(&event) {
+            Err(AuthorityError::Refused(Refusal::Revoked)) => return Ok(()),
+            other => other?,
+        }
+        let key = format!("authority/revocation/{}", hex(&grant.0));
+        self.commit(journal, &key, ExpectedVersion::Any, event)
     }
 
     /// Decide `request` when preparing a promotion, and record the decision,
@@ -290,9 +255,8 @@ impl Authority {
         journal: &mut Journal,
         auth: &AuthContext,
         request: Request,
-        now: Millis,
     ) -> Result<(Decision, Option<Permit>), AuthorityError> {
-        let decision = self.decide(journal, auth, &request, Stage::Prepare, now)?;
+        let decision = self.decide(journal, auth, &request, Stage::Prepare)?;
         let permit = decision.allowed().then(|| Permit {
             prepared: decision.clone(),
             request,
@@ -301,16 +265,15 @@ impl Authority {
     }
 
     /// Decide the permitted request again at the promotion boundary, against the
-    /// state now (revocations, expiry, policy changes since), and record it.
+    /// state and time now (revocations, expiry, policy changes since), and record it.
     /// Promote only if this decision is allowed.
     pub fn recheck(
         &mut self,
         journal: &mut Journal,
         auth: &AuthContext,
         permit: &Permit,
-        now: Millis,
     ) -> Result<Decision, AuthorityError> {
-        self.decide(journal, auth, &permit.request, Stage::Promote, now)
+        self.decide(journal, auth, &permit.request, Stage::Promote)
     }
 
     fn decide(
@@ -319,11 +282,17 @@ impl Authority {
         auth: &AuthContext,
         request: &Request,
         stage: Stage,
-        now: Millis,
     ) -> Result<Decision, AuthorityError> {
         self.sync(journal)?;
-        let policy = self.policy(&request.target.repository);
-        let grant = request.grant.and_then(|id| self.grants.get(&id));
+        let repository = &request.target.repository;
+        let now = self.clock.now();
+        if let Some(&last) = self.state.last_at.get(repository)
+            && now < last
+        {
+            return Err(AuthorityError::ClockRegressed { last, now });
+        }
+        let policy = self.state.policy(repository);
+        let grant = request.grant.and_then(|id| self.state.grants.get(&id));
         let (verdict, approvals) = evaluate(auth, policy, grant, request, now);
         let record = DecisionRecord {
             stage,
@@ -337,18 +306,28 @@ impl Authority {
             verdict,
         };
         let id = codec::decision_id(&record);
-        let key = format!("authority/decision/{}", hex(&id.0));
-        let repository = digest_hex(request.target.repository.as_str());
-        let stream = stream("authority/decisions/", &repository)?;
         let event = Event::Decision(record.clone());
-        self.commit(journal, &key, &stream, ExpectedVersion::Any, event)?;
+        let stream = event.stream()?;
+        // Keyed by stream position, so every attempt is its own record, even an
+        // identical one in the same millisecond.
+        let position = journal.stream_version(&stream);
+        let key = format!(
+            "authority/decision/{}/{}",
+            digest_hex(repository.as_str()),
+            position + 1
+        );
+        self.commit(journal, &key, expected_at(position), event)?;
         Ok(Decision { id, record })
     }
 
-    /// The audited decisions, in journal order.
+    /// The audited decisions, in journal order, from decision events on their streams.
     pub fn decisions(journal: &Journal) -> Result<Vec<Decision>, AuthorityError> {
         let mut out = Vec::new();
-        replay(journal, Cursor::START, |event| {
+        replay(journal, Cursor::START, |recorded, event| {
+            let Ok(event) = event else { return };
+            if !event_on_its_stream(recorded, &event) {
+                return;
+            }
             if let Event::Decision(record) = event {
                 let id = codec::decision_id(&record);
                 out.push(Decision { id, record });
@@ -357,33 +336,44 @@ impl Authority {
         Ok(out)
     }
 
-    fn current(&self, repository: &RepositoryId) -> Result<PolicyAt<'_>, AuthorityError> {
-        self.policy(repository)
-            .ok_or(AuthorityError::Refused(Refusal::NoPolicy))
-    }
-
-    fn live_grant(&self, id: &GrantId) -> Result<&GrantState, AuthorityError> {
-        let state = self
-            .grants
-            .get(id)
-            .ok_or(AuthorityError::Refused(Refusal::UnknownGrant))?;
-        if state.revoked {
-            return Err(AuthorityError::Refused(Refusal::Revoked));
+    fn commit_policy(
+        &mut self,
+        journal: &mut Journal,
+        repository: &RepositoryId,
+        expected: u64,
+        event: Event,
+    ) -> Result<u64, AuthorityError> {
+        let actual = self.state.policy(repository).map_or(0, |p| p.version);
+        if actual != expected {
+            return Err(AuthorityError::PolicyConflict { expected, actual });
         }
-        Ok(state)
+        let position = journal.stream_version(&event.stream()?);
+        let version = position + 1;
+        let key = format!(
+            "authority/policy/{}/{version}",
+            digest_hex(repository.as_str())
+        );
+        match self.commit(journal, &key, expected_at(position), event) {
+            Err(AuthorityError::Journal(
+                JournalError::KeyConflict { .. } | JournalError::VersionConflict { .. },
+            )) => Err(AuthorityError::PolicyConflict {
+                expected,
+                actual: self.state.policy(repository).map_or(0, |p| p.version),
+            }),
+            other => other.map(|()| version),
+        }
     }
 
     fn commit(
         &mut self,
         journal: &mut Journal,
         key: &str,
-        stream: &StreamId,
         expected: ExpectedVersion,
         event: Event,
     ) -> Result<(), AuthorityError> {
         let command = Command {
             key: CommandKey::new(key).map_err(|_| AuthorityError::Invalid("command key"))?,
-            stream: stream.clone(),
+            stream: event.stream()?,
             expected,
             events: vec![NewEvent {
                 kind: EventKind::new(event.kind())
@@ -393,39 +383,175 @@ impl Authority {
                 payload: event.encode(),
             }],
         };
-        journal.append(command).map_err(AuthorityError::Journal)?;
-        self.sync(journal)
+        let appended = journal.append(command);
+        // Catch up even after a refused append: a conflict means someone else wrote.
+        self.sync(journal)?;
+        appended.map(|_| ()).map_err(AuthorityError::Journal)
     }
 
+    /// Apply events after the cursor to a copy of the state, and keep the copy and
+    /// the new cursor only if replay completes: a failure leaves both unchanged.
     fn sync(&mut self, journal: &Journal) -> Result<(), AuthorityError> {
-        let mut failure = None;
-        let cursor = replay(journal, self.cursor, |event| {
-            if failure.is_none() {
-                failure = self.apply(event).err();
-            }
+        let mut next = self.state.clone();
+        let cursor = replay(journal, self.cursor, |recorded, event| {
+            next.apply(recorded, event);
         })?;
-        if let Some(e) = failure {
-            return Err(e);
-        }
+        self.state = next;
         self.cursor = cursor;
         Ok(())
     }
+}
 
-    fn apply(&mut self, event: Event) -> Result<(), AuthorityError> {
+impl State {
+    fn policy(&self, repository: &RepositoryId) -> Option<PolicyAt<'_>> {
+        self.policies
+            .get(repository)
+            .map(|(version, policy)| PolicyAt {
+                version: *version,
+                policy,
+            })
+    }
+
+    fn approval(&self, grant: &GrantId, approver: &Principal) -> Option<&EvidenceRef> {
+        self.grants.get(grant)?.approvals.get(approver)
+    }
+
+    fn current(&self, repository: &RepositoryId) -> Result<PolicyAt<'_>, AuthorityError> {
+        self.policy(repository)
+            .ok_or(AuthorityError::Refused(Refusal::NoPolicy))
+    }
+
+    fn grant_state(&self, id: &GrantId) -> Result<&GrantState, AuthorityError> {
+        self.grants
+            .get(id)
+            .ok_or(AuthorityError::Refused(Refusal::UnknownGrant))
+    }
+
+    /// The rules of the command that writes `event`, against this state. Commands
+    /// check them before writing; replay checks them again before applying.
+    fn check(&self, event: &Event) -> Result<(), AuthorityError> {
+        let refuse = |r| Err(AuthorityError::Refused(r));
+        match event {
+            Event::Policy {
+                repository,
+                author,
+                cosigner,
+                policy,
+            } => self.check_policy(repository, author.as_ref(), cosigner.as_ref(), policy),
+            Event::Grant { issuer, grant } => {
+                let current = self.current(&grant.target.repository)?;
+                if !may_issue(current.policy, issuer) {
+                    return refuse(Refusal::NotApprover);
+                }
+                if grant.policy_version != current.version {
+                    return refuse(Refusal::StalePolicy);
+                }
+                if self.grants.contains_key(&codec::grant_id(grant)) {
+                    return refuse(Refusal::AlreadyIssued);
+                }
+                Ok(())
+            }
+            Event::Approval {
+                grant, approver, ..
+            } => {
+                let state = self.grant_state(grant)?;
+                if state.revoked {
+                    return refuse(Refusal::Revoked);
+                }
+                if &state.grant.actor == approver {
+                    return refuse(Refusal::SelfApproval);
+                }
+                let current = self.current(&state.grant.target.repository)?;
+                if !current.policy.approvers.contains(approver) {
+                    return refuse(Refusal::NotApprover);
+                }
+                if state.approvals.contains_key(approver) {
+                    return refuse(Refusal::AlreadyApproved);
+                }
+                Ok(())
+            }
+            Event::Revocation { grant, by } => {
+                let state = self.grant_state(grant)?;
+                let current = self.current(&state.grant.target.repository)?;
+                if &state.grant.actor != by && !may_issue(current.policy, by) {
+                    return refuse(Refusal::NotApprover);
+                }
+                if state.revoked {
+                    return refuse(Refusal::Revoked);
+                }
+                Ok(())
+            }
+            Event::Decision(_) => Ok(()),
+        }
+    }
+
+    fn check_policy(
+        &self,
+        repository: &RepositoryId,
+        author: Option<&Principal>,
+        cosigner: Option<&Principal>,
+        next: &Policy,
+    ) -> Result<(), AuthorityError> {
+        let refuse = |r| Err(AuthorityError::Refused(r));
+        if next.level == Level::Integration {
+            return refuse(Refusal::LevelThreeUnavailable);
+        }
+        if next.admins.is_empty() {
+            return refuse(Refusal::NoAdmin);
+        }
+        let current = self.policies.get(repository).map(|(_, p)| p);
+        let (Some(current), Some(author)) = (current, author) else {
+            // Installation: only the initial policy, only where there is none.
+            return match (current, author) {
+                (Some(_), _) => refuse(Refusal::PolicyExists),
+                (None, Some(_)) => refuse(Refusal::NoPolicy),
+                (None, None) if *next != Policy::initial(next.admins.clone()) => {
+                    refuse(Refusal::NotInitial)
+                }
+                (None, None) => Ok(()),
+            };
+        };
+        if !current.admins.contains(author) {
+            return refuse(Refusal::NotAdmin);
+        }
+        if let Some(cosigner) = cosigner
+            && (cosigner == author || !current.admins.contains(cosigner))
+        {
+            return refuse(Refusal::NeedsCosigner);
+        }
+        if !current.broadened_by(next) {
+            return Ok(());
+        }
+        let Some(cosigner) = cosigner else {
+            return refuse(Refusal::NeedsCosigner);
+        };
+        let gains = |who: &Principal| {
+            (next.approvers.contains(who) && !current.approvers.contains(who))
+                || (next.admins.contains(who) && !current.admins.contains(who))
+        };
+        if gains(author) || gains(cosigner) {
+            return refuse(Refusal::SelfElevation);
+        }
+        Ok(())
+    }
+
+    /// Apply one replayed event, or record it as rejected.
+    fn apply(&mut self, recorded: &RecordedEvent, event: Result<Event, codec::Bad>) {
+        let accepted = event.ok().filter(|e| {
+            recorded.schema == SCHEMA && event_on_its_stream(recorded, e) && self.check(e).is_ok()
+        });
+        let Some(event) = accepted else {
+            self.rejected.push(recorded.seq);
+            return;
+        };
         match event {
             Event::Policy {
                 repository, policy, ..
             } => {
-                let version = self.policies.get(&repository).map_or(1, |(v, _)| v + 1);
-                self.policies.insert(repository, (version, policy));
+                self.policies.insert(repository, (recorded.version, policy));
             }
             Event::Grant { grant, .. } => {
                 let id = codec::grant_id(&grant);
-                if self.grants.contains_key(&id) {
-                    return Err(AuthorityError::Corrupt {
-                        why: "grant issued twice",
-                    });
-                }
                 let state = GrantState {
                     grant,
                     approvals: BTreeMap::new(),
@@ -438,20 +564,38 @@ impl Authority {
                 approver,
                 evidence,
             } => {
-                let state = self.grants.get_mut(&grant).ok_or(AuthorityError::Corrupt {
-                    why: "approval of an unknown grant",
-                })?;
-                state.approvals.insert(approver, evidence);
+                if let Some(state) = self.grants.get_mut(&grant) {
+                    state.approvals.insert(approver, evidence);
+                }
             }
             Event::Revocation { grant, .. } => {
-                let state = self.grants.get_mut(&grant).ok_or(AuthorityError::Corrupt {
-                    why: "revocation of an unknown grant",
-                })?;
-                state.revoked = true;
+                if let Some(state) = self.grants.get_mut(&grant) {
+                    state.revoked = true;
+                }
             }
-            Event::Decision(_) => {}
+            Event::Decision(record) => {
+                let last = self
+                    .last_at
+                    .entry(record.target.repository)
+                    .or_insert(record.at);
+                *last = (*last).max(record.at);
+            }
         }
-        Ok(())
+    }
+}
+
+fn may_issue(policy: &Policy, who: &Principal) -> bool {
+    policy.approvers.contains(who) || policy.admins.contains(who)
+}
+
+fn event_on_its_stream(recorded: &RecordedEvent, event: &Event) -> bool {
+    event.stream().is_ok_and(|s| s == recorded.stream)
+}
+
+fn expected_at(position: u64) -> ExpectedVersion {
+    match position {
+        0 => ExpectedVersion::NoStream,
+        n => ExpectedVersion::Exact(n),
     }
 }
 
@@ -459,43 +603,38 @@ impl Authority {
 fn replay(
     journal: &Journal,
     after: Cursor,
-    mut apply: impl FnMut(Event),
+    mut apply: impl FnMut(&RecordedEvent, Result<Event, codec::Bad>),
 ) -> Result<Cursor, AuthorityError> {
     let result = journal.replay(after, |recorded: &RecordedEvent| {
-        let Some(decoded) = Event::decode(recorded.kind.as_str(), &recorded.payload) else {
-            return Ok(());
-        };
-        if recorded.schema != SCHEMA {
-            return Err("unknown schema");
+        if let Some(decoded) = Event::decode(recorded.kind.as_str(), &recorded.payload) {
+            apply(recorded, decoded);
         }
-        decoded.map(&mut apply)
+        Ok::<(), std::convert::Infallible>(())
     });
     result.map_err(|e| match e {
         ReplayError::Journal(e) => AuthorityError::Journal(e),
-        ReplayError::Apply(why) => AuthorityError::Corrupt { why },
+        ReplayError::Apply(never) => match never {},
     })
 }
 
-fn check_policy(policy: &Policy) -> Result<(), AuthorityError> {
-    if policy.level == Level::Integration {
-        return Err(AuthorityError::Refused(Refusal::LevelThreeUnavailable));
+impl Event {
+    /// The stream the command that writes this event uses.
+    fn stream(&self) -> Result<StreamId, AuthorityError> {
+        let (prefix, id) = match self {
+            Self::Policy { repository, .. } => {
+                ("authority/policy/", digest_hex(repository.as_str()))
+            }
+            Self::Grant { grant, .. } => ("authority/grant/", hex(&codec::grant_id(grant).0)),
+            Self::Approval { grant, .. } | Self::Revocation { grant, .. } => {
+                ("authority/grant/", hex(&grant.0))
+            }
+            Self::Decision(record) => (
+                "authority/decisions/",
+                digest_hex(record.target.repository.as_str()),
+            ),
+        };
+        StreamId::new(format!("{prefix}{id}")).map_err(|_| AuthorityError::Invalid("stream name"))
     }
-    if policy.admins.is_empty() {
-        return Err(AuthorityError::Invalid("Policy: needs at least one admin"));
-    }
-    Ok(())
-}
-
-fn policy_stream(repository: &RepositoryId) -> Result<StreamId, AuthorityError> {
-    stream("authority/policy/", &digest_hex(repository.as_str()))
-}
-
-fn grant_stream(id: &GrantId) -> Result<StreamId, AuthorityError> {
-    stream("authority/grant/", &hex(&id.0))
-}
-
-fn stream(prefix: &str, hex: &str) -> Result<StreamId, AuthorityError> {
-    StreamId::new(format!("{prefix}{hex}")).map_err(|_| AuthorityError::Invalid("stream name"))
 }
 
 fn digest_hex(text: &str) -> String {

@@ -26,8 +26,11 @@ update are #910. Readiness is #909.
 `GroupDefinition`), `continuum-journal` and `continuum-kernel`.
 
 - `evaluate(auth, policy, grant, request, now)` is the decision: no I/O, no
-  clock. Time is the caller's `Millis`.
-- `Authority` is the journal projection plus the commands below.
+  clock.
+- `Authority` is the journal projection plus the commands below. It reads
+  decision times from an injected `Clock` (`SystemClock` in production), never
+  from the party being authorized, and refuses a reading earlier than the last
+  decision recorded for the repository (`ClockRegressed`).
 
 ## Levels
 
@@ -40,24 +43,31 @@ names both.
 
 ## Policy
 
-`Policy { level, branches, approvers, min_approvals, admins }`, versioned from 1
-per repository. `install` writes version 1 and is operator configuration: it
-needs no principal and is refused once a policy exists. `change_policy` needs a
-current admin and the expected version (`PolicyConflict` otherwise). A change
-that broadens authority (higher level, fewer approvals, or any new branch,
-approver or admin) may not add its own author to `approvers` or `admins`
-(`SelfElevation`). An admin may name someone else; that is the explicit,
-authorized action the addendum requires. Every grant names the policy version
-it was issued under, so any policy change makes older grants stale.
+`Policy { level, branches, approvers, min_approvals, admins }`, versioned per
+repository by its position in the policy stream. `install(admins)` is operator
+configuration: it writes only `Policy::initial(admins)`, which promotes nothing,
+and is refused once a policy exists. `change_policy` needs a current admin and
+the expected version (`PolicyConflict` otherwise, also when another writer got
+there first). A narrowing change needs one admin. A change that broadens
+authority (higher level, fewer approvals, or any new branch, approver or admin)
+needs a cosigner, a different current admin (`NeedsCosigner`), and may add
+neither of them to `approvers` or `admins` (`SelfElevation`). So two admins
+cannot elevate each other, and a repository with one admin can only narrow.
+The two `AuthContext`s must come from separate authentications; building them
+is the adapter's job, as everywhere in `continuum-ports`. Every grant names the
+policy version it was issued under, so any policy change makes older grants stale.
 
 ## Grants and approvals
 
 A `Grant` authorizes one promotion: repository, branch, expected base, candidate,
 the exact group (transaction versions), one actor, the policy version, and a
 validity window `[not_before, expires)`. Its id is the SHA-256 of its encoding.
-Only a current approver or admin may issue one. Each approver records its own
-approval with an `EvidenceRef` (the reviewer's record); the actor cannot approve
-its own grant. The grant's actor, an approver or an admin may revoke it.
+Only a current approver or admin may issue one, under the current policy
+version. Each approver records its own approval with an `EvidenceRef` (the
+reviewer's record) while the grant is live (not revoked, not expired, not
+stale); the actor cannot approve its own grant. The grant's actor, an approver
+or an admin may revoke it. Repeating an identical issue, approval or revocation
+returns success without writing, after the same permission checks.
 
 ## Decision
 
@@ -80,14 +90,17 @@ verdict: a ready candidate with no grant is denied.
 ## Audit and the promotion boundary
 
 `authorize` decides at `Stage::Prepare`. `recheck(permit)` decides the same
-request again at `Stage::Promote` against current state, so a revocation, expiry
-or policy change between preparing and promoting is caught. A `Permit` comes only
+request again at `Stage::Promote` against current state and the clock's time,
+so a revocation, expiry or policy change between preparing and promoting is
+caught. A `Permit` comes only
 from an allowed `authorize`. #910 must call `recheck` immediately before the ref
 update and promote only on an allowed result.
 
-Every decision, allowed or denied, is appended as an `authority.decision` event:
-stage, target, actor, validation evidence, grant id, policy version, the approval
-references that counted, time and verdict. Its id is the SHA-256 of that
+Every decision, allowed or denied, is appended as its own `authority.decision`
+event, keyed by its position in the repository's decision stream, so identical
+attempts are each recorded: stage, target, actor, validation evidence, grant id,
+policy version, the approvals that counted (approver and evidence reference),
+time and verdict. Its id is the SHA-256 of that
 encoding; the journal's hash chain makes the history tamper-evident.
 `Authority::decisions` lists them. The resulting authoritative revision is
 recorded by #910's outcome events, which reference the decision id.
@@ -101,22 +114,36 @@ recorded by #910's outcome events, which reference the decision id.
 | `authority/decisions/<sha256(repo)>` | `authority.decision` |
 
 Payload schema 1: big endian, length-prefixed, strict (no trailing bytes,
-duplicate set members or unknown tags). Command keys are derived from content,
-so a retried command replays instead of duplicating. `Authority` catches up from
-its last cursor before every call and skips events of other kinds, so it shares
-the journal with other components.
+unknown tags, or set members out of strictly increasing order), so each value
+has one encoding. Policy and decision commands are keyed by stream position;
+grant, approval and revocation commands by content, so a retry replays.
+
+`Authority` catches up from its last cursor before every call. It applies the
+new events to a copy of its state and keeps the copy only if replay completes,
+so a read failure leaves state and cursor unchanged. Each `authority.*` event is
+checked again against the rules of the command that writes it, on that
+command's stream. An event that fails (a direct journal write that skipped the
+rules, a malformed payload, a wrong stream or schema) confers nothing and is
+listed by `Authority::rejected`; it never stops the journal from loading.
+Events of other kinds are skipped, so the journal is shared with other
+components. Time-dependent rules (expiry at approval) are checked by the
+command only.
 
 ## Validation
 
 `crates/continuum-authority/tests/authority.rs`: allowed then re-checked;
 ready-but-ungranted and missing `Promote` denied; unknown grant and missing
 policy; each scope field; branch outside policy; revocation and expiry caught at
-the promotion boundary; not-yet-valid; stale grants after a policy change; too
-few, self and non-approver approvals; Level 1 denial and Level 3 refusal;
-non-admin, self-elevating and stale policy changes refused; issuing and revoking
-rights; the initial policy promotes nothing; every attempt audited and the state
-rebuilt identically after restart with foreign events in the journal.
+the promotion boundary; not-yet-valid; a clock running backwards refused; stale
+grants after a policy change; too few, self, non-approver and stale approvals;
+Level 1 denial and Level 3 refusal; non-admin, lone-admin, self-elevating,
+mutually elevating and stale policy changes refused; install limited to the
+initial policy; issuing and revoking rights; identical attempts each audited;
+state rebuilt after restart with foreign kinds skipped and malformed or
+off-stream authority events rejected; a forged policy event by a non-admin
+written straight to the policy stream confers nothing; branch name rules.
 
 Limitations: principals are deterministic local names; authentication is the
-`AuthContext` builder's job. A grant is not consumed by a promotion; #910's
-expected-base check stops reuse after the branch moves.
+`AuthContext` builder's job. A grant is not consumed by a promotion, so a permit
+can be re-checked more than once; #910's expected-base check stops reuse after
+the branch moves, and #910 may record a consuming outcome event.
