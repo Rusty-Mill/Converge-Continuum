@@ -39,6 +39,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-authority"
+version = "0.1.0"
+dependencies = [
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-baseline"
 version = "0.1.0"
 
