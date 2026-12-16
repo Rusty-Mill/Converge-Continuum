@@ -39,6 +39,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-authority"
+version = "0.1.0"
+dependencies = [
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-baseline"
 version = "0.1.0"
 
@@ -144,6 +154,7 @@ dependencies = [
 name = "continuum-journal"
 version = "0.1.0"
 dependencies = [
+ "continuum-ports",
  "continuum-store",
  "sha2",
 ]
@@ -180,6 +191,14 @@ dependencies = [
  "continuum-ports",
  "continuum-store",
  "continuum-worktree",
+name = "continuum-transaction"
+version = "0.1.0"
+dependencies = [
+ "continuum-api",
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
  "sha2",
 ]
 
