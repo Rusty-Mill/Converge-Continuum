@@ -108,5 +108,9 @@ including `Unknown`. Deferred optionals, order steps and edge evidence have no
 port finding in 1.0. Evidence is the closure identity, plus the assessment
 identity when one is bound.
 
-Not yet adapted: the journal store (#985) as `EventPort` (#1838), and the
-transaction, execution and integration domains, which have no implementation yet.
+`continuum-journal` implements `EventPort` for `JournalEventPort` and passes the
+suite (#1838); its stream, key and envelope mapping is in
+[journal-v1.md](journal-v1.md).
+
+Not yet adapted: the transaction, execution and integration domains, which have
+no implementation yet.
