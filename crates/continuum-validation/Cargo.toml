@@ -1,0 +1,17 @@
+[package]
+name = "continuum-validation"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-application = { path = "../continuum-application" }
+continuum-closure = { path = "../continuum-closure" }
+continuum-git = { path = "../continuum-git" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-store = { path = "../continuum-store" }
+continuum-worktree = { path = "../continuum-worktree" }
+sha2 = "0.10.9"
+
+[dev-dependencies]
+continuum-ports = { path = "../continuum-ports" }

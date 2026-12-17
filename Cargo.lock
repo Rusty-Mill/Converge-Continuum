@@ -225,6 +225,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-validation"
+version = "0.1.0"
+dependencies = [
+ "continuum-application",
+ "continuum-closure",
+ "continuum-git",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "continuum-worktree",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-worktree"
 version = "0.1.0"
 dependencies = [
