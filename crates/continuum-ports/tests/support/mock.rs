@@ -116,12 +116,15 @@ type Definitions = BTreeMap<(RepositoryId, TransactionId), Vec<TransactionDefini
 
 pub struct MockTransactions {
     state: Mutex<(Ledger<DefineRequest, Defined>, Definitions)>,
+    /// Break the contract: store definitions without their evidence.
+    pub drop_evidence: bool,
 }
 
 impl MockTransactions {
     pub fn new() -> Self {
         Self {
             state: Mutex::new((Ledger::new(), BTreeMap::new())),
+            drop_evidence: false,
         }
     }
 }
@@ -156,7 +159,11 @@ impl TransactionPort for MockTransactions {
         let versions = store.entry((repository.clone(), id.clone())).or_default();
         expected.check(latest(versions))?;
         let version = expected.successor()?;
-        versions.push(definition.clone());
+        let stored = match self.drop_evidence {
+            true => definition.clone().with_evidence([])?,
+            false => definition.clone(),
+        };
+        versions.push(stored);
         let defined = Defined {
             version,
             replayed: false,

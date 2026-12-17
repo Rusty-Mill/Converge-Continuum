@@ -139,10 +139,13 @@ manifest digest, defining principal and journal sequence number.
 
 ## Relation to the Transaction port
 
-`continuum_ports::TransactionPort` defines a transaction as a list of changes
-only, with no base, requires, checks, policies or evidence. Adapting this crate
-to it would drop those fields, so this card does not adapt it. Widening
-`TransactionDefinition` is a shared contract change for a follow-up card.
+`Transactions` implements `continuum_ports::TransactionPort` (#1847, contract
+2.0). The port's `TransactionDefinition` carries every manifest field; the
+repository is the call's argument. `Manifest::from_definition` binds the
+definition's evidence to its own membership digest, and `Manifest::definition`
+converts back, so a define and read through the port drop nothing. `Branch`,
+`CheckName` and `PolicyRef` now live in `continuum-ports` and are re-exported
+here; their constructors return `PortError`.
 
 ## Validation
 

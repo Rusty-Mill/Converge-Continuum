@@ -6,8 +6,9 @@ use continuum_journal::{
 };
 use continuum_kernel::*;
 use continuum_ports::{
-    AuthContext, ChangePort, ExpectedVersion, IdempotencyKey, Permission, PortError, Principal,
-    RepositoryId, Subject, Version,
+    AuthContext, ChangePort, EvidenceRef, ExpectedVersion, IdempotencyKey, Permission, PortError,
+    Principal, RepositoryId, Subject, TransactionDefinition, TransactionPort, Version,
+    compat::{TransactionFixture, transaction_port},
 };
 use continuum_store::LocalChangeStore;
 use continuum_transaction::{
@@ -615,4 +616,80 @@ fn damaged_transaction_events_refuse_to_open() {
             opened.err()
         );
     }
+}
+
+#[test]
+fn transactions_pass_the_transaction_port_suite() {
+    let scratch = Scratch::new("port-compat");
+    let (store, ids) = seeded(&scratch);
+    let fixture = TransactionFixture {
+        repository: repo(),
+        changes: [
+            ids[0].clone(),
+            ids[1].clone(),
+            ids[2].clone(),
+            ids[3].clone(),
+        ],
+    };
+    transaction_port(&store, &fixture).expect("compatible");
+}
+
+/// A manifest with every field set, evidence included.
+fn full_manifest(ids: &[ChangeId]) -> Manifest {
+    let m = manifest(&ids[..2], &ids[2..4]);
+    let bound = m.membership().digest();
+    [EvidenceRef([7; 32]), EvidenceRef([3; 32])]
+        .into_iter()
+        .try_fold(m, |m, evidence| {
+            m.with_evidence(Evidence {
+                evidence,
+                membership: bound,
+            })
+        })
+        .expect("evidence")
+}
+
+#[test]
+fn the_port_round_trip_drops_no_manifest_field() {
+    let scratch = Scratch::new("port-round-trip");
+    let (store, ids) = seeded(&scratch);
+    let auth = definer("agent:a");
+    let full = full_manifest(&ids);
+    let definition = full.definition().expect("definition");
+    assert_eq!(
+        Manifest::from_definition(&repo(), &definition).expect("manifest"),
+        full,
+        "pure conversion is lossless"
+    );
+
+    let port: &dyn TransactionPort = &store;
+    let defined = port
+        .define(&auth, &key("k"), &repo(), &tx("t"), &definition, ABSENT)
+        .expect("define");
+    assert_eq!(defined.version, Version::FIRST);
+    let read = port.transaction(&auth, &repo(), &tx("t")).expect("read");
+    assert_eq!(read.value, definition);
+    let stored = store.latest(&auth, &repo(), &tx("t")).expect("latest");
+    assert_eq!(stored.manifest, full, "the port stored the whole manifest");
+    assert_eq!(stored.digest, full.digest());
+}
+
+#[test]
+fn the_port_refuses_unpublished_changes_and_binds_no_key() {
+    let scratch = Scratch::new("port-unpublished");
+    let (store, ids) = seeded(&scratch);
+    let auth = definer("agent:a");
+    let port: &dyn TransactionPort = &store;
+    let main = || Branch::new("refs/heads/main").expect("branch");
+    let base = GitObjectId::Sha1([0x11; 20]);
+    let missing = TransactionDefinition::new(main(), base.clone(), vec![id_of(9)]).expect("def");
+    assert!(matches!(
+        port.define(&auth, &key("k"), &repo(), &tx("t"), &missing, ABSENT),
+        Err(PortError::NotFound(_))
+    ));
+    let present = TransactionDefinition::new(main(), base, vec![ids[0].clone()]).expect("def");
+    let defined = port
+        .define(&auth, &key("k"), &repo(), &tx("t"), &present, ABSENT)
+        .expect("the key is still free");
+    assert!(!defined.replayed);
 }
