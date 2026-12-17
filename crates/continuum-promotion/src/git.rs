@@ -7,6 +7,9 @@
 //! value, which `receive-pack` checks again under the ref lock. Before pushing,
 //! the adapter requires `new` to descend from `expected`, so the update is always
 //! a fast-forward: the lease is a precondition, never a licence to rewrite.
+//! Tags and submodules are never pushed, and a URL that configuration would
+//! rewrite or redirect for pushes is refused, so reads and the update reach the
+//! same single destination.
 
 use continuum_authority::Branch;
 use continuum_git::{clear_ambient_env, hex};
@@ -65,6 +68,49 @@ impl GitRemote {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
+    }
+
+    /// Output of a quick local `git` query that must succeed.
+    fn query(&self, args: &[&str]) -> Result<Done, String> {
+        let mut command = self.git();
+        command.args(args);
+        run(command, self.timeout)
+    }
+
+    /// Fail unless the URL is a supported transport that Git reads and pushes
+    /// as given: not a configured remote name (whose `pushurl` can redirect or
+    /// fan out a push), not rewritten by `insteadOf`, and not redirected for
+    /// pushes only by `pushInsteadOf`. Reads and the update then reach the same
+    /// single destination.
+    fn destination(&self) -> Result<(), String> {
+        if !supported(&self.url) {
+            return Err("transport cannot guarantee compare-and-swap".into());
+        }
+        let remotes = self.query(&["remote"])?;
+        if remotes.code != Some(0) {
+            return Err(format!("git remote: {}", remotes.stderr.trim()));
+        }
+        if remotes.stdout.lines().any(|name| name == self.url) {
+            return Err("a configured remote name; give its URL".into());
+        }
+        let resolved = self.query(&["ls-remote", "--get-url", "--", &self.url])?;
+        if resolved.code != Some(0) || resolved.stdout.trim_end_matches(['\n', '\r']) != self.url {
+            return Err("URL is rewritten by insteadOf configuration".into());
+        }
+        let push_rewrites = self.query(&["config", "--get-regexp", r"^url\..*\.pushinsteadof$"])?;
+        // Exit 1: no such keys. Anything else but success is refused.
+        let redirected = match push_rewrites.code {
+            Some(1) => false,
+            Some(0) => push_rewrites.stdout.lines().any(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(_, prefix)| self.url.starts_with(prefix))
+            }),
+            _ => return Err(format!("git config: {}", push_rewrites.stderr.trim())),
+        };
+        if redirected {
+            return Err("URL is redirected for pushes by pushInsteadOf".into());
+        }
+        Ok(())
     }
 
     fn ancestor(&self, base: &GitObjectId, new: &GitObjectId) -> Result<bool, String> {
@@ -155,9 +201,7 @@ impl Remote for GitRemote {
     }
 
     fn read(&mut self, branch: &Branch) -> Result<Option<GitObjectId>, RemoteError> {
-        if !supported(&self.url) {
-            return Err(RemoteError("unsupported transport".into()));
-        }
+        self.destination().map_err(RemoteError)?;
         let reference = format!("refs/heads/{branch}");
         let mut command = self.git();
         command.args(["ls-remote", "--refs", "--", &self.url, &reference]);
@@ -185,8 +229,8 @@ impl Remote for GitRemote {
         expected: &GitObjectId,
         new: &GitObjectId,
     ) -> Cas {
-        if !supported(&self.url) {
-            return Cas::NotSent("transport cannot guarantee compare-and-swap".into());
+        if let Err(why) = self.destination() {
+            return Cas::NotSent(why);
         }
         match self.ancestor(expected, new) {
             Ok(true) => {}
@@ -195,10 +239,18 @@ impl Remote for GitRemote {
         }
         let reference = format!("refs/heads/{branch}");
         let mut command = self.git();
+        // Only the one leased ref moves: no tags or submodules, whatever the
+        // user or repository configuration says.
         command.args([
+            "-c",
+            "push.followTags=false",
+            "-c",
+            "push.recurseSubmodules=no",
             "push",
             "--porcelain",
             "--no-verify",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
             &format!("--force-with-lease={reference}:{}", hex(expected)),
             "--",
             &self.url,

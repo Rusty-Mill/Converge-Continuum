@@ -81,6 +81,14 @@ the update is a compare-and-swap at the server. Before pushing, the adapter
 requires the candidate to descend from `expected` (`merge-base --is-ancestor`),
 so every update is a fast-forward: the lease is a precondition, never a rewrite.
 
+Only the leased ref moves: the push passes `--no-follow-tags`,
+`--recurse-submodules=no`, `-c push.followTags=false` and
+`-c push.recurseSubmodules=no`, whatever the configuration says. Reads and the
+update must reach one destination, so the adapter refuses (`NotSent`, or a read
+error) a URL that is a configured remote name (its `pushurl` can redirect or fan
+out a push), that `ls-remote --get-url` rewrites (`insteadOf`), or that a
+`pushInsteadOf` prefix redirects for pushes only.
+
 Fail-closed rules: only local paths, `file://`, `ssh://`, scp-like and `https://`
 URLs are used; `http://`, remote helpers (`x::y`) and other schemes return
 `NotSent`. The porcelain status line for the exact destination ref decides the
@@ -127,7 +135,9 @@ by `continuum-validation` and authorized by `continuum-authority`:
 Also: revocation caught at the boundary before any attempt; retry limit; permit
 mismatch; forged transitions rejected on replay; the Git adapter refuses a stale
 expectation, a non-fast-forward candidate, a base that moved between read and
-update, and an unsupported transport, against a real bare repository.
+update, an unsupported transport, `insteadOf`/`pushInsteadOf` rewrites, a
+remote name, and `push.followTags` with an annotated tag, against real bare
+repositories.
 
 ## Limitations
 

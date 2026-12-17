@@ -770,3 +770,65 @@ fn forged_transitions_written_straight_to_the_journal_confer_nothing() {
     assert_eq!(f.phase(&id), Phase::Prepared);
     assert_eq!(f.promotions.rejected().len(), 2);
 }
+
+#[test]
+fn configuration_cannot_redirect_or_widen_the_update() {
+    let f = Fixture::new();
+    let branch = Branch::new("main").expect("branch");
+    let url = f.remote_dir.to_string_lossy().into_owned();
+    let decoy = f.repo.root.join("decoy.git");
+    support::run(
+        &f.repo.root,
+        &["init", "--quiet", "--bare", "decoy.git"],
+        b"",
+        None,
+    )
+    .expect("init decoy");
+    let decoy = decoy.to_string_lossy().into_owned();
+    let config = |args: &[&str]| f.repo.git(&[&["config"][..], args].concat(), b"");
+    let unset = |key: &str| f.repo.git(&["config", "--unset-all", key], b"");
+    let candidate = f.candidate("c1");
+
+    // pushInsteadOf would send the update elsewhere than reads look.
+    config(&[&format!("url.{decoy}.pushInsteadOf"), &url]);
+    let mut remote = f.git_remote();
+    assert!(remote.read(&branch).is_err());
+    assert!(matches!(
+        remote.compare_and_swap(&branch, &f.base, &candidate),
+        Cas::NotSent(_)
+    ));
+    unset(&format!("url.{decoy}.pushinsteadof"));
+    // insteadOf rewrites both, to a destination nobody named.
+    config(&[&format!("url.{decoy}.insteadOf"), &url]);
+    assert!(f.git_remote().read(&branch).is_err());
+    unset(&format!("url.{decoy}.insteadof"));
+    // A remote name can carry several push URLs.
+    f.repo.git(&["remote", "add", "origin", &url], b"");
+    let mut named = GitRemote::new(repo_id(), &f.repo.dir(), "origin", Duration::from_secs(30));
+    assert!(matches!(
+        named.compare_and_swap(&branch, &f.base, &candidate),
+        Cas::NotSent(_)
+    ));
+    assert_eq!(f.remote_main(), f.main, "nothing was pushed");
+
+    // push.followTags would publish an annotated tag on the candidate.
+    f.repo.git(
+        &[
+            "tag",
+            "-a",
+            "-m",
+            "t",
+            "v1",
+            &continuum_git::hex(&candidate),
+        ],
+        b"",
+    );
+    config(&["push.followTags", "true"]);
+    assert_eq!(
+        f.git_remote()
+            .compare_and_swap(&branch, &f.base, &candidate),
+        Cas::Updated
+    );
+    let tags = support::run(&f.remote_dir, &["tag", "--list"], b"", None).expect("tags");
+    assert_eq!(tags, "", "only the leased branch moved");
+}
