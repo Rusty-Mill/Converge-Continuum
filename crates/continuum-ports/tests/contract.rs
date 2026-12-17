@@ -1,6 +1,6 @@
 //! Unit rules of the shared vocabulary.
 
-use continuum_kernel::{ChangeId, HASH_SHA256, SCHEMA_VERSION};
+use continuum_kernel::{ChangeId, GitObjectId, HASH_SHA256, SCHEMA_VERSION};
 use continuum_ports::*;
 
 fn repo(name: &str) -> RepositoryId {
@@ -14,9 +14,10 @@ fn contract_versions_are_compatible_within_a_major() {
     assert!(v(1, 0).satisfies(v(1, 0)));
     assert!(!v(1, 0).satisfies(v(1, 1)));
     assert!(!v(2, 0).satisfies(v(1, 0)));
+    assert_eq!(CONTRACT, v(2, 0), "2.0 widened TransactionDefinition");
     assert_eq!(
-        v(2, 0).require(CONTRACT),
-        Err(PortError::Unsupported(v(2, 0)))
+        v(1, 0).require(CONTRACT),
+        Err(PortError::Unsupported(v(1, 0)))
     );
 }
 
@@ -92,14 +93,46 @@ fn expected_versions_never_accept_a_mismatch() {
 #[test]
 fn definitions_are_non_empty_sets() {
     let id = |s| ChangeId::from_parts(SCHEMA_VERSION, HASH_SHA256, [s; 32]).expect("id");
-    assert!(TransactionDefinition::new(vec![]).is_err());
-    assert!(TransactionDefinition::new(vec![id(1), id(1)]).is_err());
+    let main = || Branch::new("refs/heads/main").expect("branch");
+    let base = GitObjectId::Sha1([0x11; 20]);
+    let def = |changes| TransactionDefinition::new(main(), base.clone(), changes);
+    assert!(def(vec![]).is_err());
+    assert!(def(vec![id(1), id(1)]).is_err());
     assert_eq!(
-        TransactionDefinition::new(vec![id(2), id(1)])
-            .expect("ok")
-            .changes(),
+        def(vec![id(2), id(1)]).expect("ok").changes(),
         [id(2), id(1)]
     );
+    assert!(
+        def(vec![id(1)])
+            .expect("ok")
+            .with_requires([id(1)])
+            .is_err(),
+        "a member cannot also be required"
+    );
+    let proven = def(vec![id(1)])
+        .and_then(|d| d.with_requires([id(2)]))
+        .and_then(|d| d.with_evidence([EvidenceRef([9; 32])]))
+        .expect("ok");
+    let decided = proven
+        .clone()
+        .with_checks([CheckName::new("test").expect("check")])
+        .expect("ok");
+    assert_eq!(decided.evidence().len(), 1, "a decision keeps evidence");
+    let same = proven.clone().with_requires([id(2)]).expect("ok");
+    assert_eq!(
+        same.evidence().len(),
+        1,
+        "the same membership keeps evidence"
+    );
+    let moved = proven.with_requires([id(3)]).expect("ok");
+    assert!(
+        moved.evidence().is_empty(),
+        "a new membership drops evidence"
+    );
+    assert!(Branch::new("main").is_err());
+    assert!(Branch::new("refs/").is_err());
+    assert!(CheckName::new("").is_err());
+    assert!(PolicyRef::new("a\nb").is_err());
     let t = |s: &str| TransactionId::new(s).expect("id");
     assert!(GroupDefinition::new(vec![]).is_err());
     assert!(

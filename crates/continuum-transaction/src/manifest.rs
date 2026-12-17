@@ -2,7 +2,7 @@
 //! version integrates, with a canonical encoding and content digests.
 
 use continuum_kernel::{ChangeId, GitObjectId};
-use continuum_ports::{EvidenceRef, RepositoryId};
+use continuum_ports::{Branch, CheckName, EvidenceRef, PolicyRef, RepositoryId};
 use std::{collections::BTreeSet, fmt};
 
 use crate::wire::{self, Malformed, Reader};
@@ -11,10 +11,8 @@ use crate::wire::{self, Malformed, Reader};
 pub const MANIFEST_SCHEMA: u16 = 1;
 /// Most changes one transaction version carries (the Transaction port's bound).
 pub const MAX_CHANGES: usize = continuum_ports::MAX_TRANSACTION_CHANGES;
-/// Most entries in each of requires, checks, policies and evidence.
-pub const MAX_ENTRIES: usize = 1024;
-/// Longest label (branch, check or policy name), in bytes.
-pub const MAX_LABEL: usize = 256;
+/// Most entries in each of requires, checks, policies and evidence (the Transaction port's bound).
+pub const MAX_ENTRIES: usize = continuum_ports::MAX_TRANSACTION_ENTRIES;
 
 const MEMBERSHIP_DOMAIN: &[u8] = b"converge.continuum/transaction-membership\0";
 const MANIFEST_DOMAIN: &[u8] = b"converge.continuum/transaction-manifest\0";
@@ -22,10 +20,6 @@ const MANIFEST_DOMAIN: &[u8] = b"converge.continuum/transaction-manifest\0";
 /// Why a manifest cannot be built or decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManifestError {
-    /// A label is empty, too long or has a control character.
-    Label { what: &'static str, value: String },
-    /// A branch is not a full ref name under `refs/`.
-    Branch(String),
     /// No changes, or more than [`MAX_CHANGES`].
     ChangeCount(usize),
     /// A change is listed twice.
@@ -47,8 +41,6 @@ pub enum ManifestError {
 impl fmt::Display for ManifestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Label { what, value } => write!(f, "manifest: invalid {what} {value:?}"),
-            Self::Branch(b) => write!(f, "manifest: branch {b:?} is not under refs/"),
             Self::ChangeCount(n) => write!(f, "manifest: {n} changes, need 1 to {MAX_CHANGES}"),
             Self::DuplicateChange(id) => write!(f, "manifest: change {id} listed twice"),
             Self::TooMany { what, count } => {
@@ -73,72 +65,6 @@ impl std::error::Error for ManifestError {}
 impl From<Malformed> for ManifestError {
     fn from(m: Malformed) -> Self {
         Self::Malformed(m.0)
-    }
-}
-
-fn check_label(what: &'static str, text: &str) -> Result<(), ManifestError> {
-    let bad = text.is_empty() || text.len() > MAX_LABEL || text.chars().any(char::is_control);
-    if bad {
-        return Err(ManifestError::Label {
-            what,
-            value: text.into(),
-        });
-    }
-    Ok(())
-}
-
-macro_rules! label {
-    ($(#[$doc:meta])* $name:ident, $what:literal) => {
-        $(#[$doc])*
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(String);
-
-        impl $name {
-            /// 1 to [`MAX_LABEL`] bytes, no control characters, compared exactly.
-            pub fn new(text: impl Into<String>) -> Result<Self, ManifestError> {
-                let text = text.into();
-                check_label($what, &text)?;
-                Ok(Self(text))
-            }
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-    };
-}
-
-label!(
-    /// A validation requirement: a check the combined candidate must pass.
-    CheckName,
-    "check name"
-);
-label!(
-    /// A reference to the integration policy, by name and version, that governs this transaction.
-    PolicyRef,
-    "policy ref"
-);
-
-/// The target branch, as a full Git ref name such as `refs/heads/main`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Branch(String);
-
-impl Branch {
-    pub fn new(text: impl Into<String>) -> Result<Self, ManifestError> {
-        let text = text.into();
-        check_label("branch", &text)?;
-        if !text.starts_with("refs/") || text.len() == "refs/".len() {
-            return Err(ManifestError::Branch(text));
-        }
-        Ok(Self(text))
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
     }
 }
 
@@ -227,7 +153,7 @@ impl Membership {
     fn decode(r: &mut Reader<'_>) -> Result<Self, ManifestError> {
         let repository =
             RepositoryId::new(r.text()?).map_err(|_| ManifestError::Malformed("repository"))?;
-        let branch = Branch::new(r.text()?)?;
+        let branch = Branch::new(r.text()?).map_err(|_| ManifestError::Malformed("branch"))?;
         let base = r.object()?;
         let changes = (0..r.count(MAX_CHANGES)?)
             .map(|_| r.change())
@@ -425,8 +351,12 @@ impl Manifest {
             return Err(ManifestError::Malformed("unsupported manifest schema"));
         }
         let membership = Membership::decode(&mut r)?;
-        let checks = sorted(&mut r, MAX_ENTRIES, |r| CheckName::new(r.text()?))?;
-        let policies = sorted(&mut r, MAX_ENTRIES, |r| PolicyRef::new(r.text()?))?;
+        let checks = sorted(&mut r, MAX_ENTRIES, |r| {
+            CheckName::new(r.text()?).map_err(|_| ManifestError::Malformed("check name"))
+        })?;
+        let policies = sorted(&mut r, MAX_ENTRIES, |r| {
+            PolicyRef::new(r.text()?).map_err(|_| ManifestError::Malformed("policy ref"))
+        })?;
         let evidence = sorted(&mut r, MAX_ENTRIES, |r| Ok(EvidenceRef(r.array()?)))?;
         r.finish()?;
         Ok(Self {

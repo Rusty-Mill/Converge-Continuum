@@ -68,7 +68,7 @@ pub struct ContractVersion {
 }
 
 /// The contract this crate defines.
-pub const CONTRACT: ContractVersion = ContractVersion { major: 1, minor: 0 };
+pub const CONTRACT: ContractVersion = ContractVersion { major: 2, minor: 0 };
 
 impl ContractVersion {
     /// Whether a port speaking `self` serves a client that needs `required`.

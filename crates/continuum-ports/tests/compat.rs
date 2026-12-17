@@ -6,7 +6,7 @@ mod support {
 }
 
 use continuum_kernel::{ChangeId, GitObjectId, HASH_SHA256, SCHEMA_VERSION};
-use continuum_ports::compat::{self, IntegrationFixture};
+use continuum_ports::compat::{self, IntegrationFixture, TransactionFixture};
 use continuum_ports::*;
 use support::mock::*;
 
@@ -58,7 +58,22 @@ fn change_mock_is_compatible() {
 
 #[test]
 fn transaction_mock_is_compatible() {
-    compat::transaction_port(&MockTransactions::new(), &repo()).expect("compatible");
+    compat::transaction_port(&MockTransactions::new(), &transaction_fixture()).expect("compatible");
+}
+
+fn transaction_fixture() -> TransactionFixture {
+    TransactionFixture {
+        repository: repo(),
+        changes: [change(1), change(2), change(3), change(4)],
+    }
+}
+
+#[test]
+fn suite_catches_definitions_that_lose_fields() {
+    let mut port = MockTransactions::new();
+    port.drop_evidence = true;
+    let violation = compat::transaction_port(&port, &transaction_fixture()).expect_err("must fail");
+    assert_eq!(violation.check, "transaction.read");
 }
 
 #[test]

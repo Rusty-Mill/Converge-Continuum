@@ -19,8 +19,8 @@ mod integration;
 mod intel;
 
 pub use change::{
-    ChangePort, Defined, MAX_TRANSACTION_CHANGES, Publication, TransactionDefinition,
-    TransactionId, TransactionPort,
+    Branch, ChangePort, CheckName, Defined, MAX_TRANSACTION_CHANGES, MAX_TRANSACTION_ENTRIES,
+    PolicyRef, Publication, TransactionDefinition, TransactionId, TransactionPort,
 };
 pub use common::{
     Answer, Applied, AuthContext, CONTRACT, ContractVersion, EvidenceRef, ExpectedVersion,
