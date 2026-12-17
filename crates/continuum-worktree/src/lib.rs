@@ -168,17 +168,40 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// created only once the whole closure applies, and is removed again if any
 /// later step fails. Refs, the main work tree and its index are never touched.
 pub fn prepare(repo: &Path, scratch: &Path, closure: &Closure) -> Result<CandidateWorktree, Error> {
-    // Git runs with `-C repo`, so a relative scratch path would resolve
-    // against the repository, not the caller: fix both before any command.
-    let repo = &std::path::absolute(repo)?;
     let scratch = &std::path::absolute(scratch)?;
+    let (repo, candidate, plan) = planned(repo, closure)?;
+    let path = scratch.join(format!(
+        "candidate-{}-{}-{}",
+        &hex(&candidate.tree)[..12],
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let worktree = add(&repo, &path, candidate)?;
+    worktree.materialize(&plan)?;
+    Ok(worktree)
+}
+
+/// The candidate `prepare` would produce for `closure`, without a worktree.
+///
+/// Reads only: planning runs in memory against the repository's objects, and
+/// nothing is written to the repository, not even tree objects. Fails exactly
+/// as `prepare` does before its worktree exists.
+pub fn plan_candidate(repo: &Path, closure: &Closure) -> Result<Candidate, Error> {
+    Ok(planned(repo, closure)?.1)
+}
+
+/// Pin the base and plan every member in memory: the read-only half of `prepare`.
+fn planned(repo: &Path, closure: &Closure) -> Result<(PathBuf, Candidate, plan::Plan), Error> {
+    // Git runs with `-C repo`, so a relative path would resolve against the
+    // repository, not the caller: fix it before any command.
+    let repo = std::path::absolute(repo)?;
     let target = closure.target();
-    let mut reader = GitCli::open(repo)?;
+    let mut reader = GitCli::open(&repo)?;
     if reader.format() as u8 != target.revision.format() {
         return Err(Error::FormatMismatch);
     }
     let base_revision = reader.resolve_commit(&hex(&target.revision))?;
-    let base_tree = tree_of(repo, &base_revision, reader.format() as u8)?;
+    let base_tree = tree_of(&repo, &base_revision, reader.format() as u8)?;
     let plan = plan::plan(&mut reader, &base_tree, closure.members())?;
     drop(reader);
 
@@ -189,17 +212,9 @@ pub fn prepare(repo: &Path, scratch: &Path, closure: &Closure) -> Result<Candida
         closure: closure.id().clone(),
         applied: closure.members().iter().map(|m| m.id().clone()).collect(),
         tree: plan.tree.clone(),
-        git_version: git::run(repo, &["--version"], b"")?,
+        git_version: git::run(&repo, &["--version"], b"")?,
     };
-    let path = scratch.join(format!(
-        "candidate-{}-{}-{}",
-        &hex(&candidate.tree)[..12],
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
-    let worktree = add(repo, &path, candidate)?;
-    worktree.materialize(&plan)?;
-    Ok(worktree)
+    Ok((repo, candidate, plan))
 }
 
 fn tree_of(repo: &Path, revision: &GitObjectId, format: u8) -> Result<GitObjectId, Error> {
