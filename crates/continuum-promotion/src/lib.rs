@@ -7,7 +7,8 @@
 //! [`Remote`] for a compare-and-swap ref update; the result is read back and
 //! recorded as confirmed, base unchanged (retry eligible), diverged, failed or
 //! outcome unknown. [`Promotions::reconcile`] resolves an unknown outcome
-//! against the authoritative remote. Git and the journal are never committed
+//! against the authoritative remote, and [`Promotions::recover`] settles every
+//! unfinished operation after a restart without sending anything. Git and the journal are never committed
 //! together: the protocol records intent, attempts and observations instead.
 #![forbid(unsafe_code)]
 
@@ -15,11 +16,13 @@ mod codec;
 mod git;
 mod model;
 mod promotions;
+mod recovery;
 mod remote;
 
 pub use git::GitRemote;
 pub use model::{Intent, Observed, Operation, OperationId, Phase, RetryPolicy};
 pub use promotions::{Preparation, Promotions};
+pub use recovery::{Blocker, Disposition, Recovered};
 pub use remote::{Cas, Remote, RemoteError};
 
 use continuum_authority::{AuthorityError, Decision};

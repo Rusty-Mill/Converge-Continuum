@@ -39,7 +39,8 @@ public `continuum_git::read_commit`.
    `OutcomeUnknown`.
 4. **Recover.** `reconcile` resolves `Attempted` (a crash after the attempt was
    recorded) and `OutcomeUnknown` by reading the remote, with the same
-   classification. A failed read records nothing.
+   classification. A failed read records nothing. After a restart,
+   `recover` settles every unfinished operation at once (`recovery-v1.md`, #911).
 
 ## Intent
 
