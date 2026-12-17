@@ -14,7 +14,7 @@ mod tree;
 
 pub use cli::{GitCli, clear_ambient_env};
 pub use commit::Commit;
-pub use import::{ImportedChange, SourceRecord, import_commit};
+pub use import::{ImportedChange, SourceRecord, import_commit, read_commit};
 pub use reconstruct::{diff_trees, reconstruct_tree, reconstruct_tree_objects, verify_result_tree};
 
 use continuum_kernel::{GitObjectId, GitPath};
