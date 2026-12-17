@@ -35,7 +35,7 @@ pub struct Preparation<'a, A: Artifacts> {
 pub struct Promotions {
     cursor: Cursor,
     operations: BTreeMap<OperationId, Operation>,
-    retry: RetryPolicy,
+    pub(crate) retry: RetryPolicy,
     /// Sequence numbers of `promotion.*` events that are not legal transitions.
     rejected: Vec<u64>,
 }
@@ -219,7 +219,7 @@ impl Promotions {
         self.finish(journal, id, Outcome::Canceled(auth.principal().clone()))
     }
 
-    fn current(
+    pub(crate) fn current(
         &mut self,
         journal: &Journal,
         id: &OperationId,
@@ -231,7 +231,7 @@ impl Promotions {
             .ok_or(PromotionError::UnknownOperation)
     }
 
-    fn finish(
+    pub(crate) fn finish(
         &mut self,
         journal: &mut Journal,
         id: &OperationId,
@@ -285,7 +285,7 @@ impl Promotions {
     }
 
     /// Apply events after the cursor; keep the result only if replay completes.
-    fn sync(&mut self, journal: &Journal) -> Result<(), PromotionError> {
+    pub(crate) fn sync(&mut self, journal: &Journal) -> Result<(), PromotionError> {
         let mut operations = self.operations.clone();
         let mut rejected = self.rejected.clone();
         let cursor = journal
@@ -333,7 +333,7 @@ fn check_candidate(
     Ok(())
 }
 
-fn classify(intent: &Intent, seen: Option<continuum_kernel::GitObjectId>) -> Outcome {
+pub(crate) fn classify(intent: &Intent, seen: Option<continuum_kernel::GitObjectId>) -> Outcome {
     match Observed::of(intent, seen) {
         Observed::Candidate => Outcome::Confirmed,
         Observed::Base => Outcome::BaseUnchanged,

@@ -495,9 +495,13 @@ fn cancel_stops_the_run_and_leaves_later_checks_missing() {
     let fx = Fixture::new();
     let group = fx.group();
     let worktree = fx.prepare(&group);
+    // "slow" leaves a marker outside the worktree as it starts, so "quick" has
+    // been recorded as passed; cancel only then (a fixed delay raced on Windows).
+    let marker = fx.repo.root.join("slow-started");
+    let touch = format!("touch '{}'", marker.to_string_lossy().replace('\\', "/"));
     let checks = vec![
         sh("quick", "true"),
-        sh("slow", "sleep 30"),
+        sh("slow", &format!("{touch} && sleep 30")),
         sh("after", "true"),
     ];
     let inputs = bind(
@@ -509,7 +513,10 @@ fn cancel_stops_the_run_and_leaves_later_checks_missing() {
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancel);
     let canceller = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        let deadline = Instant::now() + 20 * SECOND;
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         flag.store(true, Ordering::SeqCst);
     });
 
