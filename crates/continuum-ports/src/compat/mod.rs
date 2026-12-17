@@ -10,7 +10,7 @@ mod execution;
 mod integration;
 mod intel;
 
-pub use change::{change_port, transaction_port};
+pub use change::{TransactionFixture, change_port, transaction_port};
 pub use event::event_port;
 pub use execution::execution_port;
 pub use integration::{IntegrationFixture, integration_port};

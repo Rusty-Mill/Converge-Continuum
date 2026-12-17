@@ -8,8 +8,8 @@ use super::{
     violation,
 };
 use crate::{
-    ChangePort, Defined, ExpectedVersion, Permission, PortError, RepositoryId,
-    TransactionDefinition, TransactionId, TransactionPort, Version,
+    Branch, ChangePort, CheckName, Defined, EvidenceRef, ExpectedVersion, Permission, PolicyRef,
+    PortError, RepositoryId, TransactionDefinition, TransactionId, TransactionPort, Version,
 };
 
 /// A valid draft in `repository`; distinct seeds give distinct content.
@@ -156,8 +156,19 @@ pub fn change_port(port: &dyn ChangePort, repository: &RepositoryId) -> Checked 
     )
 }
 
-/// The Transaction port contract, exercised in `repository`.
-pub fn transaction_port(port: &dyn TransactionPort, repository: &RepositoryId) -> Checked {
+/// What the Transaction suite needs from the port's world before it starts.
+#[derive(Clone, Debug)]
+pub struct TransactionFixture {
+    pub repository: RepositoryId,
+    /// Four distinct changes published in `repository`, readable by any holder
+    /// of `ReadChanges` there. Ports that do not check membership may use any.
+    pub changes: [ChangeId; 4],
+}
+
+/// The Transaction port contract, exercised in `fixture.repository`.
+pub fn transaction_port(port: &dyn TransactionPort, fixture: &TransactionFixture) -> Checked {
+    let repository = &fixture.repository;
+    let [a, b, c, d] = &fixture.changes;
     contract("transaction.contract", port.contract())?;
     let definer = caller(
         "compat:definer",
@@ -168,9 +179,16 @@ pub fn transaction_port(port: &dyn TransactionPort, repository: &RepositoryId) -
     let outsider = outsider(repository)?;
     let id = TransactionId::new("compat-transaction")
         .map_err(|e| violation("suite.id", e.to_string()))?;
-    let one = definition(&[1])?;
-    let two = definition(&[1, 2])?;
-    let three = definition(&[3])?;
+    let one = definition(&[a], &[], &[], &[], &[])?;
+    // Every field set, so a read that drops one is caught.
+    let two = definition(
+        &[b, a],
+        &[d],
+        &["test", "clippy"],
+        &["policy:compat@1"],
+        &[7, 3],
+    )?;
+    let three = definition(&[c], &[], &[], &[], &[])?;
     let v1 = Version::FIRST;
     let v2 = v1
         .next()
@@ -298,17 +316,33 @@ pub fn transaction_port(port: &dyn TransactionPort, repository: &RepositoryId) -
     )
 }
 
-fn definition(seeds: &[u8]) -> Checked<TransactionDefinition> {
-    let ids: Vec<ChangeId> = seeds
+fn definition(
+    changes: &[&ChangeId],
+    requires: &[&ChangeId],
+    checks: &[&str],
+    policies: &[&str],
+    evidence: &[u8],
+) -> Checked<TransactionDefinition> {
+    let invalid = |e: PortError| violation("suite.definition", e.to_string());
+    let branch = Branch::new("refs/heads/main").map_err(invalid)?;
+    let checks = checks
         .iter()
-        .map(|s| {
-            ChangeId::from_parts(
-                continuum_kernel::SCHEMA_VERSION,
-                continuum_kernel::HASH_SHA256,
-                [*s; 32],
-            )
-        })
-        .collect::<Result<_, _>>()
-        .map_err(|e| violation("suite.definition", e.to_string()))?;
-    TransactionDefinition::new(ids).map_err(|e| violation("suite.definition", e.to_string()))
+        .map(|c| CheckName::new(*c))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    let policies = policies
+        .iter()
+        .map(|p| PolicyRef::new(*p))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    TransactionDefinition::new(
+        branch,
+        GitObjectId::Sha1([0x11; 20]),
+        changes.iter().map(|id| (*id).clone()).collect(),
+    )
+    .and_then(|d| d.with_requires(requires.iter().map(|id| (*id).clone())))
+    .and_then(|d| d.with_checks(checks))
+    .and_then(|d| d.with_policies(policies))
+    .and_then(|d| d.with_evidence(evidence.iter().map(|s| EvidenceRef([*s; 32]))))
+    .map_err(invalid)
 }
