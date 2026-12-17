@@ -35,16 +35,19 @@ pub struct Preparation<'a, A: Artifacts> {
 pub struct Promotions {
     cursor: Cursor,
     operations: BTreeMap<OperationId, Operation>,
+    retry: RetryPolicy,
     /// Sequence numbers of `promotion.*` events that are not legal transitions.
     rejected: Vec<u64>,
 }
 
 impl Promotions {
-    /// Rebuild every operation from the whole journal.
-    pub fn load(journal: &Journal) -> Result<Self, PromotionError> {
+    /// Rebuild every operation from the whole journal. `retry` bounds the
+    /// conditional updates any one operation may send.
+    pub fn load(journal: &Journal, retry: RetryPolicy) -> Result<Self, PromotionError> {
         let mut promotions = Self {
             cursor: Cursor::START,
             operations: BTreeMap::new(),
+            retry,
             rejected: Vec::new(),
         };
         promotions.sync(journal)?;
@@ -107,7 +110,7 @@ impl Promotions {
         let id = codec::operation_id(&intent);
         self.sync(journal)?;
         if !self.operations.contains_key(&id) {
-            self.commit(journal, id, Event::Intent(intent))?;
+            self.commit(journal, id, Event::Intent(Box::new(intent)))?;
         }
         Ok((id, permit))
     }
@@ -129,13 +132,12 @@ impl Promotions {
         permit: &Permit,
         remote: &mut dyn Remote,
         id: &OperationId,
-        policy: RetryPolicy,
     ) -> Result<Phase, PromotionError> {
         let op = self.current(journal, id)?;
         if !matches!(op.phase, Phase::Prepared | Phase::RetryEligible { .. }) {
             return Err(wrong(op.phase, "promote"));
         }
-        if op.attempts >= policy.max_attempts.get() {
+        if op.attempts >= self.retry.max_attempts.get() {
             return Err(PromotionError::RetryLimit {
                 attempts: op.attempts,
             });
@@ -427,7 +429,7 @@ fn apply(
                 id,
                 Operation {
                     id,
-                    intent,
+                    intent: *intent,
                     phase,
                     attempts,
                 },

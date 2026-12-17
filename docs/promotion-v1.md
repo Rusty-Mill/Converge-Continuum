@@ -67,7 +67,7 @@ permit; `promote` refuses a permit whose request differs (`PermitMismatch`).
 
 `OutcomeUnknown` cannot be retried or canceled without a read: the spec's rule
 that it is never a safe-to-retry failure. A retry needs a fresh `recheck` and is
-bounded by `RetryPolicy::max_attempts` (`RetryLimit`). A retry after an unknown
+bounded by the `RetryPolicy` given to `Promotions::load` (`RetryLimit`). A retry after an unknown
 outcome is itself a compare-and-swap against the base, so a delayed first update
 makes the retry fail and the read-back confirm: no duplicate promotion.
 

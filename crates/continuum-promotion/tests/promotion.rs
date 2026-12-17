@@ -238,7 +238,7 @@ impl Fixture {
 
         let journal = Journal::open(repo.root.join("journal")).expect("journal").0;
         let authority = Authority::load(&journal, Box::new(FixedClock)).expect("authority");
-        let promotions = Promotions::load(&journal).expect("promotions");
+        let promotions = Promotions::load(&journal, retries(3)).expect("promotions");
         let mut f = Self {
             base: repo.oid(&main),
             repo,
@@ -374,7 +374,6 @@ impl Fixture {
             permit,
             remote,
             id,
-            retries(3),
         )
     }
 
@@ -406,7 +405,7 @@ impl Fixture {
             .0;
         self.journal = Journal::open(root).expect("reopen").0;
         self.authority = Authority::load(&self.journal, Box::new(FixedClock)).expect("authority");
-        self.promotions = Promotions::load(&self.journal).expect("promotions");
+        self.promotions = Promotions::load(&self.journal, retries(3)).expect("promotions");
     }
 
     fn phase(&self, id: &OperationId) -> Phase {
@@ -726,16 +725,9 @@ fn retries_stop_at_the_policy_limit_and_permits_must_match_the_intent() {
     f.promotions
         .reconcile(&mut f.journal, &mut remote, &id)
         .expect("reconcile");
+    f.promotions = Promotions::load(&f.journal, retries(1)).expect("reload");
     assert!(matches!(
-        f.promotions.promote(
-            &mut f.journal,
-            &mut f.authority,
-            &auth("bot", true),
-            &permit,
-            &mut remote,
-            &id,
-            retries(1),
-        ),
+        f.promote(&permit, &mut remote, &id),
         Err(PromotionError::RetryLimit { attempts: 1 })
     ));
 }

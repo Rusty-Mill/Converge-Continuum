@@ -39,7 +39,7 @@ pub enum Outcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Intent(Intent),
+    Intent(Box<Intent>),
     Attempt { attempt: u32, decision: DecisionId },
     Outcome(Outcome),
 }
@@ -83,7 +83,7 @@ impl Event {
         let i = Self::KINDS.iter().position(|k| *k == kind)?;
         let mut r = Reader(bytes);
         let event = match i {
-            0 => r.intent().map(Self::Intent),
+            0 => r.intent().map(|i| Self::Intent(Box::new(i))),
             1 => (|| {
                 Ok(Self::Attempt {
                     attempt: u32::try_from(r.u32()?).map_err(|_| "attempt")?,
