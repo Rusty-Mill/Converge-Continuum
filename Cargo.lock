@@ -206,6 +206,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-promotion"
+version = "0.1.0"
+dependencies = [
+ "continuum-application",
+ "continuum-authority",
+ "continuum-closure",
+ "continuum-git",
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "continuum-validation",
+ "continuum-worktree",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-store"
 version = "0.1.0"
 dependencies = [

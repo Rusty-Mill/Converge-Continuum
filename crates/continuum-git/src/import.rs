@@ -24,7 +24,8 @@ pub struct ImportedChange {
     pub source: SourceRecord,
 }
 
-fn read_commit(reader: &mut dyn ObjectReader, id: &GitObjectId) -> Result<Commit, Error> {
+/// Read `id` as a commit, verified against its ID, and parse its headers.
+pub fn read_commit(reader: &mut dyn ObjectReader, id: &GitObjectId) -> Result<Commit, Error> {
     let bytes = read_verified(reader, id, ObjectKind::Commit)?;
     Commit::parse(reader.format(), id, &bytes)
 }

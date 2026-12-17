@@ -244,6 +244,14 @@ impl Inputs {
     pub fn application(&self) -> &ApplicationId {
         &self.application
     }
+    /// The candidate's repository key, as the closure target names it.
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+    /// The pinned base revision the candidate was built on.
+    pub fn base(&self) -> &GitObjectId {
+        &self.base
+    }
     pub fn tree(&self) -> &GitObjectId {
         &self.tree
     }
