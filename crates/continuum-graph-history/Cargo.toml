@@ -1,0 +1,17 @@
+[package]
+name = "continuum-graph-history"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-closure = { path = "../continuum-closure" }
+continuum-deps = { path = "../continuum-deps" }
+continuum-git = { path = "../continuum-git" }
+continuum-graph = { path = "../continuum-graph" }
+continuum-history = { path = "../continuum-history" }
+continuum-impact = { path = "../continuum-impact" }
+continuum-kernel = { path = "../continuum-kernel" }
+# Fixture files are JSON lines pinned by SHA-256, like the history datasets they extend.
+serde_json = "1.0.149"
+sha2 = "0.10.9"
