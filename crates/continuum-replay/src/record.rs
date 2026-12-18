@@ -220,6 +220,22 @@ fn lines(values: impl Iterator<Item = Value>) -> String {
 }
 
 impl Replay {
+    /// Refuses a history dataset other than the one this replay pinned, by
+    /// the sha256 of its `manifest.json`.
+    pub fn verify_history(&self, history_manifest_sha256: &str) -> Result<(), String> {
+        match self
+            .manifest
+            .get("history_manifest_sha256")
+            .and_then(Value::as_str)
+        {
+            Some(pinned) if pinned == history_manifest_sha256 => Ok(()),
+            Some(pinned) => Err(format!(
+                "history manifest sha256 {history_manifest_sha256} is not the pinned {pinned}"
+            )),
+            None => Err("replay manifest pins no history manifest".into()),
+        }
+    }
+
     fn bodies(&self) -> [String; 4] {
         [
             lines(self.changes.iter().map(ChangeRecord::to_json)),

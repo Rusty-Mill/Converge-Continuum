@@ -3,8 +3,8 @@ repository github:Rusty-Mill/rusty_mill; mainline {"first":"5787986e233396cb6472
 strategy exact-path with git version 2.43.0; up to 6 revisions per change; 2 identical runs per trial
   changes.jsonl sha256 3048ffe05666d08ae5c9fa5b32ba8e4b9842dd759ae1b888cbd748af47a1e01e
   gaps.jsonl sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-  timings.jsonl sha256 9d9bc93884f81012eeb8544ef4558015ec231129446f34b49e8920d7e108ec58
-  trials.jsonl sha256 1e90bfd83a8447b8bf6eefb96f887d5602d4cdd3e48d92f693f35c5b0ecd3422
+  timings.jsonl sha256 9738abfd90b174353f5ada7d06eb289a39098060d1abe19d41930daa65a42fdf
+  trials.jsonl sha256 8d7b58df98e45fc0a1cc3b341486adb13d3d8785dd8785f4aeeb03b0f70f9655
 
 cohort 208 PRs; replayed 208; not replayed 0
 published changes 211 (208 single, 3 stacked); every change republished to the identical id
@@ -29,8 +29,8 @@ observed history for the same PRs (outcomes from continuum-history, not replay i
   ejected from merge queue: no             103             38
 
 closures by case (trials: applied / conflicted with the other member / with the mainline / missing_dependency / failed)
-  independent          137: 83 / 0 / 54 / 0 / 0
-  overlapping           18: 0 / 13 / 5 / 0 / 0
+  independent          133: 79 / 0 / 54 / 0 / 0
+  overlapping           18: 0 / 6 / 12 / 0 / 0
   interface             16: 4 / 0 / 12 / 0 / 0
   missing_dependency     3: 0 / 0 / 0 / 3 / 0
   stacked                3: 3 / 0 / 0 / 0 / 0

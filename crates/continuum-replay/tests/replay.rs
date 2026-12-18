@@ -171,7 +171,8 @@ fn fixture() -> Fixture {
             let merged = start + 3600 * n as i64;
             Pr {
                 number: n,
-                created_at: Some(start),
+                // PR 2 opens after PR 1 merged: they were never in flight together.
+                created_at: Some(if n == 2 { start + 3601 } else { start }),
                 merged_at: Some(merged),
                 base: "main".into(),
                 head_sha: heads[&n].clone(),
@@ -269,8 +270,12 @@ fn replays_moving_mainline_pairs_and_stacks() {
             .first()
             .map(|t| (t.case, t.outcome.clone()))
     };
+    assert!(
+        subject(&r, "pair:1+2").is_empty(),
+        "never open at the same time"
+    );
     assert_eq!(
-        case("pair:1+2"),
+        case("pair:3+4"),
         Some((Case::Independent, "applied".into()))
     );
     assert_eq!(case("pair:2+3"), Some((Case::Interface, "applied".into())));
@@ -390,6 +395,33 @@ fn pinned_rusty_mill_replay_reproduces_its_report() {
 
     // Negative control: #2036's final head was committed after its base, so the
     // trial at the base is flagged counterfactual; its runs are not inputs.
+    let manifest =
+        fs::read(root.join("../continuum-history/fixtures/rusty-mill-2026w50/manifest.json"))
+            .expect("history manifest");
+    replay
+        .verify_history(&continuum_history::dataset::sha256(&manifest))
+        .expect("pinned history");
+    assert!(replay.verify_history(&"0".repeat(64)).is_err());
+
+    // A member conflict needs the other member applied first.
+    let owner: BTreeMap<&str, u64> = replay
+        .changes
+        .iter()
+        .map(|c| (c.change.as_str(), c.pr))
+        .collect();
+    for t in replay
+        .trials
+        .iter()
+        .filter(|t| t.conflict_source.as_deref() == Some("member"))
+    {
+        let first = t
+            .members
+            .first()
+            .and_then(|m| owner.get(m.as_str()))
+            .copied();
+        assert_ne!(first, t.blamed_pr, "{}", t.subject);
+    }
+
     let control = subject(&replay, "pr:2036");
     let flags: Vec<bool> = control.iter().map(|t| t.head_after_revision).collect();
     assert_eq!(flags, [true, false, false]);

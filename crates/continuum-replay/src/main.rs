@@ -37,8 +37,10 @@ fn load_history(dir: &Path) -> Result<(Dataset, String), String> {
 }
 
 fn show(history: &Path, dir: &Path) -> Result<(), String> {
-    let (history, _) = load_history(history)?;
-    print!("{}", report::render(&Replay::load(dir)?, &history));
+    let (history, digest) = load_history(history)?;
+    let replay = Replay::load(dir)?;
+    replay.verify_history(&digest)?;
+    print!("{}", report::render(&replay, &history));
     Ok(())
 }
 

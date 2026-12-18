@@ -21,7 +21,9 @@ cargo run --locked -p continuum-replay -- report \
 `run` takes the history directory, the clone, an output directory, the most
 revisions to sample per change (default 6), and the number of identical runs
 per trial (default 2). It writes the replay files, `report.txt` and
-`timings.txt`. `report` checks every pinned digest and prints the report again.
+`timings.txt`. `report` checks every pinned digest, refuses a history dataset whose
+`manifest.json` sha256 differs from the replay's pin, and prints the report
+again.
 Git is read only through `git log`, `merge-base`, `rev-parse`, `cat-file` and
 `diff-tree`, with the ambient `GIT_*` environment cleared.
 
@@ -45,11 +47,14 @@ Git is read only through `git log`, `merge-base`, `rev-parse`, `cat-file` and
   second parent is exactly the head, it records whether the candidate tree
   equals the historical merge tree. A batched merge group is not comparable.
 - **Pairs.** Two PRs that merged one after the other and were in flight
-  together are classified `independent`, `overlapping` (shared paths) or
+  together (each opened before the other merged, by the recorded times, and
+  the later one's base precedes the earlier one's merge) are classified `independent`, `overlapping` (shared paths) or
   `interface` (one PR's crate depends on the other's, from the `Cargo.toml`
   files at the target revision). Their closure is applied at the first PR's
-  last pre-merge revision. A conflict is attributed to the other member or to
-  the mainline.
+  last pre-merge revision. Members apply in closure order and application
+  stops at the first conflict. A conflict is `member` only when the other
+  member was already applied and touches the conflicting path. Otherwise it is
+  `mainline`.
 - **Stacks.** A PR is stacked when a commit on its timeline contains another
   cohort PR's head but not that PR's merge. Its stacked change runs from the
   dependency's head to that commit and requires the dependency. It is applied
@@ -107,8 +112,8 @@ digests and regenerates `report.txt` from the records.
   equals the historical merge tree. 4 are batched merges and not comparable.
   The 61 conflicted there are paths Git's textual merge integrated, which exact
   path-level application refuses.
-- Pairs: independent 137 (83 applied, 54 mainline conflicts), overlapping 18
-  (13 member, 5 mainline), interface 16 (4 applied, 12 mainline).
+- Pairs: independent 133 (79 applied, 54 mainline conflicts), overlapping 18
+  (6 member, 12 mainline), interface 16 (4 applied, 12 mainline).
 - Stacks: all 3 refused without their dependency and applied with it
   (2263>2267, 2297>2302, 2302>2304 with three members).
 

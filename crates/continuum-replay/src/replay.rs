@@ -38,6 +38,8 @@ struct Located {
     merge_index: usize,
     /// The merge commit's second parent is exactly this head.
     exact_merge: bool,
+    /// When the PR was opened and merged, from the history dataset.
+    open: Option<(i64, i64)>,
 }
 
 struct Subject<'a> {
@@ -288,6 +290,7 @@ fn locate(
                 base_index,
                 merge_index,
                 exact_merge,
+                open: pr.created_at.zip(pr.merged_at),
             },
         );
     }
@@ -421,7 +424,7 @@ fn pairs<'a>(
     for w in by_merge.windows(2) {
         let (a, b) = (w[0], w[1]);
         let stacked = deps.get(&b.pr) == Some(&a.pr) || deps.get(&a.pr) == Some(&b.pr);
-        if stacked || b.base_index > a.merge_index {
+        if stacked || b.base_index > a.merge_index || !overlapped(a, b) {
             continue;
         }
         let (pa, pb) = (&singles[&a.pr], &singles[&b.pr]);
@@ -446,6 +449,17 @@ fn pairs<'a>(
         });
     }
     Ok(out)
+}
+
+/// Both PRs were open at once, by their recorded creation and merge times.
+/// An unrecorded time never counts as overlap.
+fn overlapped(a: &Located, b: &Located) -> bool {
+    match (a.open, b.open) {
+        (Some((a_open, a_merged)), Some((b_open, b_merged))) => {
+            a_open < b_merged && b_open < a_merged
+        }
+        _ => false,
+    }
 }
 
 /// Whether a crate `user` touches depends on a crate `provider` touches.
@@ -561,14 +575,8 @@ fn trial_record(
         Verdict::Failed(why) => ("failed", why.clone(), None, None),
     };
     let conflict_source = match (&t.result, s.pair) {
-        (Verdict::Conflicted { path, .. }, Some(members)) => {
-            let other = members.iter().find(|(pr, _)| Some(*pr) != blamed);
-            let source = if other.is_some_and(|(_, paths)| paths.contains(path)) {
-                "member"
-            } else {
-                "mainline"
-            };
-            Some(source.to_owned())
+        (Verdict::Conflicted { change, path, .. }, Some(members)) => {
+            Some(conflict_source(&t.members, change, path, &members, &owner).to_owned())
         }
         _ => None,
     };
@@ -602,6 +610,25 @@ fn trial_record(
         reproduces_merge,
         head_after_revision: false,
     })
+}
+
+/// `member` when the other pair member was applied before the conflicting
+/// change and touches the conflicting path; otherwise `mainline`. Members
+/// apply in closure order and application stops at the first conflict.
+fn conflict_source(
+    applied: &[ChangeId],
+    conflicting: &ChangeId,
+    path: &str,
+    pair: &[(u64, &BTreeSet<String>); 2],
+    owner: &impl Fn(&ChangeId) -> Option<u64>,
+) -> &'static str {
+    let before = applied.iter().take_while(|m| *m != conflicting);
+    let earlier: BTreeSet<u64> = before.filter_map(owner).collect();
+    let blamed = owner(conflicting);
+    let member = pair
+        .iter()
+        .any(|(pr, paths)| Some(*pr) != blamed && earlier.contains(pr) && paths.contains(path));
+    if member { "member" } else { "mainline" }
 }
 
 fn manifest(
