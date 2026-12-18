@@ -1,14 +1,14 @@
 //! The gateway: event reads, snapshots and fenced publication over an
 //! [`EventPort`], with quotas, gap checks and cached reads while unavailable.
 
-use crate::{Cache, CachePolicy, Class, Follower, Limits, Quota, follow::FollowError};
+use crate::{Cache, CachePolicy, Class, Follower, Limits, Meter, follow::FollowError};
 use continuum_coordinator::{Clock, Millis};
 use continuum_ports::{
     Appended, AuthContext, Event, EventPort, ExpectedVersion, IdempotencyKey, Permission,
     PortError, Recorded, Stream, Version,
 };
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// How current an answer is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,8 +89,7 @@ impl From<PortError> for GatewayError {
 /// authorizes itself because the port is not reachable then.
 pub struct Gateway<P> {
     port: P,
-    clock: Box<dyn Clock + Send + Sync>,
-    quota: Mutex<Quota>,
+    meter: Arc<Meter>,
     cache: Mutex<Cache>,
 }
 
@@ -103,7 +102,7 @@ impl<P: fmt::Debug> fmt::Debug for Gateway<P> {
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    // Both guarded values are consistent after any panic: counters and a cache.
+    // The cache is consistent after any panic: it only holds checked copies.
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -116,8 +115,7 @@ impl<P: EventPort> Gateway<P> {
     ) -> Self {
         Self {
             port,
-            clock,
-            quota: Mutex::new(Quota::new(limits)),
+            meter: Arc::new(Meter::new(clock, limits)),
             cache: Mutex::new(Cache::new(cache)),
         }
     }
@@ -127,15 +125,17 @@ impl<P: EventPort> Gateway<P> {
     }
 
     pub fn limits(&self) -> Limits {
-        lock(&self.quota).limits()
+        self.meter.limits()
+    }
+
+    /// The clock and quota this gateway charges, to share with [`crate::Jobs`] so
+    /// one principal has one budget across every tool.
+    pub fn meter(&self) -> Arc<Meter> {
+        Arc::clone(&self.meter)
     }
 
     fn charge(&self, auth: &AuthContext, class: Class) -> Result<Millis, GatewayError> {
-        let now = self.clock.now();
-        lock(&self.quota)
-            .charge(auth.principal(), class, now)
-            .map_err(|retry_after_ms| GatewayError::QuotaExceeded { retry_after_ms })?;
-        Ok(now)
+        self.meter.charge(auth, class)
     }
 
     /// Up to `limit` events after `after`. Needs `ReadEvents`.

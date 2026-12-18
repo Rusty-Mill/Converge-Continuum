@@ -13,9 +13,13 @@ expiry; stale-revision rejection; per-principal quotas; bounded cached reads
 while the store is unreachable; MCP tools and subscribable stream resources;
 `GET /status` and MCP over Streamable HTTP.
 
-Out: coordinator job commands over MCP (the journal's single writer is being
-settled by #925's worker pool; a follow-up card exposes them), distributed worker
-transport, promotion of any kind, and credential verification (the host's job,
+Also in (#1887): job commands, `jobs_submit` and `job_get`, over any
+`continuum_ports::ExecutionPort`, sharing the event tools' quotas.
+
+Out: an `ExecutionPort` adapter for `continuum-worker`'s pool (it needs a
+decision on how a task name at a revision resolves to a pool `Task`),
+cancellation (not in the port contract), job state notifications, distributed
+worker transport, promotion of any kind, and credential verification (the host's job,
 behind `Authenticate`).
 
 "Controlled publication/resolution" is read as: publication is an append fenced
@@ -38,7 +42,12 @@ re-read, then decide again at the new head. Nothing is merged or overwritten.
   every live call. The gateway checks each live page against a `Follower` from
   the request cursor, so a port that skips or repeats positions is refused
   (`gap`) and nothing reaches the cache.
-- `server(...)`: the MCP server; `Http`: the HTTP routes.
+- `Jobs`: `submit` / `job` over a boxed `ExecutionPort`, charged to the same
+  `Meter` (clock and quota) as the gateway (`Gateway::meter`), so a principal
+  has one read budget and one write budget across every tool. Nothing is
+  cached: an unreachable port is always `unavailable`.
+- `server(gateway, jobs, auth, changes)`: the MCP server (job tools only when
+  `jobs` is given); `Http`: the HTTP routes.
 
 ## Rules
 
@@ -83,12 +92,20 @@ output.
 | `events_read` | `repository`, `stream`, `after` (0/absent: start), `limit` (1 to 256, default 64) | `events` [`position`, `kind`, `schema`, `payload` (UTF-8) or `payload_hex`], `head`, `cursor`, `caught_up`, `freshness` |
 | `events_snapshot` | `repository`, `stream` | `head`, `freshness` |
 | `events_publish` | `repository`, `stream`, `kind`, `payload` (text), `schema` (default 1), `key`, `expect` | `position`, `replayed` |
+| `jobs_submit` | `repository`, `revision` (40 or 64 lowercase hex), `task`, `cpu_seconds`, `memory_mib` (each at least 1), `key` | `job`, `replayed` |
+| `job_get` | `job` | `job`, `repository`, `revision`, `task`, `limits`, `state` (`queued`, `running`, `finished` with `verdict` and `evidence`) |
+
+Job permissions: `jobs_submit` needs `SubmitJobs` on the repository, `job_get`
+needs `ReadJobs` on the job's repository; a job the caller may not read answers
+exactly like an unknown one (`not_found`). A same-key retry returns the first
+job with `replayed: true`; the same key for another spec is
+`idempotency_conflict`. Keys are scoped per principal by the port.
 
 Refusals are tool results with `isError` and `{error, message, ...}`; codes:
 `unauthenticated`, `invalid_arguments`, `invalid`, `forbidden`, `not_found`,
 `quota_exceeded` (`retry_after_ms`), `stale_cursor` (`head`), `stale_revision`
 (`head`), `cursor_expired` (`oldest`), `gap`, `idempotency_conflict`,
-`unavailable` (`applied`), `unsupported`, `refused`. Reading a stream resource
+`unavailable` (`applied`), `unsupported`, `refused`, `not_offered`. Reading a stream resource
 returns the snapshot JSON.
 
 ## Transports and authentication
@@ -115,7 +132,12 @@ replayed); an outsider's subscription is dropped and it hears nothing while the
 follower gets one hint per publication; refusals (forbidden, stale cursor,
 malformed arguments, unauthenticated) are readable; cached read and refused
 publish over MCP; HTTP status, 401 without or with a bad token, an authenticated
-call, 404 elsewhere. Unit tests cover the follower, quota, cache and URI codec.
+call, 404 elsewhere. Job tools (`tests/agents.rs`, in-memory port following the contract): submit,
+same-key replay, key conflict, read-only agent forbidden to submit, finished
+verdict and evidence, cross-repository job hidden as `not_found`, malformed
+arguments, an outage with `applied: unknown`, no job tools without a port, one
+budget shared across job and event tools, and `job_get` over HTTP. Unit tests
+cover the follower, quota, cache and URI codec.
 
 Limitations: quotas and the cache are in-process (one gateway); notifications
 reach listeners of the same process; `Clock` is the coordinator's (one more

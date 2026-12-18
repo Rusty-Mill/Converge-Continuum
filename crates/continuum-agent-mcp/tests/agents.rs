@@ -5,7 +5,9 @@
 mod common;
 
 use common::*;
-use continuum_agent_mcp::{Authenticate, Fixed, Gateway, Http, STATUS_PATH, server, stream_uri};
+use continuum_agent_mcp::{
+    Authenticate, Fixed, Gateway, Http, Jobs, STATUS_PATH, server, stream_uri,
+};
 use continuum_ports::{AuthContext, Permission};
 use rusty_http::{HeaderMap, Method, StatusCode};
 use rusty_mcp_server::json::Value;
@@ -74,7 +76,16 @@ impl Agent {
         auth: Arc<dyn Authenticate>,
         changes: &ChangeBroadcaster,
     ) -> Self {
-        let server = Arc::new(server(Arc::clone(gateway), auth, changes).expect("server"));
+        Self::with_jobs(gateway, None, auth, changes)
+    }
+
+    fn with_jobs(
+        gateway: &Arc<Gateway<Faulty>>,
+        jobs: Option<Arc<Jobs>>,
+        auth: Arc<dyn Authenticate>,
+        changes: &ChangeBroadcaster,
+    ) -> Self {
+        let server = Arc::new(server(Arc::clone(gateway), jobs, auth, changes).expect("server"));
         let (tx, rx) = channel();
         let out = Out::default();
         let sink = out.clone();
@@ -352,6 +363,26 @@ fn http_request(
     token: Option<&str>,
     body: &str,
 ) -> (StatusCode, Value) {
+    http_call(http, method, path, "events_snapshot", token, body)
+}
+
+fn http_request_named(
+    http: &Http,
+    tool: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (StatusCode, Value) {
+    http_call(http, Method::Post, "/mcp", tool, token, body)
+}
+
+fn http_call(
+    http: &Http,
+    method: Method,
+    path: &str,
+    tool: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (StatusCode, Value) {
     let mut headers = HeaderMap::new();
     headers.insert("host", "localhost").expect("header");
     headers
@@ -364,9 +395,7 @@ fn http_request(
         .insert("mcp-protocol-version", "2026-07-28")
         .expect("header");
     headers.insert("mcp-method", "tools/call").expect("header");
-    headers
-        .insert("mcp-name", "events_snapshot")
-        .expect("header");
+    headers.insert("mcp-name", tool).expect("header");
     let bearer = token.map(|t| format!("Bearer {t}"));
     if let Some(b) = &bearer {
         headers.insert("authorization", b).expect("header");
@@ -392,7 +421,9 @@ fn http_serves_status_and_authenticated_mcp_only() {
     let dir = Dir::new("http");
     let (g, changes) = shared(&dir);
     let auth: Arc<dyn Authenticate> = Arc::new(Tokens);
-    let server = Arc::new(server(Arc::clone(&g), Arc::clone(&auth), &changes).expect("server"));
+    let jobs = Arc::new(Jobs::new(Box::new(MemoryJobs::default()), g.meter()));
+    let server =
+        Arc::new(server(Arc::clone(&g), Some(jobs), Arc::clone(&auth), &changes).expect("server"));
     let http = Http::new(server, HttpConfig::default(), auth);
 
     let (status, body) = http_request(&http, Method::Get, STATUS_PATH, None, "");
@@ -418,6 +449,172 @@ fn http_serves_status_and_authenticated_mcp_only() {
     );
     assert!(content["head"].is_null());
 
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"job_get","arguments":{{"job":"job-9"}},{META}}}}}"#
+    );
+    let (status, body) = http_request_named(&http, "job_get", Some("token-a"), &call);
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let content = &body["result"]["structuredContent"];
+    assert_eq!(content["error"].as_str(), Some("not_found"));
+
     let (status, _) = http_request(&http, Method::Get, "/elsewhere", Some("token-a"), "");
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+const REV: &str = "1111111111111111111111111111111111111111";
+
+fn submit_args(key: &str) -> String {
+    format!(
+        r#"{{"repository":"repo:mill","revision":"{REV}","task":"cargo-test","cpu_seconds":60,"memory_mib":512,"key":"{key}"}}"#
+    )
+}
+
+#[test]
+fn agents_submit_and_follow_jobs_within_their_grants() {
+    let dir = Dir::new("jobs");
+    let (g, changes) = shared(&dir);
+    let port = MemoryJobs::default();
+    let jobs = Arc::new(Jobs::new(Box::new(port.clone()), g.meter()));
+    let connect =
+        |auth: AuthContext| Agent::with_jobs(&g, Some(Arc::clone(&jobs)), fixed(auth), &changes);
+    let mut submitter = connect(auth(
+        "submitter",
+        &[Permission::SubmitJobs, Permission::ReadJobs],
+        &[MILL],
+    ));
+    let mut watcher = connect(auth("watcher", &[Permission::ReadJobs], &[MILL]));
+    let mut outsider = connect(auth("outsider", &[Permission::ReadJobs], &[OTHER]));
+
+    let (done, err) = submitter.call("jobs_submit", &submit_args("run-1"));
+    assert!(!err, "{done:?}");
+    assert_eq!(
+        (done["job"].as_str(), done["replayed"].as_bool()),
+        (Some("job-1"), Some(false))
+    );
+    // A lost reply retried under the same key is the same job.
+    let (again, _) = submitter.call("jobs_submit", &submit_args("run-1"));
+    assert_eq!(
+        (again["job"].as_str(), again["replayed"].as_bool()),
+        (Some("job-1"), Some(true))
+    );
+    // The same key for another command is refused.
+    let (other, err) = submitter.call(
+        "jobs_submit",
+        &submit_args("run-1").replace("cargo-test", "cargo-clippy"),
+    );
+    assert!(err);
+    assert_eq!(code(&other), Some("idempotency_conflict"));
+
+    // A read-only agent follows the job but cannot submit.
+    let (job, _) = watcher.call("job_get", r#"{"job":"job-1"}"#);
+    assert_eq!(job["state"].as_str(), Some("queued"));
+    assert_eq!(job["revision"].as_str(), Some(REV));
+    assert_eq!(job["limits"]["memory_mib"].as_u64(), Some(512));
+    let (refused, err) = watcher.call("jobs_submit", &submit_args("w-1"));
+    assert!(err);
+    assert_eq!(code(&refused), Some("forbidden"));
+    assert_eq!(
+        refused["message"].as_str(),
+        Some("submit_jobs not granted on repo:mill")
+    );
+
+    port.finish("job-1", continuum_ports::Verdict::Passed);
+    let (job, _) = watcher.call("job_get", r#"{"job":"job-1"}"#);
+    assert_eq!(
+        (job["state"].as_str(), job["verdict"].as_str()),
+        (Some("finished"), Some("passed"))
+    );
+    assert_eq!(
+        job["evidence"].as_str(),
+        Some(format!("sha256:{}", "07".repeat(32)).as_str())
+    );
+
+    // Another repository's reader cannot tell the job exists.
+    let (hidden, err) = outsider.call("job_get", r#"{"job":"job-1"}"#);
+    assert!(err);
+    assert_eq!(code(&hidden), Some("not_found"));
+    let (unknown, _) = outsider.call("job_get", r#"{"job":"job-99"}"#);
+    assert_eq!(hidden, unknown, "hidden and unknown answer alike");
+}
+
+#[test]
+fn job_tools_refuse_bad_input_outages_and_absent_ports() {
+    let dir = Dir::new("jobs-refusals");
+    let (g, changes) = shared(&dir);
+    let port = MemoryJobs::default();
+    let jobs = Arc::new(Jobs::new(Box::new(port.clone()), g.meter()));
+    let grants = auth(
+        "submitter",
+        &[Permission::SubmitJobs, Permission::ReadJobs],
+        &[MILL],
+    );
+    let mut a = Agent::with_jobs(&g, Some(jobs), fixed(grants.clone()), &changes);
+    for bad in [
+        submit_args("k").replace(REV, "abc"),
+        submit_args("k").replace(REV, &"G".repeat(40)),
+        submit_args("k").replace(r#""cpu_seconds":60"#, r#""cpu_seconds":0"#),
+        submit_args("k").replace(r#","memory_mib":512"#, ""),
+        submit_args("k").replace(r#""key":"k""#, r#""key":"k","admin":true"#),
+    ] {
+        let (r, err) = a.call("jobs_submit", &bad);
+        assert!(err, "{bad}");
+        assert!(
+            matches!(code(&r), Some("invalid_arguments" | "invalid")),
+            "{bad}: {r:?}"
+        );
+    }
+    port.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (r, _) = a.call("jobs_submit", &submit_args("k"));
+    assert_eq!(
+        (code(&r), r["applied"].as_str()),
+        (Some("unavailable"), Some("unknown"))
+    );
+
+    // Without a job port the tools are not offered at all.
+    let mut plain = Agent::connect(&g, fixed(grants), &changes);
+    plain.next_id += 1;
+    let id = plain.next_id;
+    plain.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"job_get","arguments":{{"job":"job-1"}},{META}}}}}"#
+    ));
+    let reply = plain.wait(|m| m.get("id").and_then(Value::as_i64) == Some(id));
+    assert!(reply.get("error").is_some(), "{reply:?}");
+}
+
+#[test]
+fn jobs_and_events_share_one_budget_per_principal() {
+    let dir = Dir::new("jobs-quota");
+    let g = Arc::new(gateway(
+        &dir,
+        &Manual::default(),
+        continuum_agent_mcp::Limits {
+            reads: 1,
+            writes: 1,
+            window_ms: 60_000,
+        },
+    ));
+    let changes = ChangeBroadcaster::new();
+    let jobs = Arc::new(Jobs::new(Box::new(MemoryJobs::default()), g.meter()));
+    let grants = auth(
+        "busy",
+        &[
+            Permission::SubmitJobs,
+            Permission::ReadJobs,
+            Permission::ReadEvents,
+            Permission::AppendEvents,
+        ],
+        &[MILL],
+    );
+    let mut a = Agent::with_jobs(&g, Some(jobs), fixed(grants), &changes);
+    let (_, err) = a.call("jobs_submit", &submit_args("k"));
+    assert!(!err);
+    let (r, _) = a.call(
+        "events_publish",
+        &format!(r#"{{{COORD},"kind":"k","payload":"x","key":"e1","expect":0}}"#),
+    );
+    assert_eq!(code(&r), Some("quota_exceeded"));
+    let (_, err) = a.call("job_get", r#"{"job":"job-1"}"#);
+    assert!(!err);
+    let (r, _) = a.call("events_read", &format!("{{{COORD}}}"));
+    assert_eq!(code(&r), Some("quota_exceeded"));
 }
