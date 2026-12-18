@@ -113,14 +113,15 @@ impl Cache {
         if after.is_some_and(|a| window.head.is_none_or(|h| a > h)) {
             return None;
         }
-        let first = window.events.front().map(|r| r.position);
-        let covered = match (first, after) {
-            (None, _) => after == window.head,
-            (Some(f), None) => f == Version::FIRST,
-            (Some(f), Some(a)) => a.next() >= Some(f),
-        };
-        if !covered {
-            return None;
+        // At the head the answer is empty; otherwise the next event must be cached,
+        // or the caller would get an empty page it can never advance past.
+        if after != window.head {
+            let next = after.map_or(Some(Version::FIRST), Version::next)?;
+            let first = window.events.front()?.position;
+            let last = window.events.back()?.position;
+            if next < first || next > last {
+                return None;
+            }
         }
         let events = window
             .events
@@ -199,6 +200,26 @@ mod tests {
         assert!(c.serve(&stream(), None, 10, Millis(0)).is_none());
         assert!(c.serve(&stream(), Some(v(1)), 10, Millis(0)).is_some());
         assert!(c.serve(&stream(), Some(v(4)), 10, Millis(0)).is_none());
+    }
+
+    #[test]
+    fn a_cursor_between_the_cached_events_and_the_head_is_a_miss() {
+        let mut c = Cache::new(policy(8));
+        c.record(&stream(), None, &[rec(1), rec(2)], Some(v(5)), Millis(0));
+        assert!(c.serve(&stream(), Some(v(1)), 10, Millis(0)).is_some());
+        assert!(c.serve(&stream(), Some(v(2)), 10, Millis(0)).is_none());
+        assert!(c.serve(&stream(), Some(v(3)), 10, Millis(0)).is_none());
+        let at_head = c
+            .serve(&stream(), Some(v(5)), 10, Millis(0))
+            .expect("caught up");
+        assert!(at_head.events.is_empty());
+        let other = Stream {
+            repository: RepositoryId::new("r").expect("repo"),
+            name: StreamName::new("empty").expect("name"),
+        };
+        c.record(&other, None, &[], None, Millis(0));
+        let empty = c.serve(&other, None, 10, Millis(0)).expect("empty stream");
+        assert!(empty.events.is_empty());
     }
 
     #[test]
