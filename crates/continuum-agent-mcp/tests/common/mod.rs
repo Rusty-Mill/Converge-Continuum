@@ -5,8 +5,10 @@
 use continuum_agent_mcp::{CachePolicy, Clock, Gateway, Limits, Millis};
 use continuum_journal::{Journal, JournalEventPort};
 use continuum_ports::{
-    Appended, Applied, AuthContext, ContractVersion, Event, EventPage, EventPort, ExpectedVersion,
-    IdempotencyKey, Permission, PortError, Principal, RepositoryId, Stream, StreamName, Version,
+    Appended, Applied, AuthContext, ContractVersion, Event, EventPage, EventPort, EvidenceRef,
+    ExecutionEvidence, ExecutionPort, ExpectedVersion, IdempotencyKey, Job, JobId, JobSpec,
+    JobState, Permission, PortError, Principal, RepositoryId, Stream, StreamName, Submission,
+    Verdict, Version,
 };
 use std::{
     fs,
@@ -221,4 +223,90 @@ pub fn gateway(dir: &Dir, clock: &Manual, limits: Limits) -> Gateway<Faulty> {
             max_age_ms: 10_000,
         },
     )
+}
+
+/// An in-memory `ExecutionPort` following the contract: per-principal keys,
+/// `SubmitJobs` to submit, unreadable jobs reported as not found.
+#[derive(Clone, Default)]
+pub struct MemoryJobs {
+    state: Arc<Mutex<MemoryState>>,
+    pub down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Default)]
+struct MemoryState {
+    jobs: std::collections::BTreeMap<JobId, Job>,
+    keys: std::collections::BTreeMap<(String, String), (JobSpec, JobId)>,
+}
+
+impl MemoryJobs {
+    /// Finish `id` with a verdict, as a worker pool would.
+    pub fn finish(&self, id: &str, verdict: Verdict) {
+        let mut state = self.state.lock().expect("lock");
+        let job = state
+            .jobs
+            .get_mut(&JobId::new(id).expect("id"))
+            .expect("job");
+        job.state = JobState::Finished(ExecutionEvidence {
+            verdict,
+            evidence: EvidenceRef([7; 32]),
+        });
+    }
+}
+
+impl ExecutionPort for MemoryJobs {
+    fn contract(&self) -> ContractVersion {
+        continuum_ports::CONTRACT
+    }
+    fn submit(
+        &self,
+        auth: &AuthContext,
+        key: &IdempotencyKey,
+        spec: &JobSpec,
+    ) -> Result<Submission, PortError> {
+        auth.require(Permission::SubmitJobs, &spec.at.repository)?;
+        if self.down.load(Ordering::Relaxed) {
+            return Err(PortError::Unavailable {
+                applied: Applied::Unknown,
+                detail: "injected outage".into(),
+            });
+        }
+        let mut state = self.state.lock().expect("lock");
+        let bound = (
+            auth.principal().as_str().to_owned(),
+            key.as_str().to_owned(),
+        );
+        if let Some((first, job)) = state.keys.get(&bound) {
+            if first != spec {
+                return Err(PortError::IdempotencyConflict(key.clone()));
+            }
+            return Ok(Submission {
+                job: job.clone(),
+                replayed: true,
+            });
+        }
+        let id = JobId::new(format!("job-{}", state.jobs.len() + 1))?;
+        state.jobs.insert(
+            id.clone(),
+            Job {
+                id: id.clone(),
+                spec: spec.clone(),
+                state: JobState::Queued,
+            },
+        );
+        state.keys.insert(bound, (spec.clone(), id.clone()));
+        Ok(Submission {
+            job: id,
+            replayed: false,
+        })
+    }
+    fn job(&self, auth: &AuthContext, id: &JobId) -> Result<Job, PortError> {
+        let state = self.state.lock().expect("lock");
+        let hidden = || PortError::NotFound(continuum_ports::Subject::Job(id.clone()));
+        let job = state.jobs.get(id).ok_or_else(hidden)?;
+        if !auth.allows(Permission::ReadJobs, &job.spec.at.repository) {
+            return Err(hidden());
+        }
+        Ok(job.clone())
+    }
 }

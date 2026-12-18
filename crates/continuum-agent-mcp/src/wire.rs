@@ -3,9 +3,11 @@
 //! output. See `docs/agent-mcp-v1.md`.
 
 use crate::{Feed, Freshness, GatewayError, Snapshot, stream_uri};
+use continuum_kernel::GitObjectId;
 use continuum_ports::{
-    Appended, Applied, CONTRACT, Event, EventKind, ExpectedVersion, IdempotencyKey, PortError,
-    RepositoryId, Stream, StreamName, Version,
+    Appended, Applied, CONTRACT, Event, EventKind, ExpectedVersion, IdempotencyKey, Job, JobId,
+    JobSpec, JobState, Limits, PortError, RepositoryId, SourceRevision, Stream, StreamName,
+    Submission, TaskName, Verdict, Version,
 };
 use rusty_mcp_server::json::Value;
 
@@ -33,6 +35,9 @@ impl Refusal {
     fn with(mut self, key: &'static str, value: impl Into<Value>) -> Self {
         self.details.push((key, value.into()));
         self
+    }
+    pub(crate) fn not_offered(message: &str) -> Self {
+        Self::new("not_offered", message)
     }
     pub(crate) fn unauthenticated() -> Self {
         Self::new("unauthenticated", "no credentials accepted for this caller")
@@ -330,4 +335,106 @@ pub fn appended(stream: &Stream, appended: &Appended) -> Value {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `jobs_submit`.
+#[derive(Debug)]
+pub struct SubmitArgs {
+    pub key: IdempotencyKey,
+    pub spec: JobSpec,
+}
+
+/// A Git object id as lowercase hex: 40 digits for SHA-1, 64 for SHA-256.
+fn revision(text: &str) -> Result<GitObjectId, Refusal> {
+    let format = match text.len() {
+        40 => 1,
+        64 => 2,
+        _ => return Err(invalid("`revision` must be 40 or 64 lowercase hex digits")),
+    };
+    GitObjectId::from_hex(format, text)
+        .map_err(|_| invalid("`revision` must be 40 or 64 lowercase hex digits"))
+}
+
+fn revision_hex(id: &GitObjectId) -> String {
+    match id {
+        GitObjectId::Sha1(b) => hex(b),
+        GitObjectId::Sha256(b) => hex(b),
+    }
+}
+
+pub fn submit_args(arguments: Option<&Value>) -> Result<SubmitArgs, Refusal> {
+    let args = Args::new(
+        arguments,
+        &[
+            "repository",
+            "revision",
+            "task",
+            "cpu_seconds",
+            "memory_mib",
+            "key",
+        ],
+    )?;
+    let refuse = |e: PortError| port_refusal(&e);
+    let bound = |key: &str| -> Result<u32, Refusal> {
+        let n = args.required_number(key)?;
+        u32::try_from(n).map_err(|_| invalid(format!("`{key}` must be at most {}", u32::MAX)))
+    };
+    let limits = Limits::new(bound("cpu_seconds")?, bound("memory_mib")?).map_err(refuse)?;
+    Ok(SubmitArgs {
+        key: IdempotencyKey::new(args.text("key")?).map_err(refuse)?,
+        spec: JobSpec {
+            at: SourceRevision {
+                repository: RepositoryId::new(args.text("repository")?).map_err(refuse)?,
+                revision: revision(args.text("revision")?)?,
+            },
+            task: TaskName::new(args.text("task")?).map_err(refuse)?,
+            limits,
+        },
+    })
+}
+
+/// `job_get`.
+pub fn job_args(arguments: Option<&Value>) -> Result<JobId, Refusal> {
+    let args = Args::new(arguments, &["job"])?;
+    JobId::new(args.text("job")?).map_err(|e| port_refusal(&e))
+}
+
+pub fn submission(submission: &Submission) -> Value {
+    let mut out = Value::object();
+    out.insert("contract", CONTRACT.to_string())
+        .insert("job", submission.job.as_str())
+        .insert("replayed", submission.replayed);
+    out
+}
+
+pub fn job(job: &Job) -> Value {
+    let mut limits = Value::object();
+    limits
+        .insert("cpu_seconds", u64::from(job.spec.limits.cpu_seconds()))
+        .insert("memory_mib", u64::from(job.spec.limits.memory_mib()));
+    let mut out = Value::object();
+    out.insert("contract", CONTRACT.to_string())
+        .insert("job", job.id.as_str())
+        .insert("repository", job.spec.at.repository.as_str())
+        .insert("revision", revision_hex(&job.spec.at.revision))
+        .insert("task", job.spec.task.as_str())
+        .insert("limits", limits);
+    match job.state {
+        JobState::Queued => {
+            out.insert("state", "queued");
+        }
+        JobState::Running => {
+            out.insert("state", "running");
+        }
+        JobState::Finished(done) => {
+            let verdict = match done.verdict {
+                Verdict::Passed => "passed",
+                Verdict::Failed => "failed",
+            };
+            out.insert("state", "finished")
+                .insert("verdict", verdict)
+                .insert("evidence", done.evidence.to_string());
+        }
+    }
+    out
 }

@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "continuum-coordinator",
  "continuum-journal",
+ "continuum-kernel",
  "continuum-ports",
  "rusty_http",
  "rusty_mcp_server",

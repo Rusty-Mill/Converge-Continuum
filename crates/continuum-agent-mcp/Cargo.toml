@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 continuum-coordinator = { path = "../continuum-coordinator" }
+continuum-kernel = { path = "../continuum-kernel" }
 continuum-ports = { path = "../continuum-ports" }
 # Same pinned rusty_mill commit as continuum-intel-mcp. `http` adds the
 # Streamable HTTP transport (rusty_serve), first-party like the rest.
