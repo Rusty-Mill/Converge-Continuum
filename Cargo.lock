@@ -53,6 +53,16 @@ name = "continuum-baseline"
 version = "0.1.0"
 
 [[package]]
+name = "continuum-board"
+version = "0.1.0"
+dependencies = [
+ "continuum-coordinator",
+ "continuum-journal",
+ "rusty_mcp_client_native",
+ "rusty_mcp_server",
+]
+
+[[package]]
 name = "continuum-closure"
 version = "0.1.0"
 dependencies = [
@@ -389,6 +399,15 @@ source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c103066152
 name = "rusty_libc"
 version = "0.0.1"
 source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+
+[[package]]
+name = "rusty_mcp_client_native"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+dependencies = [
+ "rusty_json",
+ "rusty_mcp_proto",
+]
 
 [[package]]
 name = "rusty_mcp_proto"
