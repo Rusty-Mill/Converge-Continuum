@@ -280,9 +280,12 @@ dependencies = [
  "continuum-application",
  "continuum-closure",
  "continuum-git",
+ "continuum-group",
+ "continuum-journal",
  "continuum-kernel",
  "continuum-ports",
  "continuum-store",
+ "continuum-transaction",
  "continuum-worktree",
  "sha2",
 ]

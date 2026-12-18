@@ -1,4 +1,4 @@
-# Validation and evidence gate, schema 1
+# Validation and evidence gate, schema 2
 
 Implementation contract for Mill Board #909. It applies the specification's rule
 that a candidate integrates only with complete, exact, durable validation
@@ -11,7 +11,8 @@ approved decision. It is built ahead of two of the card's prerequisites (see
 `continuum-validation` validates one candidate from `continuum-worktree`
 ([worktree-v1.md](worktree-v1.md)) for one applied attempt from
 `continuum-application` ([application-v1.md](application-v1.md)). Out of scope:
-- reusing or de-duplicating evidence across runs, and storing evidence records (#989),
+- reusing or de-duplicating evidence across runs, and storing evidence records
+  (#989, [validation-evidence-v1.md](validation-evidence-v1.md)),
 - affected-scope selection: every run is a full run (#990),
 - promotion authorization (#988) and promotion (#910),
 - planning which candidate to validate (#907).
@@ -27,19 +28,30 @@ expected base, closure, members (in order) and tree.
 | --- | --- |
 | `Application` | the `ApplicationId` of the applied attempt |
 | `Repository`, `Base`, `Closure`, `Members`, `Tree` | the exact candidate |
+| `Group` | the `GroupId` the candidate was materialized for, or none |
 | `Lock` | path and SHA-256 of the dependency lock file in the candidate |
 | `Toolchain` | a probe check and the exact trimmed stdout it must print |
+| `Tools` | further probes pinned the same way (analyzers, test runners), in order |
 | `Environment` | the complete process environment, sorted by name |
 | `Policy` | the name and version of the policy the requirements come from |
 | `Scope` | `Full`, the only scope until #990 |
 | `Checks` | name, argv and timeout of each required check, in order |
 | `LogLimit` | the largest log one check may write |
 
+`Inputs::in_group(provenance)` binds the group from a `continuum-group`
+`Provenance`. It is refused with `Mismatch(Closure)` or `Mismatch(Members)`
+unless the provenance names the bound closure and exactly the bound members in
+order. A `GroupId` is content-addressed over every member's transaction ID,
+version and manifest digest, so binding it binds the exact transaction and
+group versions.
+
 Build flags and configuration are not a separate field: they are part of a
 check's argv or the environment, and both are bound.
 
-`ValidationKey` is SHA-256 over these inputs with the domain tag
-`converge.continuum/validation\0` and schema 1. Fields are length-prefixed.
+`ValidationKey` is SHA-256 of the canonical encoding of these inputs: the
+domain tag `converge.continuum/validation\0`, schema 2, then each field in
+table order, length-prefixed (the group as a 0 byte, or a 1 byte and its 32
+bytes). Schema 1 had no `Group` or `Tools`.
 Equal keys mean equal inputs. Every field changes the key; the tests check each
 one that has more than one value today.
 
@@ -56,9 +68,10 @@ one that has more than one value today.
    a read-only alternate, so nothing is written to the repository.
 2. **Same lock.** The lock file in the worktree must exist and hash to the bound
    digest, otherwise `Mismatch(Lock)`.
-3. **Same toolchain.** The probe runs under the same rules as a check. Its
-   trimmed stdout must equal the bound version, otherwise `Mismatch(Toolchain)`.
-   Output longer than the log limit never matches, so a prefix cannot pass.
+3. **Same toolchain and tools.** Each probe, the toolchain's first, runs under
+   the same rules as a check. Its trimmed stdout must equal the bound version,
+   otherwise `Mismatch(Toolchain)` or `Mismatch(Tools)`. Output longer than the
+   log limit never matches, so a prefix cannot pass.
 4. **Checks.** Each check runs in the worktree root in order. The environment
    is cleared and only the bound one is set, so `PATH` and `HOME` must be bound
    if a check needs them. Stdin is closed. Stdout and stderr go to one log. The
@@ -74,7 +87,7 @@ one that has more than one value today.
    that digest, it is read back and must hold the same bytes, otherwise
    `CorruptArtifact`. Evidence is returned only after every log is durable. An
    I/O error returns no evidence.
-6. **Unchanged candidate.** After the probe and after every check, before the
+6. **Unchanged candidate.** After each probe and after every check, before the
    next process starts, the worktree's tree is computed again. If a process
    changed the candidate's files, the run stops with `TreeChanged` and no
    evidence, so every check starts on the bound tree. This is a guarantee
@@ -126,16 +139,9 @@ promotion still needs authorization (#988) and an atomic expected-base check
 
 ## Provisional parts
 
-The card's prerequisites #907 (planner), #989 (evidence and equivalence
-contracts) and #987 (integration groups) were not done when this was built.
-- The `ValidationKey` and `Evidence` are this crate's own. #989 owns the shared
-  evidence contract, reuse and persistence. It may adopt or replace this key;
-  until then no evidence is reused across runs or keys.
-- Transaction and integration-group versions (#986, #987) are not yet inputs.
-  A group is validated today as the closure its candidate was prepared from.
-  When groups exist, their exact version identities join `Inputs` and the key,
-  and the schema number goes up.
 - `Scope` has the single value `Full` until #990 proves affected scopes.
+- Recording and reuse are #989's: see
+  [validation-evidence-v1.md](validation-evidence-v1.md).
 
 ## Limits
 

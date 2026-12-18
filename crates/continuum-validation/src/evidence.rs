@@ -46,7 +46,7 @@ pub struct CheckResult {
 pub struct Evidence {
     pub(crate) inputs: Inputs,
     pub(crate) results: Vec<CheckResult>,
-    pub(crate) runner: &'static str,
+    pub(crate) runner: String,
     pub(crate) started_ms: u64,
     pub(crate) finished_ms: u64,
 }
@@ -64,8 +64,8 @@ impl Evidence {
         &self.results
     }
     /// Name and version of the runner that produced it.
-    pub fn runner(&self) -> &'static str {
-        self.runner
+    pub fn runner(&self) -> &str {
+        &self.runner
     }
     /// Wall-clock provenance in Unix milliseconds; bound into nothing.
     pub fn started_ms(&self) -> u64 {
