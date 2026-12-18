@@ -1,0 +1,25 @@
+{
+  "analyzer": {
+    "args": [
+      "metadata",
+      "--format-version",
+      "1",
+      "--no-deps",
+      "--offline",
+      "--manifest-path",
+      "Cargo.toml"
+    ],
+    "tool": "cargo",
+    "version": "cargo 1.99.1 (5f94df478 2026-08-27)"
+  },
+  "dataset": "rusty-mill-2026w50",
+  "files": {
+    "answers.jsonl": "7f10c8ed6f0ce768b1612ffabe2e51c938a2151fd8fdcfd5e4dd19700770a4b2",
+    "packages.jsonl": "22b374a3d3fa8d0d7a9ee57834a0f268d62b4122d85116faa6f2aeacbef41a8d",
+    "report.txt": "a86ea9a74e66b7ae038806513e6d541f219382527fb45dae98cb3baa61bf639b",
+    "revisions.jsonl": "0644face868b1908374bcfa17163f4df674766c021b0e45e8e163c00e6a38a02"
+  },
+  "history_sha256": "f9257e7f528a6023279dc4b0d8b5211bae75f6322387ea66245639e62ad6f166",
+  "repository": "github:Rusty-Mill/rusty_mill",
+  "schema": 1
+}
