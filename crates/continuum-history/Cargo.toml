@@ -1,0 +1,10 @@
+[package]
+name = "continuum-history"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# GitHub's REST responses and the fixture files are JSON; already locked by continuum-deps.
+serde_json = "1.0.149"
+sha2 = "0.10.9"
