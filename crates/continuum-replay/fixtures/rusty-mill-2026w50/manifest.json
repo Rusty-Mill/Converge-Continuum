@@ -1,0 +1,23 @@
+{
+  "files": {
+    "changes.jsonl": "3048ffe05666d08ae5c9fa5b32ba8e4b9842dd759ae1b888cbd748af47a1e01e",
+    "gaps.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "timings.jsonl": "9738abfd90b174353f5ada7d06eb289a39098060d1abe19d41930daa65a42fdf",
+    "trials.jsonl": "8d7b58df98e45fc0a1cc3b341486adb13d3d8785dd8785f4aeeb03b0f70f9655"
+  },
+  "git": "git version 2.43.0",
+  "history_dataset": "rusty-mill-2026w50",
+  "history_manifest_sha256": "f9257e7f528a6023279dc4b0d8b5211bae75f6322387ea66245639e62ad6f166",
+  "mainline": {
+    "first": "5787986e233396cb64723047f123c77ca6bc11fb",
+    "ref": "refs/heads/main",
+    "revisions": 700,
+    "tip": "67969a5a5ed5fa84f09c5580cded45ee703d0de5"
+  },
+  "max_revisions": 6,
+  "repository": "github:Rusty-Mill/rusty_mill",
+  "runs": 2,
+  "schema": "continuum-replay/v1",
+  "strategy": "exact-path",
+  "validation": "not run"
+}

@@ -1,0 +1,18 @@
+[package]
+name = "continuum-replay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-application = { path = "../continuum-application" }
+continuum-closure = { path = "../continuum-closure" }
+continuum-git = { path = "../continuum-git" }
+continuum-history = { path = "../continuum-history" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-ports = { path = "../continuum-ports" }
+continuum-store = { path = "../continuum-store" }
+continuum-worktree = { path = "../continuum-worktree" }
+# Replay records are JSON lines, like the continuum-history datasets they extend.
+serde_json = "1.0.149"
+sha2 = "0.10.9"
