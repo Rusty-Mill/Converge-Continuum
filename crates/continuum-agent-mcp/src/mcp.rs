@@ -3,7 +3,7 @@
 
 use crate::wire::{self, Refusal};
 use crate::{Gateway, Jobs, parse_uri, stream_uri, uri::TEMPLATE};
-use continuum_ports::{AuthContext, EventPort, Permission};
+use continuum_ports::{AuthContext, EventPort, ExecutionPort, Permission};
 use rusty_mcp_server::json::Value;
 use rusty_mcp_server::proto::{
     CallToolParams, CallToolResult, ContentBlock, ErrorCode, ErrorData, ReadResourceParams,
@@ -56,7 +56,7 @@ impl ToolKind {
 
 struct Shared<P> {
     gateway: Arc<Gateway<P>>,
-    jobs: Option<Arc<Jobs>>,
+    jobs: Option<Jobs>,
     auth: Arc<dyn Authenticate>,
     changes: ChangeBroadcaster,
 }
@@ -64,16 +64,18 @@ struct Shared<P> {
 /// A server offering `events_read`, `events_snapshot` and `events_publish`, and
 /// each stream as a resource whose updates `changes` announces after every new
 /// publication. Subscribing needs `ReadEvents` on the stream's repository. With
-/// `jobs`, it also offers `jobs_submit` and `job_get`.
+/// an execution port in `jobs`, it also offers `jobs_submit` and `job_get`,
+/// bound here to the gateway's meter so every tool shares one budget.
 pub fn server<P>(
     gateway: Arc<Gateway<P>>,
-    jobs: Option<Arc<Jobs>>,
+    jobs: Option<Box<dyn ExecutionPort + Send + Sync>>,
     auth: Arc<dyn Authenticate>,
     changes: &ChangeBroadcaster,
 ) -> Result<Server, BuildError>
 where
     P: EventPort + Send + Sync + 'static,
 {
+    let jobs = jobs.map(|port| gateway.jobs(port));
     let kinds: Vec<ToolKind> = match jobs {
         Some(_) => ToolKind::EVENTS.into_iter().chain(ToolKind::JOBS).collect(),
         None => ToolKind::EVENTS.to_vec(),
@@ -163,7 +165,7 @@ fn run<P: EventPort>(
 fn jobs<P>(shared: &Shared<P>) -> Result<&Jobs, Refusal> {
     shared
         .jobs
-        .as_deref()
+        .as_ref()
         .ok_or_else(|| Refusal::not_offered("this server offers no job tools"))
 }
 

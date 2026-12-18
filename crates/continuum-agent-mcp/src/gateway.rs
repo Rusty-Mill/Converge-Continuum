@@ -1,11 +1,11 @@
 //! The gateway: event reads, snapshots and fenced publication over an
 //! [`EventPort`], with quotas, gap checks and cached reads while unavailable.
 
-use crate::{Cache, CachePolicy, Class, Follower, Limits, Meter, follow::FollowError};
+use crate::{Cache, CachePolicy, Class, Follower, Jobs, Limits, follow::FollowError, quota::Meter};
 use continuum_coordinator::{Clock, Millis};
 use continuum_ports::{
-    Appended, AuthContext, Event, EventPort, ExpectedVersion, IdempotencyKey, Permission,
-    PortError, Recorded, Stream, Version,
+    Appended, AuthContext, Event, EventPort, ExecutionPort, ExpectedVersion, IdempotencyKey,
+    Permission, PortError, Recorded, Stream, Version,
 };
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -128,10 +128,11 @@ impl<P: EventPort> Gateway<P> {
         self.meter.limits()
     }
 
-    /// The clock and quota this gateway charges, to share with [`crate::Jobs`] so
-    /// one principal has one budget across every tool.
-    pub fn meter(&self) -> Arc<Meter> {
-        Arc::clone(&self.meter)
+    /// Job tools over `port`, charged to this gateway's meter: one principal has
+    /// one read and one write budget across every tool. The only way to build
+    /// [`Jobs`].
+    pub fn jobs(&self, port: Box<dyn ExecutionPort + Send + Sync>) -> Jobs {
+        Jobs::new(port, Arc::clone(&self.meter))
     }
 
     fn charge(&self, auth: &AuthContext, class: Class) -> Result<Millis, GatewayError> {

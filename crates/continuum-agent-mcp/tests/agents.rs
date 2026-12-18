@@ -5,10 +5,8 @@
 mod common;
 
 use common::*;
-use continuum_agent_mcp::{
-    Authenticate, Fixed, Gateway, Http, Jobs, STATUS_PATH, server, stream_uri,
-};
-use continuum_ports::{AuthContext, Permission};
+use continuum_agent_mcp::{Authenticate, Fixed, Gateway, Http, STATUS_PATH, server, stream_uri};
+use continuum_ports::{AuthContext, ExecutionPort, Permission};
 use rusty_http::{HeaderMap, Method, StatusCode};
 use rusty_mcp_server::json::Value;
 use rusty_mcp_server::{Caller, ChangeBroadcaster, HttpConfig, StdioConfig, serve_lines};
@@ -81,7 +79,7 @@ impl Agent {
 
     fn with_jobs(
         gateway: &Arc<Gateway<Faulty>>,
-        jobs: Option<Arc<Jobs>>,
+        jobs: Option<Box<dyn ExecutionPort + Send + Sync>>,
         auth: Arc<dyn Authenticate>,
         changes: &ChangeBroadcaster,
     ) -> Self {
@@ -421,7 +419,7 @@ fn http_serves_status_and_authenticated_mcp_only() {
     let dir = Dir::new("http");
     let (g, changes) = shared(&dir);
     let auth: Arc<dyn Authenticate> = Arc::new(Tokens);
-    let jobs = Arc::new(Jobs::new(Box::new(MemoryJobs::default()), g.meter()));
+    let jobs: Box<dyn ExecutionPort + Send + Sync> = Box::new(MemoryJobs::default());
     let server =
         Arc::new(server(Arc::clone(&g), Some(jobs), Arc::clone(&auth), &changes).expect("server"));
     let http = Http::new(server, HttpConfig::default(), auth);
@@ -474,9 +472,9 @@ fn agents_submit_and_follow_jobs_within_their_grants() {
     let dir = Dir::new("jobs");
     let (g, changes) = shared(&dir);
     let port = MemoryJobs::default();
-    let jobs = Arc::new(Jobs::new(Box::new(port.clone()), g.meter()));
-    let connect =
-        |auth: AuthContext| Agent::with_jobs(&g, Some(Arc::clone(&jobs)), fixed(auth), &changes);
+    let connect = |auth: AuthContext| {
+        Agent::with_jobs(&g, Some(Box::new(port.clone())), fixed(auth), &changes)
+    };
     let mut submitter = connect(auth(
         "submitter",
         &[Permission::SubmitJobs, Permission::ReadJobs],
@@ -542,13 +540,17 @@ fn job_tools_refuse_bad_input_outages_and_absent_ports() {
     let dir = Dir::new("jobs-refusals");
     let (g, changes) = shared(&dir);
     let port = MemoryJobs::default();
-    let jobs = Arc::new(Jobs::new(Box::new(port.clone()), g.meter()));
     let grants = auth(
         "submitter",
         &[Permission::SubmitJobs, Permission::ReadJobs],
         &[MILL],
     );
-    let mut a = Agent::with_jobs(&g, Some(jobs), fixed(grants.clone()), &changes);
+    let mut a = Agent::with_jobs(
+        &g,
+        Some(Box::new(port.clone())),
+        fixed(grants.clone()),
+        &changes,
+    );
     for bad in [
         submit_args("k").replace(REV, "abc"),
         submit_args("k").replace(REV, &"G".repeat(40)),
@@ -594,7 +596,6 @@ fn jobs_and_events_share_one_budget_per_principal() {
         },
     ));
     let changes = ChangeBroadcaster::new();
-    let jobs = Arc::new(Jobs::new(Box::new(MemoryJobs::default()), g.meter()));
     let grants = auth(
         "busy",
         &[
@@ -605,7 +606,12 @@ fn jobs_and_events_share_one_budget_per_principal() {
         ],
         &[MILL],
     );
-    let mut a = Agent::with_jobs(&g, Some(jobs), fixed(grants), &changes);
+    let mut a = Agent::with_jobs(
+        &g,
+        Some(Box::new(MemoryJobs::default())),
+        fixed(grants),
+        &changes,
+    );
     let (_, err) = a.call("jobs_submit", &submit_args("k"));
     assert!(!err);
     let (r, _) = a.call(

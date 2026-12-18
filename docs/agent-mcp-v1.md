@@ -42,12 +42,14 @@ re-read, then decide again at the new head. Nothing is merged or overwritten.
   every live call. The gateway checks each live page against a `Follower` from
   the request cursor, so a port that skips or repeats positions is refused
   (`gap`) and nothing reaches the cache.
-- `Jobs`: `submit` / `job` over a boxed `ExecutionPort`, charged to the same
-  `Meter` (clock and quota) as the gateway (`Gateway::meter`), so a principal
-  has one read budget and one write budget across every tool. Nothing is
-  cached: an unreachable port is always `unavailable`.
-- `server(gateway, jobs, auth, changes)`: the MCP server (job tools only when
-  `jobs` is given); `Http`: the HTTP routes.
+- `Jobs`: `submit` / `job` over a boxed `ExecutionPort`. Built only by
+  `Gateway::jobs(port)`, which binds it to that gateway's clock and quota, so a
+  principal has one read budget and one write budget across every tool; there
+  is no public way to pair job tools with another meter. Nothing is cached: an
+  unreachable port is always `unavailable`.
+- `server(gateway, jobs, auth, changes)`: the MCP server; `jobs` is an optional
+  boxed `ExecutionPort` that the server binds through `gateway.jobs` (job tools
+  only when given); `Http`: the HTTP routes.
 
 ## Rules
 

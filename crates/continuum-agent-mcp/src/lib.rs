@@ -30,6 +30,6 @@ pub use gateway::{Feed, Freshness, Gateway, GatewayError, Snapshot};
 pub use http::{Http, STATUS_PATH};
 pub use jobs::Jobs;
 pub use mcp::{Authenticate, Fixed, server};
-pub use quota::{Class, Limits, Meter, Quota};
+pub use quota::{Class, Limits, Quota};
 pub use uri::{TEMPLATE, parse_uri, stream_uri};
 pub use wire::{DEFAULT_LIMIT, MAX_LIMIT};

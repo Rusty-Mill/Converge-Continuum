@@ -78,7 +78,7 @@ impl Quota {
 }
 
 /// A clock and a [`Quota`] shared by every tool of one server.
-pub struct Meter {
+pub(crate) struct Meter {
     clock: Box<dyn Clock + Send + Sync>,
     quota: Mutex<Quota>,
 }

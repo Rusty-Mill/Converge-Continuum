@@ -2,14 +2,15 @@
 //! quotas as the event tools. The port authorizes every call; nothing is served
 //! from a copy, so an unreachable port is always `unavailable`.
 
-use crate::{Class, GatewayError, Meter};
+use crate::{Class, GatewayError, quota::Meter};
 use continuum_ports::{
     AuthContext, ExecutionPort, IdempotencyKey, Job, JobId, JobSpec, Submission,
 };
 use std::fmt;
 use std::sync::Arc;
 
-/// Jobs through any execution port, for example the worker pool's.
+/// Jobs through any execution port, for example the worker pool's. Built only by
+/// [`crate::Gateway::jobs`], so job and event tools always charge one meter.
 pub struct Jobs {
     port: Box<dyn ExecutionPort + Send + Sync>,
     meter: Arc<Meter>,
@@ -22,9 +23,7 @@ impl fmt::Debug for Jobs {
 }
 
 impl Jobs {
-    /// Serve `port`, charging `meter` (pass [`crate::Gateway::meter`] to share
-    /// one budget per principal with the event tools).
-    pub fn new(port: Box<dyn ExecutionPort + Send + Sync>, meter: Arc<Meter>) -> Self {
+    pub(crate) fn new(port: Box<dyn ExecutionPort + Send + Sync>, meter: Arc<Meter>) -> Self {
         Self { port, meter }
     }
 
