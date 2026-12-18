@@ -4,7 +4,8 @@
 //! outcomes are kept; bodies, messages, logins and URLs are dropped here.
 
 use crate::model::{
-    DecodeError, Event, Kind, Pr, Run, Trigger, object, opt_string, opt_time, string, uint,
+    Attribution, DecodeError, Event, Kind, Pr, Run, Trigger, object, opt_string, opt_time, string,
+    uint,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -99,8 +100,12 @@ pub fn run_links(run: &Value) -> Result<Option<Links>, DecodeError> {
     }))
 }
 
-/// Projects a raw run already linked to cohort pull request `pr`.
-pub fn run(raw: &Value, trigger: Trigger, pr: u64) -> Result<Run, DecodeError> {
+/// Projects a raw run attributed to cohort pull request `pr`.
+pub fn run(
+    raw: &Value,
+    trigger: Trigger,
+    (pr, attribution): (u64, Attribution),
+) -> Result<Run, DecodeError> {
     let o = object(raw)?;
     let attempt = u32::try_from(uint(o, "run_attempt")?).map_err(|_| field("run_attempt"))?;
     Ok(Run {
@@ -108,6 +113,7 @@ pub fn run(raw: &Value, trigger: Trigger, pr: u64) -> Result<Run, DecodeError> {
         workflow_id: uint(o, "workflow_id")?,
         trigger,
         pr,
+        attribution,
         head_sha: string(o, "head_sha")?,
         attempt,
         created_at: opt_time(o, "created_at")?,
@@ -117,42 +123,49 @@ pub fn run(raw: &Value, trigger: Trigger, pr: u64) -> Result<Run, DecodeError> {
     })
 }
 
-/// Why a run was not linked to exactly one cohort pull request.
+/// Why a run was not attributed to exactly one cohort pull request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Unlinked {
-    /// It names a pull request outside the cohort, or none at all.
+    /// It names a pull request outside the cohort, or none that can be found.
     OutsideCohort,
-    /// It names more than one cohort pull request.
+    /// It names, or its head SHA matches, more than one pull request.
     Ambiguous,
 }
 
-/// Links a run to one cohort pull request: the queue branch for merge-group
-/// runs; `pull_requests`, then the head SHA among cohort commits, otherwise.
-/// `by_sha` maps each commit SHA to every cohort PR that lists it.
+/// Attributes a run to one cohort pull request.
+///
+/// A merge-group run goes to the PR its queue branch names, as an anchor only.
+/// Any other run goes by its explicit `pull_requests` list, which must name
+/// exactly one PR, and that PR must be in the cohort. Only a run that names no
+/// PR falls back to its head SHA, which must be a commit of exactly one cohort
+/// PR. `by_sha` maps each commit SHA to every cohort PR that lists it.
 pub fn link(
     links: &Links,
     by_sha: &BTreeMap<&str, Vec<u64>>,
     cohort: &[u64],
-) -> Result<u64, Unlinked> {
+) -> Result<(u64, Attribution), Unlinked> {
     let in_cohort = |n: &u64| cohort.binary_search(n).is_ok();
     if links.trigger == Trigger::MergeGroup {
-        return links
+        let pr = links
             .queue_pr
             .filter(in_cohort)
-            .ok_or(Unlinked::OutsideCohort);
+            .ok_or(Unlinked::OutsideCohort)?;
+        return Ok((pr, Attribution::QueueAnchor));
     }
-    let mut named: Vec<u64> = links.prs.iter().copied().filter(in_cohort).collect();
-    if named.is_empty() {
-        named = by_sha
+    let (mut named, attribution) = if links.prs.is_empty() {
+        let shared = by_sha
             .get(links.head_sha.as_str())
             .cloned()
             .unwrap_or_default();
-    }
+        (shared, Attribution::HeadSha)
+    } else {
+        (links.prs.clone(), Attribution::PullRequestField)
+    };
     named.sort_unstable();
     named.dedup();
     match named.as_slice() {
-        [one] => Ok(*one),
-        [] => Err(Unlinked::OutsideCohort),
+        [one] if in_cohort(one) => Ok((*one, attribution)),
+        [_] | [] => Err(Unlinked::OutsideCohort),
         _ => Err(Unlinked::Ambiguous),
     }
 }

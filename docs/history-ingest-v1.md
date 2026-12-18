@@ -30,13 +30,28 @@ responses. `gh` must be signed in; the tool only runs `gh api -X GET`.
   before the window start up to the cutoff. Runs are fetched with one query per
   trigger and UTC day. A query that reports 1,000 or more results would be
   truncated by the API, so the capture fails instead. It also fails when paging
-  ends before the reported total. A run links to one cohort PR in this order:
-  for a merge-group run, the `pr-N` in its queue branch; otherwise its
-  `pull_requests` field, or else its head SHA among the cohort's timeline
-  commits. A run that names another PR, no PR, or more than one cohort PR is not
-  linked. The manifest counts those runs by reason.
+  ends before the reported total. Each linked run records how it was
+  attributed (`attribution`):
+  - `queue_anchor`: a merge-group run goes to the PR named by `pr-N` in its
+    queue branch. That PR is only the group's anchor. A group can test other PRs
+    too, and the API does not say which ones, so membership is not recorded.
+  - `pull_requests`: a run whose `pull_requests` field names exactly one PR.
+    That PR must be in the cohort. A run that explicitly names an out-of-cohort
+    PR stays unlinked, even if its head SHA is also a cohort commit.
+  - `head_sha`: only a run that names no PR (for example from a fork) falls
+    back to its head SHA. The SHA must be a timeline commit of exactly one
+    cohort PR.
+
+  Runs that can't be attributed this way are not linked. The manifest counts
+  them by reason: `outside_cohort` or `ambiguous`.
 - **Failure is total.** Any failed request, unexpected shape or check aborts the
   capture. Nothing is written.
+- **Offline re-projection.** `reproject <dataset_dir> <raw_dir> <out_dir>`
+  replays a capture from its kept raw responses, using the same request and
+  capture time. It serves only paths the source manifest pins, and only bytes
+  that still match their digests. It fails if it would read a different set of
+  pages. A change to projection or attribution can therefore be applied to a
+  pinned dataset without recapturing it live.
 
 ## Dataset
 
@@ -70,7 +85,8 @@ measures did not happen, or *missing* with a reason. Missing is never zero.
 | `queue_entries`, `queue_ejections` | Queue entries, and removals strictly before the merge instant. A removal at the merge is the merge itself. |
 | `head_rewrites` | `head_ref_force_pushed` events. These are directly observed, but their cause (rebase onto main, rework or both) is not recorded. |
 | `commits_after_review` | Timeline commits whose committer date is after the first submitted review. Rebasing rewrites committer dates, so this counts rebased commits too. |
-| `pr_ci_runs`, `queue_ci_runs`, `failed_queue_runs`, `reruns` | Linked runs by trigger, merge-group runs that concluded `failure`, and the sum of `run_attempt − 1`. |
+| `pr_ci_runs`, `pr_ci_reruns` | `pull_request` runs attributed to the PR, and the sum of their `run_attempt − 1`. |
+| `queue_anchor_runs`, `failed_queue_anchor_runs` | Merge-group runs anchored on the PR, and those that concluded `failure`. These count anchors only. Zero means no group was anchored on this PR. It does not mean the PR was never tested in a group, because groups anchored on other PRs may have included it. |
 | `ci_queue` (per run) | `run_started_at − created_at` at the run level. GitHub often sets both at creation, so this does not measure runner queueing. |
 | `ci_execution` (per run) | `updated_at − run_started_at` for first-attempt runs. It is an upper bound because later updates move `updated_at`. Re-run runs are *missing (later_attempt)*. |
 
@@ -108,8 +124,11 @@ calendar bias.
 ## Pinned dataset `rusty-mill-2026w50`
 
 This dataset covers 208 PRs merged into Rusty Mill `main` from 2026-12-07 to
-2026-12-14 (UTC, cutoff exclusive), with 972 linked runs from 2026-12-04 on. It
-was captured 2026-12-17 from 237 pinned pages. 329 runs belonged to PRs outside
-the cohort and 5 were ambiguous; neither group is linked. The test
+2026-12-14 (UTC, cutoff exclusive), with 966 linked runs from 2026-12-04 on. It
+was captured 2026-12-17 from 237 pinned pages. 335 runs belonged to PRs outside
+the cohort and 5 were ambiguous; neither group is linked. The current records
+were re-projected offline from the same pinned raw pages after the attribution
+rules were tightened in review. Six runs that explicitly named out-of-cohort PRs
+are no longer attributed through a shared commit SHA. The test
 `pinned_fixture_reproduces_its_report` reloads the dataset, checks every digest
 and compares the rendered report with `report.txt`.

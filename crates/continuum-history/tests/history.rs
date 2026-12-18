@@ -1,7 +1,8 @@
 use continuum_history::capture::{self, Error, Fetch, PER_PAGE, Request};
 use continuum_history::dataset::{self, Dataset};
 use continuum_history::metrics::{self, Gap, Measure, Metric};
-use continuum_history::model::{Event, Kind, Pr, Run, Trigger};
+use continuum_history::model::{Attribution, Event, Kind, Pr, Run, Trigger};
+use continuum_history::raw::RawDir;
 use continuum_history::report::{self, summarize};
 use continuum_history::time::{self, DAY, Ts};
 use serde_json::{Value, json};
@@ -133,11 +134,13 @@ fn small_fake() -> Fake {
     f.route(timeline_path(2), timeline_with_commit(merged + 60, "c2"));
     f.route(
         runs_path("pull_request"),
-        json!({"total_count": 4, "workflow_runs": [
+        json!({"total_count": 5, "workflow_runs": [
             raw_run(10, "pull_request", "zz", "feature", &[1]),
             raw_run(11, "pull_request", "c1", "fork", &[]),
             raw_run(12, "pull_request", "zz", "other", &[99]),
             raw_run(13, "pull_request", "zz", "shared", &[1, 2]),
+            // Names only an out-of-cohort PR but shares PR 1's commit: stays unlinked.
+            raw_run(14, "pull_request", "c1", "other", &[99]),
         ]}),
     );
     f.route(
@@ -155,10 +158,19 @@ fn captures_selects_links_and_drops_bodies() {
     let cap = capture::capture(&f, &request()).expect("capture");
     let d = &cap.dataset;
     assert_eq!(d.prs.iter().map(|p| p.number).collect::<Vec<_>>(), [1, 2]);
-    let links: Vec<(u64, u64)> = d.runs.iter().map(|r| (r.id, r.pr)).collect();
-    // Run 11 names no PR (a fork) and links by commit SHA c1 on PR 1's timeline.
-    assert_eq!(links, [(10, 1), (11, 1), (20, 2)]);
-    assert_eq!(d.manifest.unlinked_runs.get("outside_cohort"), Some(&1));
+    let links: Vec<(u64, u64, Attribution)> =
+        d.runs.iter().map(|r| (r.id, r.pr, r.attribution)).collect();
+    // Run 11 names no PR (a fork) and falls back to commit SHA c1 on PR 1's
+    // timeline; run 20 is a merge group anchored on PR 2, nothing more.
+    assert_eq!(
+        links,
+        [
+            (10, 1, Attribution::PullRequestField),
+            (11, 1, Attribution::HeadSha),
+            (20, 2, Attribution::QueueAnchor),
+        ]
+    );
+    assert_eq!(d.manifest.unlinked_runs.get("outside_cohort"), Some(&2));
     assert_eq!(d.manifest.unlinked_runs.get("ambiguous"), Some(&1));
     assert_eq!(d.manifest.pages.len(), f.log.borrow().len());
     assert!(d.manifest.pages.iter().all(|p| p.sha256.len() == 64));
@@ -376,6 +388,10 @@ fn run(id: u64, trigger: Trigger, attempt: u32, conclusion: &str) -> Run {
         workflow_id: 1,
         trigger,
         pr: 7,
+        attribution: match trigger {
+            Trigger::PullRequest => Attribution::PullRequestField,
+            Trigger::MergeGroup => Attribution::QueueAnchor,
+        },
         head_sha: "h".into(),
         attempt,
         created_at: Some(10),
@@ -388,7 +404,7 @@ fn run(id: u64, trigger: Trigger, attempt: u32, conclusion: &str) -> Run {
 #[test]
 fn ci_counts_and_run_timing() {
     let runs = [
-        run(1, Trigger::PullRequest, 1, "success"),
+        run(1, Trigger::PullRequest, 2, "success"),
         run(2, Trigger::MergeGroup, 1, "failure"),
         run(3, Trigger::MergeGroup, 3, "success"),
     ];
@@ -396,9 +412,10 @@ fn ci_counts_and_run_timing() {
     let p = pr_with(vec![ev(50, Kind::Merged)], Some(5), Some(50));
     let ms = metrics::pr(&p, &refs, 0);
     assert_eq!(get(&ms, Metric::PrCiRuns), Measure::Value(1));
-    assert_eq!(get(&ms, Metric::QueueCiRuns), Measure::Value(2));
-    assert_eq!(get(&ms, Metric::FailedQueueRuns), Measure::Value(1));
-    assert_eq!(get(&ms, Metric::Reruns), Measure::Value(2));
+    assert_eq!(get(&ms, Metric::QueueAnchorRuns), Measure::Value(2));
+    assert_eq!(get(&ms, Metric::FailedQueueAnchorRuns), Measure::Value(1));
+    // Only pull_request re-runs count; the anchor run's 2 extra attempts do not.
+    assert_eq!(get(&ms, Metric::PrCiReruns), Measure::Value(1));
     let early = metrics::pr(&p, &refs, 6);
     assert_eq!(
         get(&early, Metric::PrCiRuns),
@@ -406,11 +423,11 @@ fn ci_counts_and_run_timing() {
     );
 
     assert_eq!(
-        get(&metrics::run(&runs[0]), Metric::CiQueue),
+        get(&metrics::run(&runs[1]), Metric::CiQueue),
         Measure::Value(5)
     );
     assert_eq!(
-        get(&metrics::run(&runs[0]), Metric::CiExecution),
+        get(&metrics::run(&runs[1]), Metric::CiExecution),
         Measure::Value(60)
     );
     assert_eq!(
@@ -495,4 +512,33 @@ fn pinned_fixture_reproduces_its_report() {
     let data = Dataset::load(&dir).expect("fixture loads with pinned digests");
     let expected = fs::read_to_string(dir.join("report.txt")).expect("report.txt");
     assert_eq!(report::render(&data), expected.replace("\r\n", "\n"));
+}
+
+#[test]
+fn reprojects_offline_from_kept_raw_responses_only_when_pinned_bytes_match() {
+    let cap = capture::capture(&small_fake(), &request()).expect("capture");
+    let raw = TempDir::new("raw");
+    fs::create_dir_all(&raw.0).expect("raw dir");
+    for (_, bytes) in &cap.raw {
+        fs::write(
+            raw.0.join(format!("{}.json", dataset::sha256(bytes))),
+            bytes,
+        )
+        .expect("keep");
+    }
+    let pages = &cap.dataset.manifest.pages;
+    let again = capture::capture(&RawDir::new(raw.0.clone(), pages), &request()).expect("offline");
+    assert_eq!(again.dataset, cap.dataset);
+
+    let first = &pages[0];
+    fs::write(raw.0.join(format!("{}.json", first.sha256)), b"[]").expect("tamper");
+    let err = capture::capture(&RawDir::new(raw.0.clone(), pages), &request())
+        .err()
+        .expect("refused");
+    assert!(matches!(err, Error::Fetch { .. }), "{err}");
+    assert!(
+        RawDir::new(raw.0.clone(), pages)
+            .get("repos/o/r/unpinned")
+            .is_err()
+    );
 }

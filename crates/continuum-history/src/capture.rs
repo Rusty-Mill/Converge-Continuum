@@ -308,8 +308,8 @@ fn link_runs(
         })?;
         let Some(links) = links else { continue };
         match github::link(&links, &by_sha, &cohort) {
-            Ok(pr) => runs.push(
-                github::run(value, links.trigger, pr)
+            Ok(attributed) => runs.push(
+                github::run(value, links.trigger, attributed)
                     .map_err(|source| Error::Decode { path, source })?,
             ),
             Err(why) => {

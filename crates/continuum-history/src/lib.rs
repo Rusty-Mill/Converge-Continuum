@@ -15,5 +15,6 @@ pub mod gh;
 pub mod github;
 pub mod metrics;
 pub mod model;
+pub mod raw;
 pub mod report;
 pub mod time;

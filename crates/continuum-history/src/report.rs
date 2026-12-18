@@ -118,12 +118,12 @@ pub fn render(data: &Dataset) -> String {
     }
     let _ = writeln!(
         out,
-        "\nmetric                 unit  n    n/a  missing                p50       p90       min       max"
+        "\nmetric                   unit  n    n/a  missing                p50       p90       min       max"
     );
     for s in summaries(data) {
         let _ = writeln!(
             out,
-            "{:<22} {:<5} {:<4} {:<4} {:<22} {:<9} {:<9} {:<9} {}",
+            "{:<24} {:<5} {:<4} {:<4} {:<22} {:<9} {:<9} {:<9} {}",
             s.metric.name(),
             unit(s.metric.unit()),
             s.n,

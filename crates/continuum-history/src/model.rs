@@ -97,14 +97,47 @@ impl Trigger {
     }
 }
 
+/// What evidence ties a run to its PR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Attribution {
+    /// The run's `pull_requests` field names exactly this cohort PR.
+    PullRequestField,
+    /// The run names no PR; its head SHA is a commit on this PR's timeline only.
+    HeadSha,
+    /// A merge-group run whose queue branch `pr-N` names this PR. N anchors the
+    /// group; other PRs the group contained are not recorded.
+    QueueAnchor,
+}
+
+impl Attribution {
+    pub fn name(self) -> &'static str {
+        match self {
+            Attribution::PullRequestField => "pull_requests",
+            Attribution::HeadSha => "head_sha",
+            Attribution::QueueAnchor => "queue_anchor",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Attribution> {
+        [
+            Attribution::PullRequestField,
+            Attribution::HeadSha,
+            Attribution::QueueAnchor,
+        ]
+        .into_iter()
+        .find(|a| a.name() == name)
+    }
+}
+
 /// A GitHub Actions workflow run as the API reported its latest attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub id: u64,
     pub workflow_id: u64,
     pub trigger: Trigger,
-    /// The cohort pull request this run validated.
+    /// The cohort pull request the run is attributed to, by `attribution`.
     pub pr: u64,
+    pub attribution: Attribution,
     pub head_sha: String,
     /// Latest attempt number; earlier attempts' timings are not in the record.
     pub attempt: u32,
@@ -178,6 +211,7 @@ impl Run {
             "workflow_id": self.workflow_id,
             "trigger": self.trigger.name(),
             "pr": self.pr,
+            "attribution": self.attribution.name(),
             "head_sha": self.head_sha,
             "attempt": self.attempt,
             "created_at": self.created_at.map(time::format),
@@ -197,6 +231,8 @@ impl Run {
             workflow_id: uint(o, "workflow_id")?,
             trigger,
             pr: uint(o, "pr")?,
+            attribution: Attribution::from_name(&string(o, "attribution")?)
+                .ok_or_else(|| err("attribution"))?,
             head_sha: string(o, "head_sha")?,
             attempt,
             created_at: opt_time(o, "created_at")?,

@@ -66,9 +66,9 @@ pub enum Metric {
     HeadRewrites,
     CommitsAfterReview,
     PrCiRuns,
-    QueueCiRuns,
-    FailedQueueRuns,
-    Reruns,
+    QueueAnchorRuns,
+    FailedQueueAnchorRuns,
+    PrCiReruns,
     CiQueue,
     CiExecution,
 }
@@ -86,9 +86,9 @@ impl Metric {
             Metric::HeadRewrites => "head_rewrites",
             Metric::CommitsAfterReview => "commits_after_review",
             Metric::PrCiRuns => "pr_ci_runs",
-            Metric::QueueCiRuns => "queue_ci_runs",
-            Metric::FailedQueueRuns => "failed_queue_runs",
-            Metric::Reruns => "reruns",
+            Metric::QueueAnchorRuns => "queue_anchor_runs",
+            Metric::FailedQueueAnchorRuns => "failed_queue_anchor_runs",
+            Metric::PrCiReruns => "pr_ci_reruns",
             Metric::CiQueue => "ci_queue",
             Metric::CiExecution => "ci_execution",
         }
@@ -108,7 +108,9 @@ impl Metric {
     }
 }
 
-/// Metrics of one merged PR. `runs` are the runs linked to it; `run_window_start`
+/// Metrics of one merged PR. Merge-group counts are by queue anchor only: a
+/// group anchored on another PR may also have tested this one, so zero means
+/// "no group named this PR", not "never tested in the queue". `runs` are the runs linked to it; `run_window_start`
 /// is the earliest run creation time the capture covered.
 pub fn pr(pr: &Pr, runs: &[&Run], run_window_start: Ts) -> Vec<(Metric, Measure)> {
     let timeline = if pr.events.iter().any(|e| e.kind == Kind::Merged) {
@@ -161,13 +163,22 @@ pub fn pr(pr: &Pr, runs: &[&Run], run_window_start: Ts) -> Vec<(Metric, Measure)
             count_runs(ci, |r| r.trigger == Trigger::PullRequest),
         ),
         (
-            Metric::QueueCiRuns,
+            Metric::QueueAnchorRuns,
             count_runs(ci, |r| r.trigger == Trigger::MergeGroup),
         ),
-        (Metric::FailedQueueRuns, count_runs(ci, failed_queue_run)),
         (
-            Metric::Reruns,
-            sum_runs(ci, |r| i64::from(r.attempt.saturating_sub(1))),
+            Metric::FailedQueueAnchorRuns,
+            count_runs(ci, failed_anchor_run),
+        ),
+        (
+            Metric::PrCiReruns,
+            sum_runs(ci, |r| {
+                if r.trigger == Trigger::PullRequest {
+                    i64::from(r.attempt.saturating_sub(1))
+                } else {
+                    0
+                }
+            }),
         ),
     ]
 }
@@ -185,7 +196,7 @@ pub fn run(run: &Run) -> Vec<(Metric, Measure)> {
     ]
 }
 
-fn failed_queue_run(r: &Run) -> bool {
+fn failed_anchor_run(r: &Run) -> bool {
     r.trigger == Trigger::MergeGroup && r.conclusion.as_deref() == Some("failure")
 }
 

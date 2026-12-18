@@ -171,9 +171,7 @@ impl Dataset {
 
     /// Reads a dataset directory, refusing any record file the manifest does not pin.
     pub fn load(dir: &Path) -> Result<Self, Error> {
-        let path = dir.join(MANIFEST);
-        let manifest = Manifest::from_json(&parse(&read(&path)?, &path)?)
-            .map_err(|source| Error::Decode { path, source })?;
+        let manifest = Manifest::load(dir)?;
         let prs = records(dir, PRS, &manifest, Pr::from_json)?;
         let runs = records(dir, RUNS, &manifest, Run::from_json)?;
         Dataset::new(manifest, prs, runs)
@@ -210,6 +208,13 @@ fn records<T>(
 }
 
 impl Manifest {
+    /// Reads only `manifest.json` from a dataset directory.
+    pub fn load(dir: &Path) -> Result<Manifest, Error> {
+        let path = dir.join(MANIFEST);
+        Manifest::from_json(&parse(&read(&path)?, &path)?)
+            .map_err(|source| Error::Decode { path, source })
+    }
+
     fn to_json(&self) -> Value {
         let pages: Vec<Value> = self
             .pages
