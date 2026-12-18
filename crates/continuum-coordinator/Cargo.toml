@@ -1,0 +1,9 @@
+[package]
+name = "continuum-coordinator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-journal = { path = "../continuum-journal" }
+sha2 = "0.10.9"
