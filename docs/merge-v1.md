@@ -30,14 +30,24 @@ fields are refused, not guessed. Pending (unsubmitted) reviews are dropped.
 ## The gate
 
 `assess(rules, target, observation)` is pure. `Rules` name at least one required
-check (checks on the exact head are mandatory) and a minimum of approvals. The
+check (checks on the exact head are mandatory), each bound to the one producer
+trusted to report it (`RequiredCheck { name, app }`, the GitHub App id), and a
+minimum of approvals. The
 candidate is ready only if all of these hold; otherwise every failing reason is
 returned as a `Hold`:
 
 - the pull request is open, not a draft, and targets `target.branch`;
 - its head is exactly `target.candidate` (`StaleHead` otherwise);
 - the remote branch still holds `target.expected_base` (`BaseMoved`);
-- the latest run (highest id) of each required check on the candidate succeeded;
+- the provider reports its own merge rules satisfied (`Protected` otherwise):
+  GitHub's `mergeable_state` is `clean`, `unstable` or `has_hooks`. That state is
+  GitHub's evaluation of branch protection and rulesets (required reviews,
+  code owners, required checks); `blocked`, `behind`, `dirty`, `draft`,
+  `unknown` or a missing value all hold;
+- no two records share an id with different contents (`Contradictory`), so the
+  order evidence is read in can never decide;
+- the latest run (highest id) of each required check, from its trusted producer,
+  on the candidate succeeded;
   pending, failed, cancelled, neutral and skipped all hold, and runs on other
   commits never count;
 - no reviewer's latest decisive review requests changes (comments do not change
@@ -57,7 +67,10 @@ returned as a `Hold`:
    preparing holds with nothing sent and the operation left `Prepared`. Then
    `Promotions::promote` re-checks the grant and sends the compare-and-swap.
    If the remote already holds the candidate, the gate is skipped and the
-   protocol confirms without sending.
+   protocol runs over a confirm-only remote whose compare-and-swap is always
+   `NotSent`: it confirms if the candidate is still there, and if the branch
+   went back to the base before the protocol's own read, it records `Failed`
+   with nothing sent. A write is never reachable without a passing gate.
 3. Ambiguous outcomes are the promotion protocol's: `OutcomeUnknown` until
    `Promotions::reconcile` (or `recover` after a restart) reads the remote.
    The provider's own view never settles an outcome.
@@ -95,7 +108,9 @@ validated candidate, a real authority grant) with a scripted provider:
 | Failed checks | failed, missing on the head, re-run pending at promote |
 | Ambiguous provider outcome | provider unreadable records nothing; lost update reply stays unmerged until reconcile confirms one update |
 
-Also: a head already on the branch confirms without sending; a provider claiming
+Also: a head already on the branch confirms without sending, and one reverted
+before the protocol's read is refused unsent; unsatisfied provider protection
+holds; a provider claiming
 "merged" moves nothing; adapters for another repository are refused; one link
 per operation. Unit tests cover the gate rules, the GitHub decoding and
 pagination, and the link codec.
@@ -105,8 +120,11 @@ pagination, and the link codec.
 - `GitHub` is tested against canned responses, not the live API.
 - Only check runs are read; legacy commit statuses are not. A required check
   reported only as a status reads as missing (fails closed).
-- Branch protection settings on the provider are not read; `Rules` is the
-  caller's statement of what is required.
+- Provider protections are enforced through GitHub's own `mergeable_state`,
+  read fresh at both gates, not by reading the protection settings (that needs
+  admin access). Between that read and the push the rules could change; the push
+  identity should therefore be one that cannot bypass branch protection, so the
+  server re-enforces them at the update. Converge cannot verify that property.
 - The `Fetch` port and `GhCli` duplicate `continuum-history`'s (about 20 lines);
   sharing them needs a home both crates can depend on.
 - No Level 3: every promotion still needs a manual grant (#988).

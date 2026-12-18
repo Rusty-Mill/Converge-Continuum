@@ -3,10 +3,11 @@
 
 use continuum_authority::Target;
 use continuum_kernel::GitObjectId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{
-    Approved, CheckRun, CheckState, Hold, Login, Pull, PullState, Review, ReviewState, Rules,
+    Approved, CheckRun, CheckState, Hold, Login, Protection, Pull, PullState, Review, ReviewState,
+    Rules,
 };
 
 /// Everything the gate looks at, read fresh for one decision.
@@ -29,6 +30,7 @@ pub struct Observation {
 /// approved the candidate itself. An approval of an earlier head does not count.
 pub fn assess(rules: &Rules, target: &Target, seen: &Observation) -> Result<Approved, Vec<Hold>> {
     let mut holds = pull_holds(target, &seen.pull);
+    holds.extend(contradictions(&seen.checks, &seen.reviews));
     if seen.branch_head.as_ref() != Some(&target.expected_base) {
         holds.push(Hold::BaseMoved(seen.branch_head.clone()));
     }
@@ -69,6 +71,31 @@ fn pull_holds(target: &Target, pull: &Pull) -> Vec<Hold> {
     if pull.head != target.candidate {
         holds.push(Hold::StaleHead(pull.head.clone()));
     }
+    if let Protection::Unsatisfied(state) = &pull.protection {
+        holds.push(Hold::Protected(state.clone()));
+    }
+    holds
+}
+
+/// Records that share an id but differ: the evidence contradicts itself, so
+/// no order of reading it may decide.
+fn contradictions(checks: &[CheckRun], reviews: &[Review]) -> Vec<Hold> {
+    fn clashes<T: PartialEq>(items: &[T], id: fn(&T) -> u64, what: &str) -> Vec<Hold> {
+        let mut seen: BTreeMap<u64, &T> = BTreeMap::new();
+        let mut out = BTreeSet::new();
+        for item in items {
+            if let Some(prev) = seen.insert(id(item), item)
+                && prev != item
+            {
+                out.insert(id(item));
+            }
+        }
+        out.into_iter()
+            .map(|i| Hold::Contradictory(format!("{what} {i}")))
+            .collect()
+    }
+    let mut holds = clashes(checks, |c| c.id, "check");
+    holds.extend(clashes(reviews, |r| r.id, "review"));
     holds
 }
 
@@ -76,10 +103,11 @@ fn check_holds(rules: &Rules, candidate: &GitObjectId, runs: &[CheckRun]) -> Vec
     rules
         .required_checks()
         .iter()
-        .filter_map(|name| {
+        .filter_map(|required| {
+            let name = &required.name;
             let latest = runs
                 .iter()
-                .filter(|r| &r.name == name && &r.head == candidate)
+                .filter(|r| &r.name == name && r.app == required.app && &r.head == candidate)
                 .max_by_key(|r| r.id);
             match latest.map(|r| &r.state) {
                 None => Some(Hold::CheckMissing(name.clone())),
@@ -125,7 +153,9 @@ fn independent_approvals(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::PullNumber;
+    use crate::model::{PullNumber, RequiredCheck};
+
+    const ACTIONS: u64 = 15368;
     use continuum_authority::Branch;
     use continuum_ports::{GroupDefinition, RepositoryId, TransactionId, Version};
     use std::num::NonZeroU8;
@@ -153,13 +183,21 @@ mod tests {
     }
 
     fn rules() -> Rules {
-        Rules::new(["ci".to_owned()].into(), NonZeroU8::MIN).expect("rules")
+        Rules::new([required("ci")].into(), NonZeroU8::MIN).expect("rules")
+    }
+
+    fn required(name: &str) -> RequiredCheck {
+        RequiredCheck {
+            name: name.into(),
+            app: ACTIONS,
+        }
     }
 
     fn run(id: u64, head: u8, state: CheckState) -> CheckRun {
         CheckRun {
             id,
             name: "ci".into(),
+            app: ACTIONS,
             head: oid(head),
             state,
         }
@@ -183,6 +221,7 @@ mod tests {
                 author: login("bot"),
                 base_branch: "main".into(),
                 head: oid(2),
+                protection: Protection::Satisfied,
             },
             checks: vec![run(1, 2, CheckState::Succeeded)],
             reviews: vec![review(1, "alice", 2, ReviewState::Approved)],
@@ -203,7 +242,7 @@ mod tests {
     #[test]
     fn rules_need_a_named_check() {
         assert!(Rules::new(Default::default(), NonZeroU8::MIN).is_none());
-        assert!(Rules::new([" ".to_owned()].into(), NonZeroU8::MIN).is_none());
+        assert!(Rules::new([required(" ")].into(), NonZeroU8::MIN).is_none());
     }
 
     #[test]
@@ -288,6 +327,49 @@ mod tests {
             review(2, "alice", 2, ReviewState::Dismissed),
         ];
         assert_eq!(holds(&seen), vec![Hold::Approvals { have: 0, need: 1 }]);
+    }
+
+    #[test]
+    fn only_the_trusted_producer_reports_a_required_check() {
+        let mut seen = ready();
+        let mut impostor = run(2, 2, CheckState::Succeeded);
+        impostor.app = 999;
+        seen.checks = vec![run(1, 2, CheckState::Concluded("failure".into())), impostor];
+        assert!(matches!(&holds(&seen)[..], [Hold::CheckFailed { .. }]));
+        seen.checks.remove(0);
+        assert_eq!(holds(&seen), vec![Hold::CheckMissing("ci".into())]);
+    }
+
+    #[test]
+    fn contradictory_records_hold_whatever_their_order() {
+        let mut seen = ready();
+        let failed = run(1, 2, CheckState::Concluded("failure".into()));
+        for checks in [
+            vec![failed.clone(), run(1, 2, CheckState::Succeeded)],
+            vec![run(1, 2, CheckState::Succeeded), failed.clone()],
+        ] {
+            seen.checks = checks;
+            assert!(
+                holds(&seen).contains(&Hold::Contradictory("check 1".into())),
+                "{:?}",
+                seen.checks
+            );
+        }
+        let mut seen = ready();
+        seen.reviews
+            .push(review(1, "alice", 2, ReviewState::ChangesRequested));
+        assert!(holds(&seen).contains(&Hold::Contradictory("review 1".into())));
+        // An identical duplicate (a repeated page) is not a contradiction.
+        let mut seen = ready();
+        seen.checks.push(seen.checks[0].clone());
+        assert!(assess(&rules(), &target(), &seen).is_ok());
+    }
+
+    #[test]
+    fn unsatisfied_provider_protection_holds() {
+        let mut seen = ready();
+        seen.pull.protection = Protection::Unsatisfied("blocked".into());
+        assert_eq!(holds(&seen), vec![Hold::Protected("blocked".into())]);
     }
 
     #[test]

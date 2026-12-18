@@ -9,8 +9,12 @@ use common::*;
 use continuum_coordinator::JobId;
 use continuum_merge::{
     CheckRun, CheckState, Hold, Hosting, HostingError, Landing, Ledger, Login, MergeError, Merges,
-    Prepared, Provider, Pull, PullNumber, PullState, Review, ReviewState, Rules, review_evidence,
+    Prepared, Protection, Provider, Pull, PullNumber, PullState, RequiredCheck, Review,
+    ReviewState, Rules, review_evidence,
 };
+
+/// GitHub Actions' App id: the trusted producer of `ci`.
+const ACTIONS: u64 = 15368;
 
 const JOB: JobId = JobId([5; 32]);
 const PR: PullNumber = PullNumber(7);
@@ -36,6 +40,7 @@ impl Forge {
                 author: login("bot"),
                 base_branch: "main".into(),
                 head: head.clone(),
+                protection: Protection::Satisfied,
             },
             checks: vec![run(1, head, CheckState::Succeeded)],
             reviews: vec![review(1, "alice", head, ReviewState::Approved)],
@@ -82,6 +87,7 @@ fn run(id: u64, head: &GitObjectId, state: CheckState) -> CheckRun {
     CheckRun {
         id,
         name: "ci".into(),
+        app: ACTIONS,
         head: head.clone(),
         state,
     }
@@ -97,7 +103,11 @@ fn review(id: u64, who: &str, commit: &GitObjectId, state: ReviewState) -> Revie
 }
 
 fn merges() -> Merges {
-    Merges::new(Rules::new(["ci".to_owned()].into(), NonZeroU8::MIN).expect("rules"))
+    let ci = RequiredCheck {
+        name: "ci".into(),
+        app: ACTIONS,
+    };
+    Merges::new(Rules::new([ci].into(), NonZeroU8::MIN).expect("rules"))
 }
 
 /// Gate and prepare `candidate` for PR #7 under a fresh grant to `bot`.
@@ -388,6 +398,68 @@ fn a_head_already_on_the_branch_confirms_without_sending() {
         Phase::Confirmed
     );
     assert_eq!(remote.sent, 0);
+}
+
+/// A remote whose branch is moved by someone else just before each queued read.
+struct Moving {
+    inner: Scripted,
+    before_reads: VecDeque<Option<GitObjectId>>,
+}
+
+impl Remote for Moving {
+    fn repository(&self) -> &RepositoryId {
+        self.inner.repository()
+    }
+    fn read(&mut self, branch: &Branch) -> Result<Option<GitObjectId>, RemoteError> {
+        if let Some(value) = self.before_reads.pop_front() {
+            self.inner.value = value;
+        }
+        self.inner.read(branch)
+    }
+    fn compare_and_swap(
+        &mut self,
+        branch: &Branch,
+        expected: &GitObjectId,
+        new: &GitObjectId,
+    ) -> Cas {
+        self.inner.compare_and_swap(branch, expected, new)
+    }
+}
+
+#[test]
+fn a_landed_head_reverted_before_promoting_is_never_resent() {
+    let mut f = Fixture::new();
+    let candidate = f.candidate("c1");
+    let mut forge = Forge::ready(&candidate);
+    let mut scripted = Scripted::at(&f.base);
+    let prepared = land(&mut f, &mut forge, &mut scripted, &candidate).expect("prepare");
+    // The gate sees the head already landed (and the pull request closed,
+    // its approval gone), then the branch goes back to the base before the
+    // promotion's own read: nothing may be sent without a passing gate.
+    forge.pull.state = PullState::Closed;
+    forge.reviews.clear();
+    let mut remote = Moving {
+        inner: scripted,
+        before_reads: [Some(candidate.clone()), Some(f.base.clone())].into(),
+    };
+    let phase = push(&mut f, &mut forge, &mut remote, &prepared).expect("promote");
+    assert!(matches!(phase, Phase::Failed { .. }), "{phase:?}");
+    assert_eq!(remote.inner.sent, 0);
+    assert_eq!(remote.inner.value, Some(f.base.clone()));
+}
+
+#[test]
+fn unsatisfied_hosting_protection_holds() {
+    let mut f = Fixture::new();
+    let candidate = f.candidate("c1");
+    let mut forge = Forge::ready(&candidate);
+    forge.pull.protection = Protection::Unsatisfied("blocked".into());
+    let mut remote = Scripted::at(&f.base);
+    assert_eq!(
+        held(land(&mut f, &mut forge, &mut remote, &candidate)),
+        vec![Hold::Protected("blocked".into())]
+    );
+    nothing_recorded(&f);
 }
 
 #[test]

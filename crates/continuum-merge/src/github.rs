@@ -10,7 +10,9 @@ use serde_json::Value;
 use std::process::Command;
 
 use crate::hosting::{Hosting, HostingError};
-use crate::model::{CheckRun, CheckState, Login, Pull, PullNumber, PullState, Review, ReviewState};
+use crate::model::{
+    CheckRun, CheckState, Login, Protection, Pull, PullNumber, PullState, Review, ReviewState,
+};
 
 const PER_PAGE: usize = 100;
 /// Pages read before a list is refused as unbounded.
@@ -165,7 +167,20 @@ fn decode_pull(v: &Value) -> Option<Pull> {
         author: Login::new(text(v, "/user/login")?)?,
         base_branch: text(v, "/base/ref")?.to_owned(),
         head: oid(text(v, "/head/sha")?)?,
+        protection: protection(v.get("mergeable_state")?),
     })
+}
+
+/// GitHub's own evaluation of branch protection and rulesets for the pull
+/// request. `clean`, `unstable` (only non-required checks failing) and
+/// `has_hooks` mean its merge requirements are met; anything else, including
+/// a state not computed yet (`unknown`, null), fails closed.
+fn protection(state: &Value) -> Protection {
+    match state.as_str() {
+        Some("clean" | "unstable" | "has_hooks") => Protection::Satisfied,
+        Some(other) => Protection::Unsatisfied(other.to_owned()),
+        None => Protection::Unsatisfied("unknown".into()),
+    }
 }
 
 fn decode_check(v: &Value) -> Option<CheckRun> {
@@ -178,6 +193,7 @@ fn decode_check(v: &Value) -> Option<CheckRun> {
     Some(CheckRun {
         id: v.get("id")?.as_u64()?,
         name: text(v, "/name")?.to_owned(),
+        app: v.pointer("/app/id")?.as_u64()?,
         head: oid(text(v, "/head_sha")?)?,
         state,
     })
@@ -235,7 +251,8 @@ mod tests {
 
     fn pull_json(state: &str, merged: bool) -> Value {
         json!({"number": 7, "state": state, "merged": merged, "draft": false,
-               "user": {"login": "Bot"}, "base": {"ref": "main"}, "head": {"sha": HEAD}})
+               "user": {"login": "Bot"}, "base": {"ref": "main"}, "head": {"sha": HEAD},
+               "mergeable_state": "clean"})
     }
 
     #[test]
@@ -254,6 +271,16 @@ mod tests {
         assert_eq!(pull.state, PullState::Open);
         assert_eq!(pull.author.as_str(), "bot");
         assert_eq!(continuum_git::hex(&pull.head), HEAD);
+        assert_eq!(pull.protection, Protection::Satisfied);
+        for (state, want) in [
+            (json!("blocked"), Protection::Unsatisfied("blocked".into())),
+            (json!(null), Protection::Unsatisfied("unknown".into())),
+        ] {
+            let mut v = pull_json("open", false);
+            v["mergeable_state"] = state;
+            let mut gh = github(&[("repos/o/r/pulls/7", v)]);
+            assert_eq!(gh.pull(PullNumber(7)).expect("pull").protection, want);
+        }
 
         let mut gh = github(&[("repos/o/r/pulls/7", pull_json("closed", true))]);
         assert_eq!(
@@ -268,7 +295,7 @@ mod tests {
     fn pages_check_runs_until_a_short_page() {
         let run = |id: u64| {
             json!({"id": id, "name": "ci", "head_sha": HEAD, "status": "completed",
-                   "conclusion": "success"})
+                   "conclusion": "success", "app": {"id": 15368}})
         };
         let path = format!("repos/o/r/commits/{HEAD}/check-runs");
         let full: Vec<Value> = (0..100).map(run).collect();
@@ -280,12 +307,13 @@ mod tests {
                 &p2,
                 json!({"total_count": 101, "check_runs": [
                     {"id": 500, "name": "lint", "head_sha": HEAD, "status": "in_progress",
-                     "conclusion": null}]}),
+                     "conclusion": null, "app": {"id": 15368}}]}),
             ),
         ]);
         let runs = gh.checks(&oid(HEAD).expect("oid")).expect("checks");
         assert_eq!(runs.len(), 101);
         assert_eq!(runs[100].state, CheckState::Pending);
+        assert_eq!(runs[0].app, 15368);
         assert_eq!(gh.fetch.asked.borrow().len(), 2);
     }
 

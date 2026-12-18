@@ -47,6 +47,17 @@ pub struct Pull {
     pub base_branch: String,
     /// The exact head commit (`head.sha`).
     pub head: GitObjectId,
+    /// Whether the provider's own merge rules (branch protection, rulesets,
+    /// code owners) are satisfied for this head.
+    pub protection: Protection,
+}
+
+/// The provider's verdict on its own merge rules for the pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Protection {
+    Satisfied,
+    /// Not satisfied, or not yet computed; the provider's state is kept.
+    Unsatisfied(String),
 }
 
 /// One check run's state. Only `Succeeded` passes; anything else that
@@ -64,6 +75,8 @@ pub enum CheckState {
 pub struct CheckRun {
     pub id: u64,
     pub name: String,
+    /// The integration that produced it (GitHub App id).
+    pub app: u64,
     pub head: GitObjectId,
     pub state: CheckState,
 }
@@ -86,24 +99,32 @@ pub struct Review {
     pub state: ReviewState,
 }
 
+/// A required check: its name and the only integration trusted to report it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequiredCheck {
+    pub name: String,
+    /// GitHub App id of the producer, e.g. GitHub Actions.
+    pub app: u64,
+}
+
 /// What a pull request needs before Converge will promote its head.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rules {
-    required_checks: BTreeSet<String>,
+    required_checks: BTreeSet<RequiredCheck>,
     min_approvals: NonZeroU8,
 }
 
 impl Rules {
     /// At least one required check: checks on the exact head are mandatory.
-    pub fn new(required_checks: BTreeSet<String>, min_approvals: NonZeroU8) -> Option<Self> {
-        let blank = required_checks.iter().any(|c| c.trim().is_empty());
+    pub fn new(required_checks: BTreeSet<RequiredCheck>, min_approvals: NonZeroU8) -> Option<Self> {
+        let blank = required_checks.iter().any(|c| c.name.trim().is_empty());
         (!required_checks.is_empty() && !blank).then_some(Self {
             required_checks,
             min_approvals,
         })
     }
 
-    pub fn required_checks(&self) -> &BTreeSet<String> {
+    pub fn required_checks(&self) -> &BTreeSet<RequiredCheck> {
         &self.required_checks
     }
 
@@ -124,7 +145,11 @@ pub enum Hold {
     StaleHead(GitObjectId),
     /// The authoritative branch no longer holds the expected base.
     BaseMoved(Option<GitObjectId>),
-    /// No run of this required check on the exact head.
+    /// The provider reports its own merge rules unsatisfied (its state).
+    Protected(String),
+    /// Two records with one id disagree (`check <id>` or `review <id>`).
+    Contradictory(String),
+    /// No run of this required check, by its producer, on the exact head.
     CheckMissing(String),
     CheckPending(String),
     CheckFailed {

@@ -22,8 +22,8 @@ pub use github::{Fetch, GhCli, GitHub};
 pub use hosting::{Hosting, HostingError};
 pub use merge::{Landing, Ledger, Merges, Prepared, Provider, Trace};
 pub use model::{
-    Approved, CheckRun, CheckState, Hold, Login, Pull, PullNumber, PullState, Review, ReviewState,
-    Rules,
+    Approved, CheckRun, CheckState, Hold, Login, Protection, Pull, PullNumber, PullState,
+    RequiredCheck, Review, ReviewState, Rules,
 };
 
 use continuum_journal::JournalError;

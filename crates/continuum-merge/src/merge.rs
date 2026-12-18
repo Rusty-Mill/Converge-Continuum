@@ -3,7 +3,7 @@
 //! verified conditional promotion protocol, and link the coordinator job to
 //! the operation so the merged commit can be traced back to it.
 
-use continuum_authority::{Authority, GrantId, Permit, Target};
+use continuum_authority::{Authority, Branch, GrantId, Permit, Target};
 use continuum_coordinator::JobId;
 use continuum_git::ObjectReader;
 use continuum_journal::{
@@ -11,7 +11,7 @@ use continuum_journal::{
 };
 use continuum_kernel::GitObjectId;
 use continuum_ports::AuthContext;
-use continuum_promotion::{OperationId, Phase, Preparation, Promotions, Remote};
+use continuum_promotion::{Cas, OperationId, Phase, Preparation, Promotions, Remote, RemoteError};
 use continuum_validation::{Artifacts, Evidence, Inputs};
 
 use crate::{
@@ -153,8 +153,10 @@ impl Merges {
     /// Re-run the gate on fresh reads, then promote. A hold sends nothing and
     /// leaves the operation as it was: wait for checks or reviews, or cancel.
     ///
-    /// If the remote already holds the candidate the gate is skipped: the
-    /// promotion protocol confirms without sending, so nothing can be forced.
+    /// If the remote already holds the candidate the gate is skipped, and the
+    /// promotion runs over a [`ConfirmOnly`] remote that can never send: it
+    /// confirms if the candidate is still there, and if the branch went back
+    /// to the base in between, the update is refused (`Failed`) unsent.
     pub fn promote(
         &self,
         ledger: &mut Ledger<'_>,
@@ -166,15 +168,22 @@ impl Merges {
         let link = read_link(ledger.journal, operation)?.ok_or(MergeError::Unlinked)?;
         let target = &permit.request().target;
         let seen = Self::observe(provider, target, link.pull)?;
-        if seen.branch_head.as_ref() != Some(&target.candidate) {
+        let landed = seen.branch_head.as_ref() == Some(&target.candidate);
+        if !landed {
             assess(&self.rules, target, &seen).map_err(MergeError::Held)?;
         }
+        let mut confirm_only = ConfirmOnly(&mut *provider.remote);
+        let remote: &mut dyn Remote = if landed {
+            &mut confirm_only
+        } else {
+            confirm_only.0
+        };
         Ok(ledger.promotions.promote(
             ledger.journal,
             ledger.authority,
             auth,
             permit,
-            provider.remote,
+            remote,
             operation,
         )?)
     }
@@ -201,6 +210,22 @@ impl Merges {
             phase: op.phase.clone(),
             merged,
         }))
+    }
+}
+
+/// A remote that reads but never updates: the gate did not run, so nothing
+/// may be sent.
+struct ConfirmOnly<'a>(&'a mut dyn Remote);
+
+impl Remote for ConfirmOnly<'_> {
+    fn repository(&self) -> &continuum_ports::RepositoryId {
+        self.0.repository()
+    }
+    fn read(&mut self, branch: &Branch) -> Result<Option<GitObjectId>, RemoteError> {
+        self.0.read(branch)
+    }
+    fn compare_and_swap(&mut self, _: &Branch, _: &GitObjectId, _: &GitObjectId) -> Cas {
+        Cas::NotSent("confirm only: the merge gate did not pass".into())
     }
 }
 
