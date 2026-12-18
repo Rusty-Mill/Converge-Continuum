@@ -291,6 +291,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-worker"
+version = "0.1.0"
+dependencies = [
+ "continuum-application",
+ "continuum-closure",
+ "continuum-coordinator",
+ "continuum-git",
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "continuum-validation",
+ "continuum-worktree",
+]
+
+[[package]]
 name = "continuum-worktree"
 version = "0.1.0"
 dependencies = [
