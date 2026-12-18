@@ -16,7 +16,7 @@ pub use continuum_git::GitCli;
 pub use continuum_journal::{
     Command, CommandKey, EventKind, ExpectedVersion, Journal, NewEvent, StreamId,
 };
-pub use continuum_kernel::GitObjectId;
+pub use continuum_kernel::{GitObjectId, PublishedChange};
 pub use continuum_ports::{
     AuthContext, EvidenceRef, GroupDefinition, Permission, Principal, RepositoryId, TransactionId,
     Version,
@@ -41,6 +41,94 @@ pub use std::{
 pub use support::{KEY, Memory, Repo, put};
 
 pub const LOCK: &[u8] = b"# lock v1\n";
+
+/// One agent's change on the base: imported, published, applied in a candidate
+/// worktree and validated there.
+pub struct Agent {
+    pub name: &'static str,
+    /// The agent's own commit on the base.
+    pub commit: String,
+    pub change: PublishedChange,
+    /// The validated candidate tree.
+    pub tree: String,
+    pub inputs: Inputs,
+    pub evidence: Evidence,
+    pub worktree: CandidateWorktree,
+}
+
+impl Agent {
+    /// `name` writes `marker` to `path` on `main`; one check greps for it.
+    pub fn validate(
+        repo: &Repo,
+        main: &str,
+        artifacts: &FsArtifacts,
+        name: &'static str,
+        path: &str,
+        marker: &str,
+    ) -> Self {
+        let content = format!("{marker}\n");
+        let commit = repo.commit(Some(main), &[put("100644", path, content.as_bytes())]);
+        let change = repo.change(&commit, &[]);
+        let closure: Closure = resolve(
+            &Memory::with(&[&change]),
+            &repo.target(main),
+            &[change.id().clone()],
+        )
+        .expect("closure");
+        let worktree = prepare(&repo.dir(), &repo.scratch(), &closure).expect("worktree");
+        let candidate = worktree.candidate().clone();
+        let strategy =
+            Strategy::new("exact-path", candidate.git_version.as_str()).expect("strategy");
+        let application: Application = Attempt::begin(&closure, strategy, who(name))
+            .finish(
+                &candidate.base_revision,
+                Report::Applied {
+                    tree: candidate.tree.clone(),
+                    evidence: Vec::new(),
+                },
+            )
+            .expect("applied");
+        let probe = Check::new(
+            "probe",
+            &["sh", "-c", "echo tool 1"],
+            Duration::from_secs(10),
+        )
+        .expect("probe");
+        let requirements = Requirements {
+            toolchain: Toolchain::new(probe, "tool 1").expect("toolchain"),
+            environment: vec![("PATH".into(), std::env::var("PATH").expect("PATH"))],
+            policy: CheckPolicy::new("default", "1").expect("policy"),
+            scope: Scope::Full,
+            checks: vec![
+                Check::new(
+                    marker,
+                    &["grep", "-q", marker, path],
+                    Duration::from_secs(10),
+                )
+                .expect("check"),
+            ],
+            max_log_bytes: 4096,
+        };
+        let inputs = Inputs::bind(
+            &application,
+            &candidate,
+            Lock::of("Cargo.lock", LOCK).expect("lock"),
+            requirements,
+        )
+        .expect("bind");
+        let evidence = run(&worktree, &inputs, artifacts, &AtomicBool::new(false)).expect("run");
+        assert!(evidence.passed());
+        Self {
+            name,
+            commit,
+            change,
+            tree: continuum_git::hex(&candidate.tree),
+            inputs,
+            evidence,
+            worktree,
+        }
+    }
+}
 
 pub fn who(name: &str) -> Principal {
     Principal::new(name).expect("principal")
@@ -177,59 +265,15 @@ impl Fixture {
             ],
         );
         repo.set_main(&main);
-        let change = repo.commit(Some(&main), &[put("100644", "a.txt", b"a1\n")]);
-        let change = repo.change(&change, &[]);
-        let closure: Closure = resolve(
-            &Memory::with(&[&change]),
-            &repo.target(&main),
-            &[change.id().clone()],
-        )
-        .expect("closure");
-        let worktree = prepare(&repo.dir(), &repo.scratch(), &closure).expect("worktree");
-        let candidate = worktree.candidate().clone();
-        let strategy =
-            Strategy::new("exact-path", candidate.git_version.as_str()).expect("strategy");
-        let application: Application = Attempt::begin(&closure, strategy, who("bot"))
-            .finish(
-                &candidate.base_revision,
-                Report::Applied {
-                    tree: candidate.tree.clone(),
-                    evidence: Vec::new(),
-                },
-            )
-            .expect("applied");
-        let probe = Check::new(
-            "probe",
-            &["sh", "-c", "echo tool 1"],
-            Duration::from_secs(10),
-        )
-        .expect("probe");
-        let requirements = Requirements {
-            toolchain: Toolchain::new(probe, "tool 1").expect("toolchain"),
-            environment: vec![("PATH".into(), std::env::var("PATH").expect("PATH"))],
-            policy: CheckPolicy::new("default", "1").expect("policy"),
-            scope: Scope::Full,
-            checks: vec![
-                Check::new(
-                    "a1",
-                    &["grep", "-q", "a1", "a.txt"],
-                    Duration::from_secs(10),
-                )
-                .expect("check"),
-            ],
-            max_log_bytes: 4096,
-        };
-        let inputs = Inputs::bind(
-            &application,
-            &candidate,
-            Lock::of("Cargo.lock", LOCK).expect("lock"),
-            requirements,
-        )
-        .expect("bind");
         let artifacts = FsArtifacts::open(&repo.root.join("artifacts")).expect("artifacts");
-        let evidence = run(&worktree, &inputs, &artifacts, &AtomicBool::new(false)).expect("run");
-        assert!(evidence.passed());
-        let tree = continuum_git::hex(&candidate.tree);
+        let bot = Agent::validate(&repo, &main, &artifacts, "bot", "a.txt", "a1");
+        let Agent {
+            tree,
+            inputs,
+            evidence,
+            worktree,
+            ..
+        } = bot;
 
         let remote_dir = repo.root.join("remote.git");
         support::run(
@@ -313,10 +357,15 @@ impl Fixture {
     }
 
     pub fn grant(&mut self, target: &Target) -> GrantId {
+        self.grant_for(target, "bot")
+    }
+
+    /// A grant for `actor` to promote `target`, issued by alice, approved by bob.
+    pub fn grant_for(&mut self, target: &Target, actor: &str) -> GrantId {
         let version = self.authority.policy(&repo_id()).expect("policy").version;
         let grant = Grant {
             target: target.clone(),
-            actor: who("bot"),
+            actor: who(actor),
             policy_version: version,
             not_before: Millis(0),
             expires: Millis(10_000),
@@ -351,16 +400,29 @@ impl Fixture {
         grant: GrantId,
         evidence: Option<&Evidence>,
     ) -> Result<(OperationId, Permit), PromotionError> {
+        let inputs = self.inputs.clone();
+        self.prepare_as("bot", target, grant, &inputs, evidence)
+    }
+
+    /// Prepare `target` for `actor` with that actor's validation inputs.
+    pub fn prepare_as(
+        &mut self,
+        actor: &str,
+        target: Target,
+        grant: GrantId,
+        inputs: &Inputs,
+        evidence: Option<&Evidence>,
+    ) -> Result<(OperationId, Permit), PromotionError> {
         let mut objects = GitCli::open(&self.repo.dir()).expect("open");
         self.promotions.prepare(
             &mut self.journal,
             &mut self.authority,
-            &auth("bot", true),
+            &auth(actor, true),
             &mut objects,
             Preparation {
                 target,
                 grant,
-                inputs: &self.inputs,
+                inputs,
                 evidence,
                 artifacts: &self.artifacts,
             },
