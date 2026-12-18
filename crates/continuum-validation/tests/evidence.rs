@@ -322,13 +322,21 @@ fn failed_evidence_is_recorded_but_run_again() {
 #[test]
 fn canceled_or_incomplete_runs_are_never_recorded() {
     let bench = Bench::new();
+    // "slow" leaves a marker outside the worktree as it starts; cancel only
+    // then, so the cancel lands during a check (a fixed delay races on Windows).
+    let marker = bench.fx.repo.root.join("slow-started");
+    let touch = format!("touch '{}'", marker.to_string_lossy().replace('\\', "/"));
     let inputs = bench.with(|r| {
-        r.checks.insert(0, sh("slow", "sleep 5"));
+        r.checks
+            .insert(0, sh("slow", &format!("{touch} && sleep 30")));
     });
     let cancel = AtomicBool::new(false);
     let canceled = std::thread::scope(|s| {
         s.spawn(|| {
-            std::thread::sleep(Duration::from_millis(300));
+            let deadline = std::time::Instant::now() + 20 * SECOND;
+            while !marker.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             cancel.store(true, Ordering::SeqCst);
         });
         run(&bench.worktree, &inputs, &bench.logs, &cancel).expect("evidence")
