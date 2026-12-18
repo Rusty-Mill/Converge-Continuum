@@ -110,6 +110,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-graph-history"
+version = "0.1.0"
+dependencies = [
+ "continuum-closure",
+ "continuum-deps",
+ "continuum-git",
+ "continuum-graph",
+ "continuum-history",
+ "continuum-impact",
+ "continuum-kernel",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-group"
 version = "0.1.0"
 dependencies = [

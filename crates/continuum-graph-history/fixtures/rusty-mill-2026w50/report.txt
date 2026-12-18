@@ -1,0 +1,32 @@
+Graph and impact queries over real history
+dataset rusty-mill-2026w50
+repository github:Rusty-Mill/rusty_mill
+revisions 209 (changes 208: 4 outside the cohort; cohort PRs 208)
+workspace members 310 at start, 318 at end; metadata absent at 0 revisions
+graph facts 1447 nodes 3477 edges 6909
+final graph sha256 39c89e660b8bcb075eab8bc0935bb5c542aad519a00063438ff80b3095cdf648
+incremental graph equal to a cold rebuild at 10 checkpoints, and order-independent at the end
+
+Per change (n = 208)
+  paths touched: min 1 median 5 p90 15 max 94
+  components reached by impact: min 0 median 2 p90 9 max 148
+  deps: members directly attributed: min 0 median 1 p90 2 max 7
+  deps: members impacted (propagated): min 0 median 2 p90 310 max 318
+  related earlier changes: min 0 median 12 p90 31 max 50
+  directly attributed members missing from impact: 0 (checked per change)
+  changes reaching no component: 56
+  changes touching workspace inputs: 23
+  changes with unknown paths: 208
+  impact vs deps propagation: graph wider 0, equal 185, narrower 23
+  truncated answers: 0
+  unknown uncovered: 1610 in 208 changes
+  unknown unowned: 753 in 208 changes
+  related pairs by shared_component: 1715
+  related pairs by shared_path: 2041
+
+Widest impact
+  pr:2285 148 components from 10 paths
+  pr:2198+2205 16 components from 11 paths
+  pr:2206 16 components from 10 paths
+  pr:2190 16 components from 8 paths
+  pr:2120 15 components from 33 paths
