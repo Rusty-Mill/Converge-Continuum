@@ -37,6 +37,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-agent-mcp"
+version = "0.1.0"
+dependencies = [
+ "continuum-coordinator",
+ "continuum-journal",
+ "continuum-ports",
+ "rusty_http",
+ "rusty_mcp_server",
+ "rusty_serve",
+]
+
+[[package]]
 name = "continuum-api"
 version = "0.1.0"
 dependencies = [
@@ -441,6 +453,15 @@ version = "0.1.0"
 source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
 
 [[package]]
+name = "rusty_http"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+dependencies = [
+ "rusty_percent",
+ "rusty_retry",
+]
+
+[[package]]
 name = "rusty_json"
 version = "0.1.0"
 source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
@@ -473,12 +494,19 @@ version = "0.1.0"
 source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
 dependencies = [
  "rusty_base64",
+ "rusty_http",
  "rusty_json",
  "rusty_mcp_proto",
  "rusty_rand",
  "rusty_rsa",
+ "rusty_serve",
  "rusty_time",
 ]
+
+[[package]]
+name = "rusty_percent"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
 
 [[package]]
 name = "rusty_rand"
@@ -489,9 +517,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_retry"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+
+[[package]]
 name = "rusty_rsa"
 version = "0.1.0"
 source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+
+[[package]]
+name = "rusty_serve"
+version = "0.1.0"
+source = "git+https://github.com/Rusty-Mill/rusty_mill?rev=86f509b8bb6c1030661521a1a8c5e81fbff58ef8#86f509b8bb6c1030661521a1a8c5e81fbff58ef8"
+dependencies = [
+ "rusty_http",
+]
 
 [[package]]
 name = "rusty_time"
