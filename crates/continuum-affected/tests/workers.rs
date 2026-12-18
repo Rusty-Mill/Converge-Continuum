@@ -16,7 +16,8 @@ use continuum_journal::Journal;
 use continuum_kernel::{GitObjectId, PublishedChange};
 use continuum_ports::Principal;
 use continuum_validation::{
-    Evidence, EvidenceStore, Inputs, Lock, Policy, Requirements, Scope, Status, Toolchain,
+    Artifacts, Evidence, EvidenceStore, Inputs, Lock, Policy, Requirements, Scope, Status,
+    Toolchain,
 };
 use continuum_worker::{Capabilities, Config, LocalWorker, Pool, Task, Worker};
 use continuum_worktree::prepare;
@@ -260,13 +261,27 @@ impl Bench {
             ("PATH".to_owned(), std::env::var("PATH").expect("PATH")),
             ("RUSTC".to_owned(), path_str(&rustc()).to_owned()),
         ];
-        for name in [
+        // What Cargo needs to find its home and, on Windows, the MSVC linker
+        // for build scripts (located through Visual Studio's install paths).
+        const PASS: [&str; 16] = [
             "CARGO_HOME",
+            "COMSPEC",
             "HOME",
+            "LOCALAPPDATA",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "ProgramData",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
             "RUSTUP_HOME",
             "SYSTEMROOT",
+            "TEMP",
+            "TMP",
             "USERPROFILE",
-        ] {
+            "WINDIR",
+        ];
+        for name in PASS {
             if let Ok(value) = std::env::var(name) {
                 environment.push((name.to_owned(), value));
             }
@@ -333,6 +348,23 @@ impl Bench {
     }
 }
 
+impl Bench {
+    /// The logs of every check that did not pass, for failure messages.
+    fn failed_logs(&self, evidence: &Evidence) -> String {
+        let store = EvidenceStore::load(&self.journal).expect("store");
+        let logs = store.logs(&self.journal);
+        evidence
+            .results()
+            .iter()
+            .filter(|r| r.status != Status::Passed)
+            .map(|r| {
+                let bytes = logs.read(&r.log).ok().flatten().unwrap_or_default();
+                format!("--- {}\n{}", r.name, String::from_utf8_lossy(&bytes))
+            })
+            .collect()
+    }
+}
+
 fn path_str(path: &Path) -> &str {
     path.to_str().expect("utf-8 path")
 }
@@ -370,8 +402,9 @@ fn affected_runs_on_workers_match_full_runs() {
     let baseline = bench.run(&noop, &[&full(&noop.plan)]).remove(0);
     assert!(
         baseline.passed(),
-        "the base passes: {:?}",
-        statuses(&baseline)
+        "the base passes: {:?}\n{}",
+        statuses(&baseline),
+        bench.failed_logs(&baseline)
     );
 
     // An interface change in kernel breaks api and, through it, cli.
