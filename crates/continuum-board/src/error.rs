@@ -28,6 +28,9 @@ pub enum BoardError {
     Unreadable(String),
     /// The call did not complete. The outcome is unknown: read before retrying.
     Transport(String),
+    /// The board says the write failed in storage or was only partly saved,
+    /// verbatim. Read the card before retrying.
+    Uncertain(String),
 }
 
 impl BoardError {
@@ -51,12 +54,18 @@ impl BoardError {
         if text.starts_with("no card ") {
             return Self::NotFound;
         }
+        if text.starts_with("storage error") || text.starts_with("only part of this change") {
+            return Self::Uncertain(text.to_owned());
+        }
         Self::Refused(text.to_owned())
     }
 
     /// Whether the write certainly did not happen.
     pub fn nothing_written(&self) -> bool {
-        !matches!(self, Self::Transport(_) | Self::Unreadable(_))
+        !matches!(
+            self,
+            Self::Transport(_) | Self::Unreadable(_) | Self::Uncertain(_)
+        )
     }
 }
 
@@ -91,6 +100,7 @@ impl fmt::Display for BoardError {
             Self::Refused(why) => write!(f, "board: refused: {why}"),
             Self::Unreadable(why) => write!(f, "board: unreadable answer (outcome unknown): {why}"),
             Self::Transport(why) => write!(f, "board: call failed (outcome unknown): {why}"),
+            Self::Uncertain(why) => write!(f, "board: write may be partial: {why}"),
         }
     }
 }
@@ -148,5 +158,9 @@ mod tests {
         assert!(BoardError::Conflict.nothing_written());
         assert!(!BoardError::Transport("eof".into()).nothing_written());
         assert!(!BoardError::Unreadable("x".into()).nothing_written());
+        let partial = BoardError::from_board_text("only part of this change was saved: ...");
+        assert!(matches!(partial, BoardError::Uncertain(_)));
+        assert!(!partial.nothing_written());
+        assert!(!BoardError::from_board_text("storage error: disk").nothing_written());
     }
 }

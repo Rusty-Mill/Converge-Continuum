@@ -3,7 +3,9 @@
 //! rules and its refusal texts. No live board is touched by these tests.
 
 use rusty_mcp_server::json::Value;
-use rusty_mcp_server::proto::{CallToolParams, CallToolResult, ContentBlock, Tool};
+use rusty_mcp_server::proto::{
+    CallToolParams, CallToolResult, ContentBlock, ErrorCode, ErrorData, Tool,
+};
 use rusty_mcp_server::{Server, StdioConfig, serve_lines};
 use std::collections::BTreeMap;
 use std::io::BufReader;
@@ -79,24 +81,32 @@ impl Fixture {
                 let mut schema = Value::object();
                 schema.insert("type", "object");
                 b.tool(Tool::new(name, schema), move |_ctx, call| {
-                    Ok(fixture.run(name, &call))
+                    fixture.run(name, &call)
                 })
             })
             .build()
             .expect("fixture server")
     }
 
-    fn run(&self, tool: &str, call: &CallToolParams) -> CallToolResult {
+    fn run(&self, tool: &str, call: &CallToolParams) -> Result<CallToolResult, ErrorData> {
         let empty = Value::object();
         let args = call.arguments.as_ref().unwrap_or(&empty);
         let mut state = self.state();
         state.calls.push(tool.to_owned());
+        // As on the board, bad arguments are a JSON-RPC error, not a tool error.
+        let needs_id = tool != "board_columns";
+        if needs_id && arg(args, "id").is_none() {
+            return Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                "invalid arguments: missing field `id`",
+            ));
+        }
         let answer = match tool {
             "board_columns" => Ok(columns()),
             "card_get" => read(&state, args),
             _ => write(&mut state, tool, args),
         };
-        match answer {
+        Ok(match answer {
             Ok(value) => CallToolResult {
                 content: vec![ContentBlock::text(value.to_json_string())],
                 ..Default::default()
@@ -106,7 +116,7 @@ impl Fixture {
                 is_error: Some(true),
                 ..Default::default()
             },
-        }
+        })
     }
 }
 
@@ -134,8 +144,14 @@ fn columns() -> Value {
         .insert("cap", "plan")
         .insert("from", "ready")
         .insert("to", "building");
+    let mut sign_off = Value::object();
+    sign_off
+        .insert("cap", "close")
+        .insert("from", "v_and_ving")
+        .insert("to", "done")
+        .insert("gate", true);
     let mut transitions = Value::array();
-    transitions.push(gate).push(plain);
+    transitions.push(gate).push(plain).push(sign_off);
     let mut out = Value::object();
     out.insert("columns", cols)
         .insert("transitions", transitions)
@@ -187,12 +203,12 @@ fn write(state: &mut State, tool: &str, args: &Value) -> Result<Value, String> {
             Some(h) if *h != actor => return Err(format!("claimed by {h}")),
             _ => card.claim = Some(actor),
         },
-        "card_release" => {
-            if card.claim.as_deref() != Some(actor.as_str()) {
-                return Err("only the claim holder may move this card".into());
-            }
-            card.claim = None;
-        }
+        // As on the board (`Card::release`, without Triage): another holder's
+        // claim is `claimed by`; releasing an unclaimed card still writes.
+        "card_release" => match &card.claim {
+            Some(h) if *h != actor => return Err(format!("claimed by {h}")),
+            _ => card.claim = None,
+        },
         "card_comment" => {
             let kind = arg(args, "kind").unwrap_or("note").to_owned();
             let text = arg(args, "text").ok_or("invalid input: text")?.to_owned();

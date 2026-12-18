@@ -11,7 +11,8 @@ and human gates. Converge owns runtime and evidence state (coordinator jobs,
 journal artifacts). Nothing is copied into a second source of truth:
 
 - `Card` keeps only what Converge needs to decide whether it may act: id,
-  number, revision, column, claim, dependencies and project. Priority, title,
+  number (absent until the board numbers the card), revision, column, claim
+  (any non-blank holder name, kept opaque), dependencies and project. Priority, title,
   body and the rest stay on the board and are not decoded.
 - The `Board` port has no write for priority, assignment, dependencies, card
   text, evidence or execution links. Converge can claim, release, comment and
@@ -40,8 +41,21 @@ and returns the card as written, whose revision the next write names.
   `NotClaimant`, `Conflict`, `NotFound`; anything else is `Refused` verbatim.
   Only `Transport` and `Unreadable` leave the outcome unknown
   (`nothing_written()` is false): read the card before retrying.
-- A move the board lists as a human gate is refused locally (`Gate`) with no
-  `card_move` call. The board enforces gates as well.
+- A move that takes a listed human gate, or jumps over one by an unlisted
+  move (Mill Board's `gates_crossed` ranking), is refused locally (`Gate`) with
+  no `card_move` call. The workflow is re-read before every move, so a gate an
+  admin added since is seen. The board enforces gates as well, but an Admin
+  credential may skip them there; Converge never does.
+- `McpBoard` knows its own actor. Claim, release and move refuse locally
+  (`ClaimedBy`) when someone else holds the card, even where a Triage or Admin
+  credential would let the board do it. Releasing an unclaimed card writes
+  nothing.
+- A JSON-RPC refusal (bad arguments) maps to `Refused`: the board refused
+  before writing. The board's "storage error" and "only part of this change
+  was saved" texts map to `Uncertain`, which, like `Transport` and
+  `Unreadable`, leaves the outcome unknown.
+- Comments are checked locally as the board checks them: non-blank, at most
+  2 KiB, and a handoff at most 3 non-empty lines and 400 bytes.
 
 ## Eligibility
 
@@ -74,5 +88,8 @@ and a failed job reported as a blocker. Unit tests cover decoding, error-text
 mapping, eligibility and credential redaction.
 
 Limitations: claim, release and comment are checked by read-then-write (the
-board offers no `if_rev` for them). Reads use `history: "recent"`. Board
-`movement` rules and role capabilities are left to the board to enforce.
+board offers no `if_rev` for them). Reads use `history: "recent"`. Role
+capabilities are left to the board to enforce. Only connector credentials
+(`agent_id`/`agent_key`) or a fixed authenticated identity are supported; an
+unauthenticated board, which wants `actor` and `role` on every write, refuses
+every write ("actor is required").

@@ -3,14 +3,14 @@
 
 use crate::error::BoardError;
 use crate::model::{
-    Actor, Card, CardId, ColumnId, ColumnKind, CommentKind, MAX_COMMENT, Rev, Seen, Transition,
-    Workflow,
+    Actor, Card, CardId, ColumnId, ColumnKind, CommentKind, Rev, Seen, Transition, Workflow,
+    check_comment,
 };
 use crate::port::Board;
 use crate::rules;
 use rusty_mcp_client_native::json::Value;
 use rusty_mcp_client_native::proto::ContentBlock;
-use rusty_mcp_client_native::{Client, Handler, Transport};
+use rusty_mcp_client_native::{Client, ClientError, Handler, Transport};
 use std::fmt;
 
 /// One MCP tool call: the result text, or the board's refusal.
@@ -24,9 +24,12 @@ pub trait ToolCaller {
 
 impl<T: Transport, H: Handler> ToolCaller for Client<T, H> {
     fn call(&mut self, tool: &str, args: Value) -> Result<String, BoardError> {
-        let result = self
-            .call_tool(tool, Some(args))
-            .map_err(|e| BoardError::Transport(e.to_string()))?;
+        let result = self.call_tool(tool, Some(args)).map_err(|e| match e {
+            // The board answered with a protocol error (e.g. invalid arguments):
+            // it refused before writing.
+            ClientError::Rpc(data) => BoardError::Refused(data.message),
+            other => BoardError::Transport(other.to_string()),
+        })?;
         let text: String = result
             .content
             .iter()
@@ -59,7 +62,11 @@ impl fmt::Debug for Credentials {
     }
 }
 
-/// [`Board`] over a [`ToolCaller`].
+/// [`Board`] over a [`ToolCaller`], acting as one board actor.
+///
+/// Converge never acts on a card someone else holds, nor takes or jumps a
+/// human gate, even with a credential whose capabilities would let it: both
+/// are checked locally against a fresh read before the call.
 ///
 /// Stale writes are refused two ways. `move_to` passes `if_rev`, which the
 /// board checks inside the same write. Claim, release and comment have no
@@ -68,20 +75,42 @@ impl fmt::Debug for Credentials {
 /// the call, which the board's own claim rules (one holder) bound.
 pub struct McpBoard<C> {
     caller: C,
+    me: Actor,
     credentials: Option<Credentials>,
     workflow: Workflow,
 }
 
 impl<C: ToolCaller> McpBoard<C> {
-    /// Read the board's workflow and keep it for gate checks.
-    pub fn connect(mut caller: C, credentials: Option<Credentials>) -> Result<Self, BoardError> {
-        let text = caller.call("board_columns", Value::object())?;
-        let workflow = decode_workflow(&parse(&text)?)?;
-        Ok(Self {
+    /// Connect as `me`, the actor the board records for this credential (the
+    /// registered `agent_id`, or `board_whoami`'s actor), and read the workflow.
+    pub fn connect(
+        caller: C,
+        me: Actor,
+        credentials: Option<Credentials>,
+    ) -> Result<Self, BoardError> {
+        let mut board = Self {
             caller,
+            me,
             credentials,
-            workflow,
-        })
+            workflow: Workflow {
+                columns: vec![],
+                transitions: vec![],
+            },
+        };
+        board.refresh_workflow()?;
+        Ok(board)
+    }
+
+    /// The actor this adapter acts as.
+    pub fn me(&self) -> &Actor {
+        &self.me
+    }
+
+    /// Re-read `board_columns`, so gates an admin added since are seen.
+    pub fn refresh_workflow(&mut self) -> Result<(), BoardError> {
+        let text = self.caller.call("board_columns", Value::object())?;
+        self.workflow = decode_workflow(&parse(&text)?)?;
+        Ok(())
     }
 
     /// Arguments naming `id`, with credentials when set.
@@ -95,9 +124,16 @@ impl<C: ToolCaller> McpBoard<C> {
         args
     }
 
-    fn write(&mut self, tool: &str, args: Value) -> Result<Card, BoardError> {
+    fn write(&mut self, tool: &str, seen: &Seen, args: Value) -> Result<Card, BoardError> {
         let text = self.caller.call(tool, args)?;
-        decode_card(&parse(&text)?)
+        let card = decode_card(&parse(&text)?)?;
+        if card.id != seen.id {
+            return Err(BoardError::Unreadable(format!(
+                "wrote {}, got {}",
+                seen.id, card.id
+            )));
+        }
+        Ok(card)
     }
 
     /// Read the card and refuse unless it is still at `seen.rev`.
@@ -128,38 +164,43 @@ impl<C: ToolCaller> Board for McpBoard<C> {
     }
 
     fn claim(&mut self, seen: &Seen) -> Result<Card, BoardError> {
-        self.checked(seen)?;
+        let live = self.checked(seen)?;
+        rules::not_held_by_other(&live, &self.me)?;
         let args = self.args(&seen.id);
-        self.write("card_claim", args)
+        self.write("card_claim", seen, args)
     }
 
+    /// Drop this actor's claim. Another holder's claim is refused locally; an
+    /// unclaimed card is returned as read, with no write.
     fn release(&mut self, seen: &Seen) -> Result<Card, BoardError> {
-        self.checked(seen)?;
+        let live = self.checked(seen)?;
+        rules::not_held_by_other(&live, &self.me)?;
+        if live.claim.is_none() {
+            return Ok(live);
+        }
         let args = self.args(&seen.id);
-        self.write("card_release", args)
+        self.write("card_release", seen, args)
     }
 
     fn comment(&mut self, seen: &Seen, kind: CommentKind, text: &str) -> Result<Card, BoardError> {
-        if text.is_empty() || text.len() > MAX_COMMENT {
-            return Err(BoardError::Invalid(format!(
-                "comment must be 1 to {MAX_COMMENT} bytes"
-            )));
-        }
+        check_comment(kind, text).map_err(BoardError::Invalid)?;
         self.checked(seen)?;
         let mut args = self.args(&seen.id);
         args.insert("kind", kind.as_str()).insert("text", text);
-        self.write("card_comment", args)
+        self.write("card_comment", seen, args)
     }
 
     fn move_to(&mut self, seen: &Seen, to: &ColumnId) -> Result<Card, BoardError> {
+        self.refresh_workflow()?;
         if self.workflow.kind(to).is_none() {
             return Err(BoardError::Invalid(format!("no column {to}")));
         }
         let live = self.checked(seen)?;
+        rules::not_held_by_other(&live, &self.me)?;
         rules::not_gate(&self.workflow, &live.column, to)?;
         let mut args = self.args(&seen.id);
         args.insert("to", to.as_str()).insert("if_rev", seen.rev.0);
-        self.write("card_move", args)
+        self.write("card_move", seen, args)
     }
 }
 
@@ -209,7 +250,10 @@ pub(crate) fn decode_card(answer: &Value) -> Result<Card, BoardError> {
         .collect::<Result<_, _>>()?;
     Ok(Card {
         id,
-        number: u64_field(card, "number")?,
+        number: match card.get("number") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| unreadable("number"))?),
+        },
         rev: Rev(u64_field(card, "rev")?),
         column,
         claim,
@@ -263,11 +307,21 @@ mod tests {
     #[test]
     fn decodes_a_real_card_answer_and_ignores_board_owned_fields() {
         let card = decode_card(&parse(CARD).expect("json")).expect("card");
-        assert_eq!(card.number, 915);
+        assert_eq!(card.number, Some(915));
         assert_eq!(card.rev, Rev(12));
         assert_eq!(card.column.as_str(), "building");
         assert_eq!(card.claim, None);
         assert_eq!(card.deps.len(), 1);
+    }
+
+    #[test]
+    fn accepts_an_unnumbered_card_and_any_claim_holder_name() {
+        let text = CARD
+            .replace("\"number\":915", "\"number\":null")
+            .replace("\"claim\":null", "\"claim\":\"Zoë Ada\"");
+        let card = decode_card(&parse(&text).expect("json")).expect("card");
+        assert_eq!(card.number, None);
+        assert_eq!(card.claim.as_ref().map(Actor::as_str), Some("Zoë Ada"));
     }
 
     #[test]
@@ -293,8 +347,8 @@ mod tests {
             ColumnId::parse("blocked").expect("c"),
             ColumnId::parse("ready").expect("c"),
         );
-        assert!(w.is_gate(&blocked, &ready));
-        assert!(!w.is_gate(&ready, &blocked));
+        assert!(w.crosses_gate(&blocked, &ready));
+        assert!(!w.crosses_gate(&ready, &blocked));
     }
 
     #[test]

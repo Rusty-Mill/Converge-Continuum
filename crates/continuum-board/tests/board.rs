@@ -40,8 +40,12 @@ fn creds(agent: &str) -> Option<Credentials> {
 
 type Mcp = rusty_mcp_client_native::Client<rusty_mcp_client_native::StdioTransport>;
 
+fn actor(name: &str) -> Actor {
+    Actor::parse(name).expect("actor")
+}
+
 fn agent(fixture: &Fixture, name: &str) -> McpBoard<Mcp> {
-    McpBoard::connect(fixture::client(fixture), creds(name)).expect("adapter")
+    McpBoard::connect(fixture::client(fixture), actor(name), creds(name)).expect("adapter")
 }
 
 fn board() -> Fixture {
@@ -89,7 +93,7 @@ fn round_trip_card_lifecycle_with_a_coordinator_job() {
     let card = a.card(&id(CARD)).expect("read");
     assert_eq!(
         (card.number, card.rev, card.column.as_str()),
-        (915, Rev(1), "ready")
+        (Some(915), Rev(1), "ready")
     );
     let deps: Vec<_> = card.deps.iter().map(|d| a.card(d).expect("dep")).collect();
     eligible(a.workflow(), &card, &deps, &me).expect("eligible");
@@ -196,7 +200,7 @@ fn the_board_fences_a_move_that_loses_a_race() {
             b.claim(&seen).expect("b claims first");
         }),
     };
-    let mut a = McpBoard::connect(racing, creds("agent-a")).expect("adapter");
+    let mut a = McpBoard::connect(racing, actor("agent-a"), creds("agent-a")).expect("adapter");
     let card = a.card(&id(CARD)).expect("read");
     assert_eq!(
         a.move_to(&card.seen(), &col("building")),
@@ -220,15 +224,19 @@ fn another_holders_claim_wins() {
     let card = b.move_to(&card.seen(), &col("building")).expect("b starts");
     let card = b.claim(&card.seen()).expect("b holds it");
 
-    assert_eq!(
-        a.claim(&card.seen()),
-        Err(BoardError::ClaimedBy("agent-b".into()))
+    let held = Err(BoardError::ClaimedBy("agent-b".into()));
+    let calls = fixture.state().calls.len();
+    // Refused locally, so even a credential with override capabilities
+    // (Triage, Admin) never takes or moves another holder's card.
+    assert_eq!(a.claim(&card.seen()), held);
+    assert_eq!(a.move_to(&card.seen(), &col("v_and_ving")), held);
+    assert_eq!(a.release(&card.seen()), held);
+    let writes = ["card_claim", "card_move", "card_release"];
+    assert!(
+        !fixture.state().calls[calls..]
+            .iter()
+            .any(|c| writes.contains(&c.as_str()))
     );
-    assert_eq!(
-        a.move_to(&card.seen(), &col("v_and_ving")),
-        Err(BoardError::NotClaimant)
-    );
-    assert_eq!(a.release(&card.seen()), Err(BoardError::NotClaimant));
     let me = Actor::parse("agent-a").expect("actor");
     assert_eq!(
         eligible(a.workflow(), &card, &[], &me),
@@ -253,10 +261,47 @@ fn a_human_gate_is_refused_without_a_call() {
             to: col("ready")
         })
     );
-    // Only the freshness read went out; no card_move.
+    // Only the workflow refresh and the freshness read went out; no card_move.
     let state = fixture.state();
-    assert_eq!(&state.calls[calls..], ["card_get"]);
+    assert_eq!(&state.calls[calls..], ["board_columns", "card_get"]);
     assert_eq!(state.cards[OPEN_DEP].column, "blocked");
+}
+
+#[test]
+fn an_unlisted_move_that_jumps_a_gate_is_refused_without_a_call() {
+    let fixture = board();
+    let mut a = agent(&fixture, "agent-a");
+    let card = a.card(&id(CARD)).expect("read");
+    let card = a.claim(&card.seen()).expect("claim");
+    let calls = fixture.state().calls.len();
+    // ready -> done skips the v_and_ving -> done sign-off gate.
+    assert_eq!(
+        a.move_to(&card.seen(), &col("done")),
+        Err(BoardError::Gate {
+            from: col("ready"),
+            to: col("done")
+        })
+    );
+    assert!(!fixture.state().calls[calls..].contains(&"card_move".to_owned()));
+    assert_eq!(fixture.card(CARD).column, "ready");
+}
+
+#[test]
+fn releasing_an_unclaimed_card_writes_nothing() {
+    let fixture = board();
+    let mut a = agent(&fixture, "agent-a");
+    let card = a.card(&id(CARD)).expect("read");
+    assert_eq!(a.release(&card.seen()), Ok(card));
+    assert_eq!(fixture.card(CARD).rev, 1);
+}
+
+#[test]
+fn a_protocol_refusal_is_known_to_have_written_nothing() {
+    let fixture = board();
+    let mut client = fixture::client(&fixture);
+    let refused = ToolCaller::call(&mut client, "card_claim", Value::object()).expect_err("no id");
+    assert!(matches!(refused, BoardError::Refused(_)));
+    assert!(refused.nothing_written());
 }
 
 #[test]
@@ -278,10 +323,16 @@ fn open_dependencies_and_unknown_cards() {
         Err(BoardError::Invalid(_))
     ));
     let long = "x".repeat(continuum_board::MAX_COMMENT + 1);
-    assert!(matches!(
-        a.comment(&card.seen(), CommentKind::Note, &long),
-        Err(BoardError::Invalid(_))
-    ));
+    for (kind, text) in [
+        (CommentKind::Note, long.as_str()),
+        (CommentKind::Note, "  \n "),
+        (CommentKind::Handoff, "a\nb\nc\nd"),
+    ] {
+        assert!(matches!(
+            a.comment(&card.seen(), kind, text),
+            Err(BoardError::Invalid(_))
+        ));
+    }
 }
 
 #[test]

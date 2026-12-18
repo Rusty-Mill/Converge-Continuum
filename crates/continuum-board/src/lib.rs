@@ -18,8 +18,8 @@ pub use bridge::{SUBJECT_PREFIX, card_of, job_spec, report};
 pub use error::BoardError;
 pub use mcp::{Credentials, McpBoard, ToolCaller};
 pub use model::{
-    Actor, Card, CardId, ColumnId, ColumnKind, CommentKind, MAX_COMMENT, Rev, Seen, Transition,
-    Workflow,
+    Actor, Card, CardId, ColumnId, ColumnKind, CommentKind, MAX_COMMENT, MAX_HANDOFF,
+    MAX_HANDOFF_LINES, Rev, Seen, Transition, Workflow, check_comment,
 };
 pub use port::Board;
-pub use rules::{Ineligible, eligible, fresh, not_gate};
+pub use rules::{Ineligible, eligible, fresh, not_gate, not_held_by_other};

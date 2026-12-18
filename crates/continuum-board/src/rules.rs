@@ -20,15 +20,24 @@ pub fn fresh(seen: &Seen, live: &Card) -> Result<(), BoardError> {
     Ok(())
 }
 
-/// Refuse a move the board lists as a human approval gate.
+/// Refuse a move that takes or jumps over a human approval gate.
 pub fn not_gate(workflow: &Workflow, from: &ColumnId, to: &ColumnId) -> Result<(), BoardError> {
-    if workflow.is_gate(from, to) {
+    if workflow.crosses_gate(from, to) {
         return Err(BoardError::Gate {
             from: from.clone(),
             to: to.clone(),
         });
     }
     Ok(())
+}
+
+/// Refuse to act on a card someone else holds, even where the board would let
+/// a credential with override capabilities (Triage, Admin) do it.
+pub fn not_held_by_other(live: &Card, me: &Actor) -> Result<(), BoardError> {
+    match &live.claim {
+        Some(holder) if holder != me => Err(BoardError::ClaimedBy(holder.to_string())),
+        _ => Ok(()),
+    }
 }
 
 /// Why Converge may not start work on a card.
@@ -94,18 +103,25 @@ mod tests {
                 (col("done"), ColumnKind::Done),
                 (col("blocked"), ColumnKind::Blocked),
             ],
-            transitions: vec![Transition {
-                from: col("blocked"),
-                to: col("ready"),
-                gate: true,
-            }],
+            transitions: vec![
+                Transition {
+                    from: col("blocked"),
+                    to: col("ready"),
+                    gate: true,
+                },
+                Transition {
+                    from: col("building"),
+                    to: col("done"),
+                    gate: true,
+                },
+            ],
         }
     }
 
     fn card(n: u8, column: &str, deps: Vec<CardId>) -> Card {
         Card {
             id: id(n),
-            number: n.into(),
+            number: Some(n.into()),
             rev: Rev(1),
             column: col(column),
             claim: None,
@@ -145,6 +161,23 @@ mod tests {
             not_gate(&w, &col("blocked"), &col("ready")),
             Err(BoardError::Gate { .. })
         ));
+        // Unlisted moves that jump the building -> done gate.
+        assert!(not_gate(&w, &col("ready"), &col("done")).is_err());
+        assert!(not_gate(&w, &col("blocked"), &col("done")).is_err());
+        assert!(not_gate(&w, &col("done"), &col("ready")).is_ok());
+    }
+
+    #[test]
+    fn another_holder_is_refused_locally() {
+        let mut c = card(1, "building", vec![]);
+        assert!(not_held_by_other(&c, &me()).is_ok());
+        c.claim = Some(me());
+        assert!(not_held_by_other(&c, &me()).is_ok());
+        c.claim = Some(Actor::parse("Ada Lovelace").expect("actor"));
+        assert_eq!(
+            not_held_by_other(&c, &me()),
+            Err(BoardError::ClaimedBy("Ada Lovelace".into()))
+        );
     }
 
     #[test]
