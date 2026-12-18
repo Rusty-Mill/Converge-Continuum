@@ -231,6 +231,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-replay"
+version = "0.1.0"
+dependencies = [
+ "continuum-application",
+ "continuum-closure",
+ "continuum-git",
+ "continuum-history",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "continuum-worktree",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-store"
 version = "0.1.0"
 dependencies = [

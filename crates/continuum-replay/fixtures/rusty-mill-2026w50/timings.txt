@@ -1,0 +1,14 @@
+stage timings (microseconds), environment: linux x86_64, 4 CPUs, git version 2.43.0
+  single              resolve n=1668 p50=48 p90=132 max=2619
+                      apply   n=1668 p50=33021 p90=37192 max=48574
+  independent         resolve n=274 p50=62 p90=82 max=434
+                      apply   n=274 p50=33273 p90=38275 max=46292
+  overlapping         resolve n=36 p50=62 p90=88 max=98
+                      apply   n=36 p50=29851 p90=33975 max=36174
+  interface           resolve n=32 p50=62 p90=78 max=91
+                      apply   n=32 p50=29627 p90=36003 max=43551
+  missing_dependency  resolve n=6 p50=9 p90=175 max=175
+                      apply   n=6 p50=0 p90=0 max=0
+  stacked             resolve n=6 p50=30 p90=69 max=69
+                      apply   n=6 p50=33791 p90=35363 max=35363
+Single-machine wall times; not a performance claim.
