@@ -317,6 +317,20 @@ fn failed_evidence_is_recorded_but_run_again() {
         .expect("record");
     assert_eq!(store.recorded(&journal, &inputs.key()).expect("n"), 1);
     assert_eq!(store.reusable(&journal, &inputs).expect("read"), None);
+    let latest = store.latest(&journal, &inputs).expect("read");
+    assert_eq!(latest.as_ref(), Some(&failed), "readable for reporting");
+    let other = bench.with(|r| r.checks.push(sh("other", "true")));
+    assert_eq!(store.latest(&journal, &other).expect("read"), None);
+}
+
+#[test]
+fn affected_scope_is_bound_into_the_key() {
+    let bench = Bench::new();
+    let affected = bench.with(|r| r.scope = Scope::Affected { plan: [7; 32] });
+    let other = bench.with(|r| r.scope = Scope::Affected { plan: [8; 32] });
+    assert_eq!(affected.differs(&bench.inputs), Some(Field::Scope));
+    assert_ne!(affected.key(), bench.inputs.key());
+    assert_ne!(affected.key(), other.key());
 }
 
 #[test]

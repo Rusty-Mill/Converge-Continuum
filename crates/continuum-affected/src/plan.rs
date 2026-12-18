@@ -1,0 +1,268 @@
+//! Select the workspace members a change can affect, or fall back to all.
+
+use continuum_deps::{DepKind, Evidence, Metadata, PathClass, Side, Snapshot, Status, Workspace};
+use continuum_kernel::{GitObjectId, GitPath};
+use continuum_validation::Scope;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Plan encoding schema; bound into every plan digest.
+pub const PLAN_SCHEMA: u16 = 1;
+
+const DOMAIN: &[u8] = b"converge.continuum/affected-plan\0";
+
+/// Why a plan validates every member. Each is a reason the analysis cannot
+/// bound the change, not a judgment that the change is large.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fallback {
+    /// Cargo metadata is absent at this revision.
+    NoMetadata(Side),
+    /// The two revisions have different members (by name and directory).
+    MembersChanged,
+    /// A path no member owns: not proof of no effect.
+    Unknown(Side, GitPath),
+    /// The root manifest, lock file, toolchain file or Cargo configuration.
+    WorkspaceInput(Side, GitPath),
+    /// The change modifies no path; a clean application alone is never
+    /// sufficient validation.
+    NoChange,
+    /// The caller asked for the periodic full comparison.
+    Periodic,
+}
+
+/// Why one member is selected. Every reason found is kept.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Why {
+    /// `continuum-deps` impact at this revision, with its status.
+    Impacted(Side, Status),
+    /// The member has a build script, which may read any file: selected for
+    /// every change.
+    BuildScript,
+    /// A selected build-script member (named) reaches it as a dependency.
+    BuildScriptDependent(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Every member.
+    Full(Fallback),
+    /// These members, by name, with why. Never empty.
+    Affected(BTreeMap<String, BTreeSet<Why>>),
+}
+
+/// Which members to validate for one change, bound to its source revisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    base: GitObjectId,
+    result: GitObjectId,
+    /// Result-side members, sorted by name; empty when result metadata is absent.
+    members: Vec<String>,
+    selection: Selection,
+}
+
+impl Plan {
+    pub fn base(&self) -> &GitObjectId {
+        &self.base
+    }
+    pub fn result(&self) -> &GitObjectId {
+        &self.result
+    }
+    /// Every result-side member, sorted by name.
+    pub fn members(&self) -> &[String] {
+        &self.members
+    }
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// The members to validate, sorted: all of them for a full plan.
+    pub fn selected(&self) -> Vec<&str> {
+        match &self.selection {
+            Selection::Full(_) => self.members.iter().map(String::as_str).collect(),
+            Selection::Affected(chosen) => chosen.keys().map(String::as_str).collect(),
+        }
+    }
+
+    /// The same revisions, validated in full: the periodic comparison.
+    pub fn widen(self, why: Fallback) -> Self {
+        Self {
+            selection: Selection::Full(why),
+            ..self
+        }
+    }
+
+    /// The validation scope to bind: `Full` for a full plan, so its evidence
+    /// is the full run's; otherwise `Affected` with this plan's digest, so
+    /// affected evidence can never satisfy a full requirement.
+    pub fn scope(&self) -> Scope {
+        match self.selection {
+            Selection::Full(_) => Scope::Full,
+            Selection::Affected(_) => Scope::Affected {
+                plan: self.digest(),
+            },
+        }
+    }
+
+    /// SHA-256 over the revisions, the members and the selected names.
+    /// Reasons are explanation, not identity, and are not bound.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(DOMAIN);
+        out.extend_from_slice(&PLAN_SCHEMA.to_be_bytes());
+        object(&mut out, &self.base);
+        object(&mut out, &self.result);
+        names(&mut out, self.members.iter().map(String::as_str));
+        match &self.selection {
+            Selection::Full(_) => out.push(0),
+            Selection::Affected(chosen) => {
+                out.push(1);
+                names(&mut out, chosen.keys().map(String::as_str));
+            }
+        }
+        Sha256::digest(&out).into()
+    }
+}
+
+/// Plan validation for the change `evidence` describes.
+///
+/// Falls back to every member, with the first reason in a fixed order, when
+/// metadata is absent on either side, the member set changed, any path is
+/// `Unknown` or a workspace input, or nothing changed. Otherwise it selects
+/// every impacted member (owned paths plus reverse dependencies, as
+/// `continuum-deps` propagates them), every member with a build script, and
+/// the reverse dependencies of those.
+pub fn plan(evidence: &Evidence) -> Plan {
+    let base = evidence.base.revision.clone();
+    let result = evidence.result.revision.clone();
+    let members = workspace(&evidence.result)
+        .map(|w| w.members.iter().map(|p| p.name.clone()).collect())
+        .unwrap_or_default();
+    let selection = match fallback(evidence) {
+        Some(why) => Selection::Full(why),
+        None => select(evidence),
+    };
+    Plan {
+        base,
+        result,
+        members,
+        selection,
+    }
+}
+
+fn workspace(snapshot: &Snapshot) -> Option<&Workspace> {
+    match &snapshot.metadata {
+        Metadata::Observed { workspace, .. } => Some(workspace),
+        Metadata::Absent { .. } => None,
+    }
+}
+
+fn fallback(evidence: &Evidence) -> Option<Fallback> {
+    let (Some(base), Some(result)) = (workspace(&evidence.base), workspace(&evidence.result))
+    else {
+        let side = match workspace(&evidence.base) {
+            None => Side::Base,
+            Some(_) => Side::Result,
+        };
+        return Some(Fallback::NoMetadata(side));
+    };
+    let layout = |w: &Workspace| -> Vec<(String, String)> {
+        w.members
+            .iter()
+            .map(|p| (p.name.clone(), p.dir.clone()))
+            .collect()
+    };
+    if layout(base) != layout(result) {
+        return Some(Fallback::MembersChanged);
+    }
+    for path in &evidence.paths {
+        if path.status == Status::Unknown {
+            return Some(Fallback::Unknown(path.side, path.path.clone()));
+        }
+        if path.class == PathClass::WorkspaceInput {
+            return Some(Fallback::WorkspaceInput(path.side, path.path.clone()));
+        }
+    }
+    if evidence.paths.is_empty() {
+        return Some(Fallback::NoChange);
+    }
+    None
+}
+
+/// Called only when both sides have the same members.
+fn select(evidence: &Evidence) -> Selection {
+    let mut chosen: BTreeMap<String, BTreeSet<Why>> = BTreeMap::new();
+    for impact in &evidence.impacts {
+        chosen
+            .entry(impact.package.clone())
+            .or_default()
+            .insert(Why::Impacted(impact.side, impact.status));
+    }
+    let Some(result) = workspace(&evidence.result) else {
+        return Selection::Full(Fallback::NoMetadata(Side::Result));
+    };
+    for package in &result.members {
+        if !package.targets.iter().any(|t| t.is_build_script()) {
+            continue;
+        }
+        chosen
+            .entry(package.name.clone())
+            .or_default()
+            .insert(Why::BuildScript);
+        for dependent in dependents(result, &package.name) {
+            chosen
+                .entry(dependent)
+                .or_default()
+                .insert(Why::BuildScriptDependent(package.name.clone()));
+        }
+    }
+    if chosen.is_empty() {
+        return Selection::Full(Fallback::NoChange);
+    }
+    Selection::Affected(chosen)
+}
+
+/// Members reached from `root` along reverse dependencies, as
+/// `continuum-deps` propagates impact: normal and build edges transitively, a
+/// dev edge to the dependent only. Excludes `root`.
+fn dependents(workspace: &Workspace, root: &str) -> BTreeSet<String> {
+    let mut by_dependency: BTreeMap<&str, Vec<(&str, DepKind)>> = BTreeMap::new();
+    let edges = workspace.edges();
+    for edge in &edges {
+        by_dependency
+            .entry(edge.dependency.as_str())
+            .or_default()
+            .push((edge.dependent.as_str(), edge.kind));
+    }
+    let mut found = BTreeSet::new();
+    let mut expanded = BTreeSet::from([root]);
+    let mut queue = VecDeque::from([root]);
+    while let Some(current) = queue.pop_front() {
+        for &(dependent, kind) in by_dependency.get(current).into_iter().flatten() {
+            if dependent != root {
+                found.insert(dependent.to_owned());
+            }
+            if kind != DepKind::Dev && expanded.insert(dependent) {
+                queue.push_back(dependent);
+            }
+        }
+    }
+    found
+}
+
+fn object(out: &mut Vec<u8>, id: &GitObjectId) {
+    out.push(id.format());
+    count(out, id.as_bytes().len());
+    out.extend_from_slice(id.as_bytes());
+}
+
+fn names<'a>(out: &mut Vec<u8>, names: impl ExactSizeIterator<Item = &'a str>) {
+    count(out, names.len());
+    for name in names {
+        count(out, name.len());
+        out.extend_from_slice(name.as_bytes());
+    }
+}
+
+fn count(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&(n as u64).to_be_bytes());
+}

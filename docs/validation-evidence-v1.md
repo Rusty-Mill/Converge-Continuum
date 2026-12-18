@@ -85,6 +85,11 @@ log limit stay recorded but are not reused: a later request runs again.
 Records with a missing or corrupt log are skipped. An I/O error is returned,
 not treated as a miss.
 
+`latest(journal, inputs)` returns the latest complete, intact record for
+exactly `inputs` whether or not it passed, for reporting outcomes such as the
+#990 comparison of affected and full runs. It is never a basis for reuse or
+readiness.
+
 `logs(journal)` reads recorded logs from the journal's artifacts for the gate.
 A corrupt artifact reads as bytes that cannot verify, so the gate reports
 `LogCorrupt`; an absent one is `LogMissing`.
@@ -130,7 +135,7 @@ processes:
 - an independent negative case for every input with more than one value
   today: application, candidate (closure, members, tree), group and group
   version, lock, toolchain, tool version, environment, policy, build flag,
-  command timeout, added test and log limit (scope has one value);
+  command timeout, added test, log limit and affected scope;
 - group binding refuses another closure or member order;
 - a tool version mismatch runs nothing;
 - failed evidence recorded but not reused; canceled evidence not recorded;

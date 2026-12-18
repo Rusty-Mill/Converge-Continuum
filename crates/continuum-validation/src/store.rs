@@ -192,6 +192,26 @@ impl EvidenceStore {
         journal: &Journal,
         inputs: &Inputs,
     ) -> Result<Option<Evidence>, StoreError> {
+        self.find(journal, inputs, Evidence::passed)
+    }
+
+    /// The latest complete, intact evidence for exactly `inputs`, passed or
+    /// not: for reporting a run's outcome, such as a failed check. Never a
+    /// basis for reuse or readiness; use [`Self::reusable`] and the gate.
+    pub fn latest(
+        &mut self,
+        journal: &Journal,
+        inputs: &Inputs,
+    ) -> Result<Option<Evidence>, StoreError> {
+        self.find(journal, inputs, |_| true)
+    }
+
+    fn find(
+        &mut self,
+        journal: &Journal,
+        inputs: &Inputs,
+        accept: impl Fn(&Evidence) -> bool,
+    ) -> Result<Option<Evidence>, StoreError> {
         self.sync(journal)?;
         let encoded = inputs.encode();
         let Some(records) = self.records.get(&inputs.key()) else {
@@ -205,7 +225,7 @@ impl EvidenceStore {
                 started_ms: record.started_ms,
                 finished_ms: record.finished_ms,
             };
-            if complete(&evidence) && evidence.passed() && intact(journal, record)? {
+            if complete(&evidence) && accept(&evidence) && intact(journal, record)? {
                 return Ok(Some(evidence));
             }
         }

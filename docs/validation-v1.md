@@ -13,7 +13,7 @@ approved decision. It is built ahead of two of the card's prerequisites (see
 `continuum-application` ([application-v1.md](application-v1.md)). Out of scope:
 - reusing or de-duplicating evidence across runs, and storing evidence records
   (#989, [validation-evidence-v1.md](validation-evidence-v1.md)),
-- affected-scope selection: every run is a full run (#990),
+- affected-scope selection (#990, [affected-scope-v1.md](affected-scope-v1.md)),
 - promotion authorization (#988) and promotion (#910),
 - planning which candidate to validate (#907).
 
@@ -34,7 +34,7 @@ expected base, closure, members (in order) and tree.
 | `Tools` | further probes pinned the same way (analyzers, test runners), in order |
 | `Environment` | the complete process environment, sorted by name |
 | `Policy` | the name and version of the policy the requirements come from |
-| `Scope` | `Full`, the only scope until #990 |
+| `Scope` | `Full`, or `Affected { plan }`: the digest of a #990 plan |
 | `Checks` | name, argv and timeout of each required check, in order |
 | `LogLimit` | the largest log one check may write |
 
@@ -139,7 +139,8 @@ promotion still needs authorization (#988) and an atomic expected-base check
 
 ## Provisional parts
 
-- `Scope` has the single value `Full` until #990 proves affected scopes.
+- `Scope::Affected` binds a plan digest; what the plan selects is #990's
+  ([affected-scope-v1.md](affected-scope-v1.md)).
 - Recording and reuse are #989's: see
   [validation-evidence-v1.md](validation-evidence-v1.md).
 
