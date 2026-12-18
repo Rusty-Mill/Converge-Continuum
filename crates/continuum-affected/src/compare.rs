@@ -18,6 +18,9 @@ pub enum Refusal {
     NotSubset(String),
     /// The baseline does not run exactly the full run's checks.
     BaselineChecks,
+    /// The baseline is for another base revision or execution context (the
+    /// first differing field), or is the full run's own candidate.
+    Baseline(Field),
     /// A run was cut short: comparisons need every result.
     Incomplete,
 }
@@ -49,7 +52,8 @@ impl Comparison {
 }
 
 /// Compare `affected` (run for `plan`) with `full`, a full-scope run of the
-/// same candidate, and optionally `baseline`, a full-scope run of the base.
+/// same candidate, and optionally `baseline`, a full-scope run standing for
+/// the base: same base revision and execution context, another candidate.
 pub fn compare(
     plan: &Plan,
     affected: &Evidence,
@@ -77,13 +81,7 @@ pub fn compare(
     let ran = outcomes(affected)?;
     let before = match baseline {
         None => None,
-        Some(baseline) if baseline.inputs().scope() != Scope::Full => {
-            return Err(Refusal::NotFull);
-        }
-        Some(baseline) if baseline.inputs().checks() != full.inputs().checks() => {
-            return Err(Refusal::BaselineChecks);
-        }
-        Some(baseline) => Some(outcomes(baseline)?),
+        Some(baseline) => Some(outcomes(paired_baseline(baseline, full)?)?),
     };
     let missed = after
         .iter()
@@ -110,6 +108,35 @@ pub fn compare(
         disagreed,
         unchanged,
     })
+}
+
+/// A baseline must be a full run of the same base revision, in the same
+/// execution context, with the same checks, on another candidate than `full`.
+/// That its candidate is content-equivalent to the base is the caller's
+/// statement: inputs bind the candidate tree, not the base tree.
+fn paired_baseline<'a>(baseline: &'a Evidence, full: &Evidence) -> Result<&'a Evidence, Refusal> {
+    let (b, f) = (baseline.inputs(), full.inputs());
+    if b.scope() != Scope::Full {
+        return Err(Refusal::NotFull);
+    }
+    if b.checks() != f.checks() {
+        return Err(Refusal::BaselineChecks);
+    }
+    let context = [
+        (b.repository() == f.repository(), Field::Repository),
+        (b.base() == f.base(), Field::Base),
+        (b.tree() != f.tree(), Field::Tree),
+        (b.lock() == f.lock(), Field::Lock),
+        (b.toolchain() == f.toolchain(), Field::Toolchain),
+        (b.tools() == f.tools(), Field::Tools),
+        (b.environment() == f.environment(), Field::Environment),
+        (b.policy() == f.policy(), Field::Policy),
+        (b.max_log_bytes() == f.max_log_bytes(), Field::LogLimit),
+    ];
+    match context.into_iter().find(|(same, _)| !same) {
+        Some((_, field)) => Err(Refusal::Baseline(field)),
+        None => Ok(baseline),
+    }
 }
 
 /// Each check's outcome by name; refused unless every check has a result.

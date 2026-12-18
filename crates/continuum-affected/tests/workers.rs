@@ -481,6 +481,11 @@ fn affected_runs_on_workers_match_full_runs() {
         compare(&wrong.plan, &runs[0], &runs[1], Some(&runs[0])),
         Err(Refusal::NotFull)
     );
+    assert_eq!(
+        compare(&wrong.plan, &runs[0], &runs[1], Some(&runs[1])),
+        Err(Refusal::Baseline(continuum_validation::Field::Tree)),
+        "the full run cannot stand for its own base"
+    );
 }
 
 #[test]

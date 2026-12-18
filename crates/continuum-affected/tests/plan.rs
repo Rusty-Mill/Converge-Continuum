@@ -260,6 +260,41 @@ fn without_build_scripts_only_impacted_members_are_selected() {
 }
 
 #[test]
+fn unanalyzed_path_dependencies_select_their_consumers_for_every_change() {
+    let mut w = workspace();
+    w.members
+        .retain(|p| p.name != "codegen" && p.name != "user");
+    let vendored = |source| Declared {
+        source,
+        ..dep("gen", DepKind::Build)
+    };
+    let api = w.members.iter_mut().find(|p| p.name == "api").expect("api");
+    api.dependencies
+        .push(vendored(Source::Path("vendor/gen".into())));
+    let mods = [edit("tool/data.txt")];
+    let plan = plan(&attribute(observed(1, &w), observed(2, &w), &mods));
+    assert_eq!(names(&plan), ["api", "app", "cli", "tool"]);
+    let chosen = affected(&plan);
+    assert_eq!(
+        chosen["api"],
+        BTreeSet::from([Why::UnanalyzedPath(Some("vendor/gen".into()))])
+    );
+    assert_eq!(
+        chosen["cli"],
+        BTreeSet::from([Why::UnanalyzedPathDependent("api".into())])
+    );
+
+    let kit = w.members.iter_mut().find(|p| p.name == "kit").expect("kit");
+    kit.dependencies.push(vendored(Source::OutsideRepository));
+    let plan = continuum_affected::plan(&attribute(observed(1, &w), observed(2, &w), &mods));
+    assert_eq!(
+        affected(&plan)["kit"],
+        BTreeSet::from([Why::UnanalyzedPath(None)])
+    );
+    assert!(affected(&plan)["tool"].contains(&Why::UnanalyzedPathDependent("kit".into())));
+}
+
+#[test]
 fn digest_binds_revisions_and_selection_and_scope_follows_it() {
     let a = planned(&["kernel/src/lib.rs"]);
     assert_eq!(a.digest(), planned(&["kernel/src/lib.rs"]).digest());

@@ -58,6 +58,8 @@ found per member:
 | `Impacted(side, status)` | every `continuum-deps` impact: owners of changed manifests, target roots, build scripts, contained files and non-member path dependencies, plus reverse dependencies (normal and build edges transitively, a dev edge to the dependent only; feature- and platform-gated edges included) |
 | `BuildScript` | every member with a build script, for every change: a build script may read any file, so containment cannot bound it |
 | `BuildScriptDependent(member)` | reverse dependencies of those, by the same propagation |
+| `UnanalyzedPath(path)` | every member declaring a path dependency that is not a member (excluded, vendored, or outside the repository: `None`), for every change: its targets and build script are not analyzed |
+| `UnanalyzedPathDependent(member)` | reverse dependencies of those |
 
 Manifest, feature and target edits reach the planner as a member's
 `Cargo.toml` or a target source and select that member and its dependents.
@@ -91,7 +93,13 @@ for the plan's base revision; `affected` must carry the plan's scope; both must
 agree on every other input except checks (application, candidate, group, lock,
 toolchain, tools, environment, policy, log limit) and every affected check must
 be the full run's check of that name. All runs must be complete. `baseline` is
-optional: a full run with exactly the full run's checks, standing for the base.
+optional: a full run standing for the base. It must have exactly the full
+run's checks, the same base revision and execution context (repository, lock,
+toolchain, tools, environment, policy, log limit), and another candidate tree
+than the full run (`Refusal::Baseline(field)`), so the full run cannot stand
+for its own base. That the baseline's candidate is content-equivalent to the
+base is the caller's statement: inputs bind the candidate tree, not the base
+tree.
 
 | Field | Meaning |
 | --- | --- |
@@ -101,7 +109,8 @@ optional: a full run with exactly the full run's checks, standing for the base.
 | `unchanged` | affected checks with the same outcome at baseline and in full: an upper bound on redundant work |
 
 `sound()` is no miss and no disagreement. Refusals: `WrongPlan`, `NotFull`,
-`Mismatch(field)`, `NotSubset(check)`, `BaselineChecks`, `Incomplete`.
+`Mismatch(field)`, `NotSubset(check)`, `BaselineChecks`, `Baseline(field)`,
+`Incomplete`.
 
 Failed evidence is read with `EvidenceStore::latest`, which returns the latest
 complete, intact record for exact inputs whether or not it passed. It is never
@@ -113,7 +122,8 @@ used for reuse or readiness.
 attribution): interface changes reaching reverse dependencies, dev edges
 stopping at the dependent, manifest, binary-target, test-file and contained
 edits, build-script edits, the build-script rule with and without build
-scripts, each workspace input, unknown paths, absent metadata on either side,
+scripts, consumers of excluded and out-of-repository path dependencies, each
+workspace input, unknown paths, absent metadata on either side,
 added and moved members, an empty change, digest stability and binding
 (revisions, selection), periodic widening, and check expansion.
 

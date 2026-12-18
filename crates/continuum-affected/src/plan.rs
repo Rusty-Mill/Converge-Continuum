@@ -1,6 +1,8 @@
 //! Select the workspace members a change can affect, or fall back to all.
 
-use continuum_deps::{DepKind, Evidence, Metadata, PathClass, Side, Snapshot, Status, Workspace};
+use continuum_deps::{
+    DepKind, Evidence, Metadata, PathClass, Side, Snapshot, Source, Status, Workspace,
+};
 use continuum_kernel::{GitObjectId, GitPath};
 use continuum_validation::Scope;
 use sha2::{Digest, Sha256};
@@ -40,6 +42,13 @@ pub enum Why {
     BuildScript,
     /// A selected build-script member (named) reaches it as a dependency.
     BuildScriptDependent(String),
+    /// It declares a path dependency that is not a member (repository path,
+    /// or `None` outside the repository). Its targets and build script are not
+    /// analyzed, so it may read any file: selected for every change.
+    UnanalyzedPath(Option<String>),
+    /// A member selected for an unanalyzed path dependency (named) reaches
+    /// it as a dependency.
+    UnanalyzedPathDependent(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,18 +210,35 @@ fn select(evidence: &Evidence) -> Selection {
         return Selection::Full(Fallback::NoMetadata(Side::Result));
     };
     for package in &result.members {
-        if !package.targets.iter().any(|t| t.is_build_script()) {
+        let mut seeds: Vec<Why> = package
+            .dependencies
+            .iter()
+            .filter_map(|d| match &d.source {
+                Source::Path(path) => Some(Why::UnanalyzedPath(Some(path.clone()))),
+                Source::OutsideRepository => Some(Why::UnanalyzedPath(None)),
+                _ => None,
+            })
+            .collect();
+        if package.targets.iter().any(|t| t.is_build_script()) {
+            seeds.push(Why::BuildScript);
+        }
+        if seeds.is_empty() {
             continue;
         }
+        let unanalyzed = seeds.iter().any(|w| matches!(w, Why::UnanalyzedPath(_)));
+        let built = seeds.contains(&Why::BuildScript);
         chosen
             .entry(package.name.clone())
             .or_default()
-            .insert(Why::BuildScript);
+            .extend(seeds);
         for dependent in dependents(result, &package.name) {
-            chosen
-                .entry(dependent)
-                .or_default()
-                .insert(Why::BuildScriptDependent(package.name.clone()));
+            let reasons = chosen.entry(dependent).or_default();
+            if built {
+                reasons.insert(Why::BuildScriptDependent(package.name.clone()));
+            }
+            if unanalyzed {
+                reasons.insert(Why::UnanalyzedPathDependent(package.name.clone()));
+            }
         }
     }
     if chosen.is_empty() {
