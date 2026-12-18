@@ -1,0 +1,17 @@
+[package]
+name = "continuum-agent-mcp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-coordinator = { path = "../continuum-coordinator" }
+continuum-ports = { path = "../continuum-ports" }
+# Same pinned rusty_mill commit as continuum-intel-mcp. `http` adds the
+# Streamable HTTP transport (rusty_serve), first-party like the rest.
+rusty_mcp_server = { git = "https://github.com/Rusty-Mill/rusty_mill", rev = "86f509b8bb6c1030661521a1a8c5e81fbff58ef8", features = ["http"] }
+rusty_serve = { git = "https://github.com/Rusty-Mill/rusty_mill", rev = "86f509b8bb6c1030661521a1a8c5e81fbff58ef8" }
+rusty_http = { git = "https://github.com/Rusty-Mill/rusty_mill", rev = "86f509b8bb6c1030661521a1a8c5e81fbff58ef8" }
+
+[dev-dependencies]
+continuum-journal = { path = "../continuum-journal" }
