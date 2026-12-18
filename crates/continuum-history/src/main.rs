@@ -79,7 +79,8 @@ fn reproject_cmd(a: &[String]) -> Result<(), String> {
         run_lookback_days: (source.window_start - source.run_window_start) / time::DAY,
         captured_at: source.captured_at,
     };
-    let fetch: &dyn Fetch = &RawDir::new(PathBuf::from(&a[1]), &source.pages);
+    let raw = RawDir::new(PathBuf::from(&a[1]), &source.pages).map_err(|e| e.to_string())?;
+    let fetch: &dyn Fetch = &raw;
     let mut cap = capture::capture(fetch, &req).map_err(|e| e.to_string())?;
     if cap.dataset.manifest.pages != source.pages {
         return Err("re-projection read different pages than the source manifest pins".into());

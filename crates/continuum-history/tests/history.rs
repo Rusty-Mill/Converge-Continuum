@@ -2,7 +2,7 @@ use continuum_history::capture::{self, Error, Fetch, PER_PAGE, Request};
 use continuum_history::dataset::{self, Dataset};
 use continuum_history::metrics::{self, Gap, Measure, Metric};
 use continuum_history::model::{Attribution, Event, Kind, Pr, Run, Trigger};
-use continuum_history::raw::RawDir;
+use continuum_history::raw::{PinError, RawDir};
 use continuum_history::report::{self, summarize};
 use continuum_history::time::{self, DAY, Ts};
 use serde_json::{Value, json};
@@ -527,18 +527,73 @@ fn reprojects_offline_from_kept_raw_responses_only_when_pinned_bytes_match() {
         .expect("keep");
     }
     let pages = &cap.dataset.manifest.pages;
-    let again = capture::capture(&RawDir::new(raw.0.clone(), pages), &request()).expect("offline");
+    let again = capture::capture(
+        &RawDir::new(raw.0.clone(), pages).expect("pins"),
+        &request(),
+    )
+    .expect("offline");
     assert_eq!(again.dataset, cap.dataset);
 
     let first = &pages[0];
     fs::write(raw.0.join(format!("{}.json", first.sha256)), b"[]").expect("tamper");
-    let err = capture::capture(&RawDir::new(raw.0.clone(), pages), &request())
-        .err()
-        .expect("refused");
+    let err = capture::capture(
+        &RawDir::new(raw.0.clone(), pages).expect("pins"),
+        &request(),
+    )
+    .err()
+    .expect("refused");
     assert!(matches!(err, Error::Fetch { .. }), "{err}");
     assert!(
         RawDir::new(raw.0.clone(), pages)
+            .expect("pins")
             .get("repos/o/r/unpinned")
             .is_err()
     );
+}
+
+fn pin(path: &str, digest: &str) -> dataset::Page {
+    dataset::Page {
+        path: path.into(),
+        sha256: digest.into(),
+        items: 1,
+    }
+}
+
+#[test]
+fn raw_dir_refuses_bad_pins_before_any_io() {
+    // The directory does not exist: refusing with a pin error proves nothing was read.
+    let missing = std::env::temp_dir().join("continuum-history-never-created");
+    for digest in [
+        "../../etc/passwd",
+        "ABC",
+        &"A".repeat(64),
+        &format!("{}/", "a".repeat(63)),
+    ] {
+        let err = RawDir::new(missing.clone(), &[pin("p", digest)]).expect_err("refused");
+        assert!(matches!(err, PinError::Digest { .. }), "{digest}: {err}");
+    }
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let err = RawDir::new(missing.clone(), &[pin("p", &a), pin("p", &b)]).expect_err("refused");
+    assert!(matches!(err, PinError::Conflict { .. }), "{err}");
+    // Repeating the same pin is fine; only then is the directory resolved.
+    let err = RawDir::new(missing, &[pin("p", &a), pin("p", &a)]).expect_err("no dir");
+    assert!(matches!(err, PinError::Dir { .. }), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_dir_refuses_entries_resolving_outside_the_directory() {
+    let root = TempDir::new("escape");
+    let (raw, outside) = (root.0.join("raw"), root.0.join("outside"));
+    fs::create_dir_all(&raw).expect("raw");
+    fs::create_dir_all(&outside).expect("outside");
+    let bytes = b"[]";
+    let digest = dataset::sha256(bytes);
+    let target = outside.join("page.json");
+    fs::write(&target, bytes).expect("outside file");
+    std::os::unix::fs::symlink(&target, raw.join(format!("{digest}.json"))).expect("link");
+    let dir = RawDir::new(raw, &[pin("p", &digest)]).expect("pins");
+    // The outside bytes would match the pin; the boundary refuses them anyway.
+    let err = dir.get("p").expect_err("refused");
+    assert!(err.contains("outside the raw directory"), "{err}");
 }

@@ -48,9 +48,12 @@ responses. `gh` must be signed in; the tool only runs `gh api -X GET`.
   capture. Nothing is written.
 - **Offline re-projection.** `reproject <dataset_dir> <raw_dir> <out_dir>`
   replays a capture from its kept raw responses, using the same request and
-  capture time. It serves only paths the source manifest pins, and only bytes
-  that still match their digests. It fails if it would read a different set of
-  pages. A change to projection or attribution can therefore be applied to a
+  capture time. Before reading anything, it checks that every pinned digest is
+  64 lower-case hex characters and that no path is pinned twice with different
+  digests. It then serves only pinned paths, only from regular files that
+  resolve directly inside the raw directory (symlinks out of it are refused),
+  and only bytes that still match their digests. It fails if it would read a
+  different set of pages. A change to projection or attribution can therefore be applied to a
   pinned dataset without recapturing it live.
 
 ## Dataset
