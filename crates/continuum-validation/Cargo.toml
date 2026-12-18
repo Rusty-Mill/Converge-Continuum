@@ -8,10 +8,13 @@ publish = false
 continuum-application = { path = "../continuum-application" }
 continuum-closure = { path = "../continuum-closure" }
 continuum-git = { path = "../continuum-git" }
+continuum-group = { path = "../continuum-group" }
+continuum-journal = { path = "../continuum-journal" }
 continuum-kernel = { path = "../continuum-kernel" }
 continuum-store = { path = "../continuum-store" }
 continuum-worktree = { path = "../continuum-worktree" }
 sha2 = "0.10.9"
 
 [dev-dependencies]
+continuum-transaction = { path = "../continuum-transaction" }
 continuum-ports = { path = "../continuum-ports" }

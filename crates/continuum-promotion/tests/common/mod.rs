@@ -96,6 +96,7 @@ impl Agent {
         .expect("probe");
         let requirements = Requirements {
             toolchain: Toolchain::new(probe, "tool 1").expect("toolchain"),
+            tools: Vec::new(),
             environment: vec![("PATH".into(), std::env::var("PATH").expect("PATH"))],
             policy: CheckPolicy::new("default", "1").expect("policy"),
             scope: Scope::Full,

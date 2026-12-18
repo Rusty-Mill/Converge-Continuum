@@ -84,6 +84,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-coordinator"
+version = "0.1.0"
+dependencies = [
+ "continuum-journal",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-deps"
 version = "0.1.0"
 dependencies = [
@@ -287,9 +295,12 @@ dependencies = [
  "continuum-application",
  "continuum-closure",
  "continuum-git",
+ "continuum-group",
+ "continuum-journal",
  "continuum-kernel",
  "continuum-ports",
  "continuum-store",
+ "continuum-transaction",
  "continuum-worktree",
  "sha2",
 ]

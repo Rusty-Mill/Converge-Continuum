@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::evidence::{CheckResult, Evidence, FsArtifacts, Status};
-use crate::inputs::{Check, Field, Inputs};
+use crate::inputs::{Check, Field, Inputs, Toolchain};
 use crate::{Error, tree};
 
 const RUNNER: &str = concat!("continuum-validation ", env!("CARGO_PKG_VERSION"));
@@ -19,8 +19,8 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Validate `worktree` against `inputs`, storing logs in `artifacts`.
 ///
-/// Before any check runs, the worktree's candidate, its lock file and the
-/// toolchain probe must match `inputs`; otherwise nothing runs and the
+/// Before any check runs, the worktree's candidate, its lock file, the
+/// toolchain probe and every tool probe must match `inputs`; otherwise nothing runs and the
 /// mismatched [`Field`] is returned. Each check then runs with exactly the
 /// bound environment, no stdin, and its own timeout and log limit. Setting
 /// `cancel` stops the running check and the run; set before the first check
@@ -40,8 +40,13 @@ pub fn run(
         return Err(Error::Mismatch(Field::Tree));
     }
     verify_lock(dir, inputs)?;
-    verify_toolchain(dir, inputs, artifacts, cancel)?;
-    unchanged(dir, inputs, artifacts)?;
+    let tools = std::iter::once((inputs.toolchain(), Field::Toolchain))
+        .chain(inputs.tools().iter().map(|tool| (tool, Field::Tools)));
+    for (tool, field) in tools {
+        verify_tool(dir, inputs, tool, field, artifacts, cancel)?;
+        // Before the next process starts, so a probe cannot change the candidate.
+        unchanged(dir, inputs, artifacts)?;
+    }
     if cancel.load(Ordering::SeqCst) {
         return Err(Error::Canceled);
     }
@@ -60,7 +65,7 @@ pub fn run(
     Ok(Evidence {
         inputs: inputs.clone(),
         results,
-        runner: RUNNER,
+        runner: RUNNER.to_owned(),
         started_ms,
         finished_ms: now_ms(),
     })
@@ -88,22 +93,18 @@ fn verify_lock(dir: &Path, inputs: &Inputs) -> Result<(), Error> {
     }
 }
 
-fn verify_toolchain(
+/// Run `tool`'s probe; its trimmed stdout must equal the pinned version.
+fn verify_tool(
     dir: &Path,
     inputs: &Inputs,
+    tool: &Toolchain,
+    field: Field,
     artifacts: &FsArtifacts,
     cancel: &AtomicBool,
 ) -> Result<(), Error> {
-    let toolchain = inputs.toolchain();
     let out = Output::create(artifacts.staging())?;
-    let child = spawn(dir, inputs, toolchain.probe(), &out.file, Stdio::null())?;
-    let (status, _) = supervise(
-        child,
-        toolchain.probe(),
-        &out,
-        inputs.max_log_bytes(),
-        cancel,
-    )?;
+    let child = spawn(dir, inputs, tool.probe(), &out.file, Stdio::null())?;
+    let (status, _) = supervise(child, tool.probe(), &out, inputs.max_log_bytes(), cancel)?;
     let printed = out.finish(inputs.max_log_bytes())?;
     if status == Status::Canceled {
         return Err(Error::Canceled);
@@ -112,10 +113,10 @@ fn verify_toolchain(
     // here and never compared as a prefix.
     let matches = status == Status::Passed
         && printed.len() as u64 <= inputs.max_log_bytes()
-        && String::from_utf8_lossy(&printed).trim() == toolchain.expected();
+        && String::from_utf8_lossy(&printed).trim() == tool.expected();
     match matches {
         true => Ok(()),
-        false => Err(Error::Mismatch(Field::Toolchain)),
+        false => Err(Error::Mismatch(field)),
     }
 }
 

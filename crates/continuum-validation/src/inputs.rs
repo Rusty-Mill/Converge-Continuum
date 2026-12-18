@@ -2,6 +2,7 @@
 
 use continuum_application::{Application, ApplicationId, Outcome};
 use continuum_closure::ClosureId;
+use continuum_group::{GroupId, Provenance};
 use continuum_kernel::{ChangeId, GitObjectId};
 use continuum_worktree::Candidate;
 use sha2::{Digest, Sha256};
@@ -12,7 +13,7 @@ use std::time::Duration;
 use crate::Error;
 
 /// Validation record schema; bound into every key.
-pub const VALIDATION_SCHEMA: u16 = 1;
+pub const VALIDATION_SCHEMA: u16 = 2;
 /// Longest accepted name, argument, version or environment entry, in bytes.
 pub const MAX_TEXT_BYTES: usize = 4096;
 
@@ -27,8 +28,10 @@ pub enum Field {
     Closure,
     Members,
     Tree,
+    Group,
     Lock,
     Toolchain,
+    Tools,
     Environment,
     Policy,
     Scope,
@@ -155,6 +158,9 @@ impl Lock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Requirements {
     pub toolchain: Toolchain,
+    /// Further pinned tools, such as analyzers and test runners, each probed
+    /// and compared exactly like the toolchain, in this order.
+    pub tools: Vec<Toolchain>,
     /// The complete environment of every process. Nothing is inherited, so
     /// `PATH` and `HOME` must be given if the checks need them.
     pub environment: Vec<(String, String)>,
@@ -175,8 +181,12 @@ pub struct Inputs {
     closure: ClosureId,
     members: Vec<ChangeId>,
     tree: GitObjectId,
+    /// The integration group the candidate was built for; its identity binds
+    /// every member's exact transaction version and manifest digest.
+    group: Option<GroupId>,
     lock: Lock,
     toolchain: Toolchain,
+    tools: Vec<Toolchain>,
     environment: Vec<(String, String)>,
     policy: Policy,
     scope: Scope,
@@ -215,6 +225,7 @@ impl Inputs {
         }
         let Requirements {
             toolchain,
+            tools,
             environment,
             policy,
             scope,
@@ -228,8 +239,10 @@ impl Inputs {
             closure: candidate.closure.clone(),
             members: candidate.applied.clone(),
             tree: candidate.tree.clone(),
+            group: None,
             lock,
             toolchain,
+            tools,
             environment: environment_checked(environment)?,
             policy,
             scope,
@@ -239,6 +252,25 @@ impl Inputs {
                 n => n,
             },
         })
+    }
+
+    /// Bind the integration group the candidate was materialized for. Refused
+    /// with `Mismatch` unless the group's provenance names this closure and
+    /// exactly these members in this order, and with `Invalid` if a group is
+    /// already bound.
+    pub fn in_group(mut self, provenance: &Provenance) -> Result<Self, Error> {
+        if self.group.is_some() {
+            return Err(Error::Invalid("group already bound"));
+        }
+        if provenance.closure != self.closure {
+            return Err(Error::Mismatch(Field::Closure));
+        }
+        let applied = provenance.applied.iter().map(|(change, _)| change);
+        if !applied.eq(self.members.iter()) {
+            return Err(Error::Mismatch(Field::Members));
+        }
+        self.group = Some(provenance.group);
+        Ok(self)
     }
 
     pub fn application(&self) -> &ApplicationId {
@@ -252,14 +284,28 @@ impl Inputs {
     pub fn base(&self) -> &GitObjectId {
         &self.base
     }
+    pub fn closure(&self) -> &ClosureId {
+        &self.closure
+    }
+    /// The applied changes, in application order.
+    pub fn members(&self) -> &[ChangeId] {
+        &self.members
+    }
     pub fn tree(&self) -> &GitObjectId {
         &self.tree
+    }
+    /// The bound integration group, if the candidate was built for one.
+    pub fn group(&self) -> Option<&GroupId> {
+        self.group.as_ref()
     }
     pub fn lock(&self) -> &Lock {
         &self.lock
     }
     pub fn toolchain(&self) -> &Toolchain {
         &self.toolchain
+    }
+    pub fn tools(&self) -> &[Toolchain] {
+        &self.tools
     }
     pub fn environment(&self) -> &[(String, String)] {
         &self.environment
@@ -296,8 +342,10 @@ impl Inputs {
             (self.closure == other.closure, Field::Closure),
             (self.members == other.members, Field::Members),
             (self.tree == other.tree, Field::Tree),
+            (self.group == other.group, Field::Group),
             (self.lock == other.lock, Field::Lock),
             (self.toolchain == other.toolchain, Field::Toolchain),
+            (self.tools == other.tools, Field::Tools),
             (self.environment == other.environment, Field::Environment),
             (self.policy == other.policy, Field::Policy),
             (self.scope == other.scope, Field::Scope),
@@ -310,47 +358,66 @@ impl Inputs {
 
     /// SHA-256 over the canonical encoding of every input.
     pub fn key(&self) -> ValidationKey {
-        let mut hash = Sha256::new();
-        hash.update(DOMAIN);
-        hash.update(VALIDATION_SCHEMA.to_be_bytes());
-        hash.update(self.application.digest());
-        field(&mut hash, self.repository.as_bytes());
-        object(&mut hash, &self.base);
-        hash.update(self.closure.digest());
-        hash.update((self.members.len() as u64).to_be_bytes());
+        ValidationKey::of_encoding(&self.encode())
+    }
+
+    /// The canonical encoding: the domain tag, the schema, then every input,
+    /// length-prefixed. Injective, so equal encodings mean equal inputs; the
+    /// evidence store compares these bytes, not only the key, before reuse.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1024);
+        out.extend_from_slice(DOMAIN);
+        out.extend_from_slice(&VALIDATION_SCHEMA.to_be_bytes());
+        out.extend_from_slice(self.application.digest());
+        field(&mut out, self.repository.as_bytes());
+        object(&mut out, &self.base);
+        out.extend_from_slice(self.closure.digest());
+        count(&mut out, self.members.len());
         for member in &self.members {
-            hash.update(member.schema_version().to_be_bytes());
-            hash.update([member.hash_algorithm()]);
-            hash.update(member.digest());
+            out.extend_from_slice(&member.schema_version().to_be_bytes());
+            out.push(member.hash_algorithm());
+            out.extend_from_slice(member.digest());
         }
-        object(&mut hash, &self.tree);
-        field(&mut hash, self.lock.path.as_bytes());
-        hash.update(self.lock.sha256);
-        check(&mut hash, &self.toolchain.probe);
-        field(&mut hash, self.toolchain.expected.as_bytes());
-        hash.update((self.environment.len() as u64).to_be_bytes());
+        object(&mut out, &self.tree);
+        match &self.group {
+            None => out.push(0),
+            Some(group) => {
+                out.push(1);
+                out.extend_from_slice(&group.0);
+            }
+        }
+        field(&mut out, self.lock.path.as_bytes());
+        out.extend_from_slice(&self.lock.sha256);
+        tool(&mut out, &self.toolchain);
+        count(&mut out, self.tools.len());
+        self.tools.iter().for_each(|t| tool(&mut out, t));
+        count(&mut out, self.environment.len());
         for (name, value) in &self.environment {
-            field(&mut hash, name.as_bytes());
-            field(&mut hash, value.as_bytes());
+            field(&mut out, name.as_bytes());
+            field(&mut out, value.as_bytes());
         }
-        field(&mut hash, self.policy.name.as_bytes());
-        field(&mut hash, self.policy.version.as_bytes());
-        hash.update(match self.scope {
-            Scope::Full => [0u8],
+        field(&mut out, self.policy.name.as_bytes());
+        field(&mut out, self.policy.version.as_bytes());
+        out.push(match self.scope {
+            Scope::Full => 0,
         });
-        hash.update((self.checks.len() as u64).to_be_bytes());
-        self.checks.iter().for_each(|c| check(&mut hash, c));
-        hash.update(self.max_log_bytes.to_be_bytes());
-        ValidationKey(hash.finalize().into())
+        count(&mut out, self.checks.len());
+        self.checks.iter().for_each(|c| check(&mut out, c));
+        out.extend_from_slice(&self.max_log_bytes.to_be_bytes());
+        out
     }
 }
 
 /// Identity of one exact set of validation inputs. Equal keys mean equal
-/// inputs; nothing here reuses evidence across keys (that is #989's).
+/// inputs. Reuse also compares the full encoding (see [`crate::EvidenceStore`]).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ValidationKey([u8; 32]);
 
 impl ValidationKey {
+    /// The key of a canonical input encoding (see [`Inputs::key`]).
+    pub(crate) fn of_encoding(encoding: &[u8]) -> Self {
+        Self(Sha256::digest(encoding).into())
+    }
     pub fn digest(&self) -> &[u8; 32] {
         &self.0
     }
@@ -397,22 +464,28 @@ fn checks_checked(checks: Vec<Check>) -> Result<Vec<Check>, Error> {
 }
 
 /// Length-prefixed, so adjacent fields cannot run into each other.
-fn field(hash: &mut Sha256, bytes: &[u8]) {
-    hash.update((bytes.len() as u64).to_be_bytes());
-    hash.update(bytes);
+fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+    count(out, bytes.len());
+    out.extend_from_slice(bytes);
 }
 
-fn object(hash: &mut Sha256, id: &GitObjectId) {
-    hash.update([id.format()]);
-    field(hash, id.as_bytes());
+fn count(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&(n as u64).to_be_bytes());
 }
 
-fn check(hash: &mut Sha256, check: &Check) {
-    field(hash, check.name.as_bytes());
-    hash.update((check.argv.len() as u64).to_be_bytes());
-    check
-        .argv
-        .iter()
-        .for_each(|arg| field(hash, arg.as_bytes()));
-    hash.update((check.timeout.as_millis() as u64).to_be_bytes());
+fn object(out: &mut Vec<u8>, id: &GitObjectId) {
+    out.push(id.format());
+    field(out, id.as_bytes());
+}
+
+fn tool(out: &mut Vec<u8>, tool: &Toolchain) {
+    check(out, &tool.probe);
+    field(out, tool.expected.as_bytes());
+}
+
+fn check(out: &mut Vec<u8>, check: &Check) {
+    field(out, check.name.as_bytes());
+    count(out, check.argv.len());
+    check.argv.iter().for_each(|arg| field(out, arg.as_bytes()));
+    out.extend_from_slice(&(check.timeout.as_millis() as u64).to_be_bytes());
 }
