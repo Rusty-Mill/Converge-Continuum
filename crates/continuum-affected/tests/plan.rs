@@ -1,5 +1,5 @@
 //! Planning over hand-built workspaces, attributed by `continuum-deps`.
-use continuum_affected::{Fallback, Plan, Selection, Template, Why, checks, plan};
+use continuum_affected::{ChecksError, Fallback, Plan, Selection, Template, Why, checks, plan};
 use continuum_deps::{
     Analyzer, Declared, DepKind, Metadata, Package, Side, Snapshot, Source, Status, Target,
     Workspace, attribute,
@@ -223,6 +223,29 @@ fn missing_metadata_falls_back_to_full() {
     let no_base = plan(&attribute(absent(0xaa), observed(0xbb, &w), &mods));
     assert_eq!(fallback(&no_base), Fallback::NoMetadata(Side::Base));
     assert_eq!(no_base.selected().len(), 8);
+}
+
+#[test]
+fn missing_result_metadata_is_refused_not_expanded_into_no_checks() {
+    let w = workspace();
+    let mods = [edit("kernel/src/lib.rs")];
+    let template =
+        [Template::new("check", &["cargo", "check"], Duration::from_secs(60)).expect("template")];
+    let no_result = plan(&attribute(observed(0xaa, &w), absent(0xbb), &mods));
+    assert!(matches!(
+        checks(&no_result, &template),
+        Err(ChecksError::ResultMetadataUnavailable)
+    ));
+    let periodic = no_result.widen(Fallback::Periodic);
+    assert!(matches!(
+        checks(&periodic, &template),
+        Err(ChecksError::ResultMetadataUnavailable)
+    ));
+    // Absent base metadata with a known result roster keeps the full run.
+    let no_base = plan(&attribute(absent(0xaa), observed(0xbb, &w), &mods));
+    let full = checks(&no_base, &template).expect("result roster known");
+    assert_eq!(full.len(), 8);
+    assert!(full.iter().any(|c| c.name() == "check:kernel"));
 }
 
 #[test]

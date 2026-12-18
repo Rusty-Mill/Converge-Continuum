@@ -16,6 +16,6 @@ mod checks;
 mod compare;
 mod plan;
 
-pub use checks::{Template, checks};
+pub use checks::{ChecksError, Template, checks};
 pub use compare::{Comparison, Refusal, compare};
 pub use plan::{Fallback, PLAN_SCHEMA, Plan, Selection, Why, plan};

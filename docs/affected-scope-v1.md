@@ -80,6 +80,13 @@ check per selected member, members sorted, templates in order: name
 separate templates (`--all-features`, `--no-default-features`, a
 `--target`).
 
+A plan with no result-side member roster (result metadata absent, so
+`Full(NoMetadata(Result))`, or widened from one) has no full run to name:
+`checks` refuses it with `ChecksError::ResultMetadataUnavailable` instead of
+returning no checks. It never substitutes the base roster; the result's
+metadata must be fixed first. Absent *base* metadata with a known result
+roster still expands to the full run.
+
 Each check builds one package, so Cargo (resolver 2 or later) resolves features
 for that package alone in both runs: an affected check is byte-for-byte the
 full run's check of the same name, and an affected run's checks are a subset
@@ -124,7 +131,9 @@ stopping at the dependent, manifest, binary-target, test-file and contained
 edits, build-script edits, the build-script rule with and without build
 scripts, consumers of excluded and out-of-repository path dependencies, each
 workspace input, unknown paths, absent metadata on either side,
-added and moved members, an empty change, digest stability and binding
+added and moved members, an empty change, the typed refusal for absent
+result metadata (also after widening) and the full run kept for absent base
+metadata, digest stability and binding
 (revisions, selection), periodic widening, and check expansion.
 
 `tests/workers.rs` (the periodic comparison fixture): a five-member Cargo
@@ -139,7 +148,8 @@ runs execute `cargo check --offline --locked --all-targets -p <member>` on two
 | `kernel` changes `value()` to `u64` | api, cli, codegen, kernel | api and cli fail in both; 4 run, 1 skipped, 0 missed, unchanged codegen and kernel |
 | `tool/data.txt` breaks codegen's build script | codegen, tool | codegen fails in both; dependency evidence alone sees only tool, the build-script rule catches it; 2 run, 3 skipped, 0 missed |
 | the kernel change planned as if only `tool` changed | codegen, tool | missed `check:api`, `check:cli`: the comparison reports an analysis miss |
-| `Cargo.lock` edit, root `README.md` | full | `WorkspaceInput`, `Unknown` |
+| `Cargo.lock` edit, root `README.md` | full | `WorkspaceInput`, `Unknown`; binds as `Scope::Full` inputs with every member's check |
+| root `Cargo.toml` broken | full, no roster | `NoMetadata(Result)`; `checks` refuses with `ResultMetadataUnavailable` |
 
 ## Limits
 

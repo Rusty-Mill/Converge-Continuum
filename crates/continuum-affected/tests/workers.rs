@@ -6,7 +6,7 @@
 mod support;
 
 use continuum_affected::{
-    Comparison, Fallback, Plan, Refusal, Selection, Template, checks, compare, plan,
+    ChecksError, Comparison, Fallback, Plan, Refusal, Selection, Template, checks, compare, plan,
 };
 use continuum_application::{Application, Attempt, Report, Strategy};
 use continuum_closure::{Closure, resolve};
@@ -508,5 +508,25 @@ fn real_metadata_falls_back_for_lock_files_and_unknown_paths() {
         assert_eq!(path.as_bytes(), expected.as_bytes());
         assert_eq!(case.plan.scope(), Scope::Full);
         assert_eq!(case.plan.selected().len(), 5);
+        // Planner to validation: the full fallback binds as full inputs.
+        let inputs = bench.inputs(&case, &case.plan);
+        assert_eq!(inputs.scope(), Scope::Full);
+        assert_eq!(inputs.checks().len(), 5);
     }
+}
+
+#[test]
+fn missing_result_metadata_is_refused_before_validation() {
+    let bench = Bench::new();
+    let change = bench.change(&[("Cargo.toml", b"[workspace\n".as_slice())]);
+    let case = bench.case(&change, None);
+    assert_eq!(
+        case.plan.selection(),
+        &Selection::Full(Fallback::NoMetadata(continuum_deps::Side::Result))
+    );
+    assert!(case.plan.members().is_empty());
+    assert!(matches!(
+        checks(&case.plan, &bench.templates),
+        Err(ChecksError::ResultMetadataUnavailable)
+    ));
 }
