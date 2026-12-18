@@ -125,6 +125,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-history"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-impact"
 version = "0.1.0"
 dependencies = [
