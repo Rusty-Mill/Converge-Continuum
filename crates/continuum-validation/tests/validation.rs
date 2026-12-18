@@ -1,118 +1,19 @@
 //! The runner and gate against real candidate worktrees from `continuum-worktree`.
-#[path = "../../continuum-worktree/tests/support/mod.rs"]
-mod support;
+mod common;
 
+use common::support::put;
+use common::*;
 use continuum_application::{Application, Attempt, Conflict, Report, Strategy};
-use continuum_closure::{Closure, resolve};
 use continuum_kernel::GitPath;
 use continuum_ports::Principal;
 use continuum_validation::{
     Artifacts, Check, Error, Evidence, Field, FsArtifacts, Inputs, Lock, Policy, Refusal,
     Requirements, Scope, Status, Toolchain, gate, run,
 };
-use continuum_worktree::{CandidateWorktree, prepare};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use support::{Memory, Repo, put};
-
-const LOCK: &[u8] = b"# lock v1\n";
-const SECOND: Duration = Duration::from_secs(1);
-
-/// A mainline with a lock file, two independent changes and their candidates.
-struct Fixture {
-    repo: Repo,
-    main: String,
-    a: continuum_kernel::PublishedChange,
-    b: continuum_kernel::PublishedChange,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let repo = Repo::new();
-        let main = repo.commit(
-            None,
-            &[
-                put("100644", "Cargo.lock", LOCK),
-                put("100644", "a.txt", b"a0\n"),
-                put("100644", "b.txt", b"b0\n"),
-            ],
-        );
-        repo.set_main(&main);
-        let a = repo.commit(Some(&main), &[put("100644", "a.txt", b"a1\n")]);
-        let b = repo.commit(Some(&main), &[put("100644", "b.txt", b"b1\n")]);
-        let (a, b) = (repo.change(&a, &[]), repo.change(&b, &[]));
-        Self { repo, main, a, b }
-    }
-
-    fn closure(&self, at: &str, members: &[&continuum_kernel::PublishedChange]) -> Closure {
-        let ids: Vec<_> = members.iter().map(|c| c.id().clone()).collect();
-        resolve(&Memory::with(members), &self.repo.target(at), &ids).expect("closure")
-    }
-
-    fn group(&self) -> Closure {
-        self.closure(&self.main, &[&self.a, &self.b])
-    }
-
-    fn prepare(&self, closure: &Closure) -> CandidateWorktree {
-        prepare(&self.repo.dir(), &self.repo.scratch(), closure).expect("prepare")
-    }
-
-    fn artifacts(&self) -> FsArtifacts {
-        FsArtifacts::open(&self.repo.root.join("artifacts")).expect("artifacts")
-    }
-}
-
-fn applied(closure: &Closure, worktree: &CandidateWorktree, actor: &str) -> Application {
-    let candidate = worktree.candidate();
-    let strategy = Strategy::new("exact-path", candidate.git_version.as_str()).expect("strategy");
-    let actor = Principal::new(actor).expect("principal");
-    Attempt::begin(closure, strategy, actor)
-        .finish(
-            &candidate.base_revision,
-            Report::Applied {
-                tree: candidate.tree.clone(),
-                evidence: Vec::new(),
-            },
-        )
-        .expect("finish")
-}
-
-fn sh(name: &str, script: &str) -> Check {
-    Check::new(name, &["sh", "-c", script], 10 * SECOND).expect("check")
-}
-
-fn requirements(checks: Vec<Check>) -> Requirements {
-    Requirements {
-        toolchain: Toolchain::new(sh("probe", "echo tool 1.0"), "tool 1.0").expect("toolchain"),
-        environment: vec![
-            ("PATH".into(), std::env::var("PATH").expect("PATH")),
-            ("PROFILE".into(), "release".into()),
-        ],
-        policy: Policy::new("default", "1").expect("policy"),
-        scope: Scope::Full,
-        checks,
-        max_log_bytes: 4096,
-    }
-}
-
-/// Both changes must be present for `combined` to pass.
-fn standard() -> Vec<Check> {
-    vec![
-        sh("build", "grep -q a1 a.txt && echo built"),
-        sh("combined", "grep -q a1 a.txt && grep -q b1 b.txt"),
-    ]
-}
-
-fn bind(application: &Application, worktree: &CandidateWorktree, req: Requirements) -> Inputs {
-    let lock = Lock::of("Cargo.lock", LOCK).expect("lock");
-    Inputs::bind(application, worktree.candidate(), lock, req).expect("bind")
-}
-
-fn validate(worktree: &CandidateWorktree, inputs: &Inputs, artifacts: &FsArtifacts) -> Evidence {
-    run(worktree, inputs, artifacts, &AtomicBool::new(false)).expect("run")
-}
 
 fn statuses(evidence: &Evidence) -> Vec<Status> {
     evidence

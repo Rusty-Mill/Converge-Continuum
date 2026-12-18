@@ -9,14 +9,22 @@
 //! unless complete evidence for exactly the required inputs shows every check
 //! passed and every log is intact. Passing is technical readiness, never
 //! authorization. See `docs/validation-v1.md`.
+//!
+//! [`EvidenceStore`] records complete evidence in the shared journal, logs
+//! first, and reuses it only for byte-identical inputs. [`obtain`] runs each
+//! key at most once among equivalent requests in flight ([`Coalescer`]).
+//! See `docs/validation-evidence-v1.md`.
 #![forbid(unsafe_code)]
 
+mod coalesce;
 mod evidence;
 mod gate;
 mod inputs;
 mod run;
+mod store;
 mod tree;
 
+pub use coalesce::{Coalescer, Follow, Lead, ObtainError, Obtained, Turn, obtain};
 pub use evidence::{Artifacts, CheckResult, Evidence, FsArtifacts, LogRef, Status};
 pub use gate::{Ready, Refusal, gate};
 pub use inputs::{
@@ -24,6 +32,7 @@ pub use inputs::{
     VALIDATION_SCHEMA, ValidationKey,
 };
 pub use run::run;
+pub use store::{EVIDENCE_KIND, EVIDENCE_SCHEMA, EvidenceStore, JournalLogs, StoreError};
 
 use continuum_store::durable::FsError;
 use std::fmt;

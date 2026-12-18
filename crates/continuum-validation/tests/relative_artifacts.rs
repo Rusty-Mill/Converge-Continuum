@@ -49,6 +49,7 @@ fn a_relative_artifact_directory_resolves_against_the_caller() {
     };
     let requirements = Requirements {
         toolchain: Toolchain::new(check("echo t"), "t").expect("toolchain"),
+        tools: Vec::new(),
         environment: vec![("PATH".into(), std::env::var("PATH").expect("PATH"))],
         policy: Policy::new("default", "1").expect("policy"),
         scope: Scope::Full,
