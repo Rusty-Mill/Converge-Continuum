@@ -2,8 +2,8 @@
 //! subscribable resource per stream.
 
 use crate::wire::{self, Refusal};
-use crate::{Gateway, parse_uri, stream_uri, uri::TEMPLATE};
-use continuum_ports::{AuthContext, EventPort, Permission};
+use crate::{Gateway, Jobs, parse_uri, stream_uri, uri::TEMPLATE};
+use continuum_ports::{AuthContext, EventPort, ExecutionPort, Permission};
 use rusty_mcp_server::json::Value;
 use rusty_mcp_server::proto::{
     CallToolParams, CallToolResult, ContentBlock, ErrorCode, ErrorData, ReadResourceParams,
@@ -35,39 +35,54 @@ enum ToolKind {
     Read,
     Snapshot,
     Publish,
+    Submit,
+    Job,
 }
 
 impl ToolKind {
-    const ALL: [Self; 3] = [Self::Read, Self::Snapshot, Self::Publish];
+    const EVENTS: [Self; 3] = [Self::Read, Self::Snapshot, Self::Publish];
+    const JOBS: [Self; 2] = [Self::Submit, Self::Job];
 
     fn name(self) -> &'static str {
         match self {
             Self::Read => "events_read",
             Self::Snapshot => "events_snapshot",
             Self::Publish => "events_publish",
+            Self::Submit => "jobs_submit",
+            Self::Job => "job_get",
         }
     }
 }
 
 struct Shared<P> {
     gateway: Arc<Gateway<P>>,
+    jobs: Option<Jobs>,
     auth: Arc<dyn Authenticate>,
     changes: ChangeBroadcaster,
 }
 
 /// A server offering `events_read`, `events_snapshot` and `events_publish`, and
 /// each stream as a resource whose updates `changes` announces after every new
-/// publication. Subscribing needs `ReadEvents` on the stream's repository.
+/// publication. Subscribing needs `ReadEvents` on the stream's repository. With
+/// an execution port in `jobs`, it also offers `jobs_submit` and `job_get`,
+/// bound here to the gateway's meter so every tool shares one budget.
 pub fn server<P>(
     gateway: Arc<Gateway<P>>,
+    jobs: Option<Box<dyn ExecutionPort + Send + Sync>>,
     auth: Arc<dyn Authenticate>,
     changes: &ChangeBroadcaster,
 ) -> Result<Server, BuildError>
 where
     P: EventPort + Send + Sync + 'static,
 {
+    let jobs = jobs.map(|port| gateway.jobs(port));
+    let kinds: Vec<ToolKind> = match jobs {
+        Some(_) => ToolKind::EVENTS.into_iter().chain(ToolKind::JOBS).collect(),
+        None => ToolKind::EVENTS.to_vec(),
+    };
     let shared = Arc::new(Shared {
         gateway,
+        jobs,
         auth,
         changes: changes.clone(),
     });
@@ -79,7 +94,7 @@ where
         )
         .resource_source(Streams(Arc::clone(&shared)))
         .notify_changes(changes, ChangeKinds::all_resources());
-    ToolKind::ALL
+    kinds
         .into_iter()
         .fold(builder, |builder, kind| {
             let shared = Arc::clone(&shared);
@@ -123,6 +138,18 @@ fn run<P: EventPort>(
             }
             Ok(wire::appended(&a.stream, &appended))
         }),
+        ToolKind::Submit => jobs(shared).and_then(|jobs| {
+            let a = wire::submit_args(args)?;
+            jobs.submit(&auth, &a.key, &a.spec)
+                .map(|s| wire::submission(&s))
+                .map_err(|e| wire::refusal(&e))
+        }),
+        ToolKind::Job => jobs(shared).and_then(|jobs| {
+            let id = wire::job_args(args)?;
+            jobs.job(&auth, &id)
+                .map(|j| wire::job(&j))
+                .map_err(|e| wire::refusal(&e))
+        }),
     };
     match answer {
         Ok(value) => CallToolResult {
@@ -132,6 +159,14 @@ fn run<P: EventPort>(
         },
         Err(refusal) => failure(&refusal),
     }
+}
+
+/// Job tools are registered only with jobs, so this is a guard, not a path.
+fn jobs<P>(shared: &Shared<P>) -> Result<&Jobs, Refusal> {
+    shared
+        .jobs
+        .as_ref()
+        .ok_or_else(|| Refusal::not_offered("this server offers no job tools"))
 }
 
 /// A tool failure is a result the agent can read, not a protocol error.
@@ -240,6 +275,26 @@ fn tool(kind: ToolKind) -> Tool {
                 ("expect", integer(u64::MAX)),
             ]),
             false,
+        ),
+        ToolKind::Submit => (
+            "Queue one bounded job (`task`, by name) at an exact `revision` of `repository`. \
+             `key` names the command: a retry with the same key returns the first job. \
+             Needs submit rights on the repository; returns the job id.",
+            schema(&[
+                ("repository", text()),
+                ("revision", text()),
+                ("task", text()),
+                ("cpu_seconds", integer(u64::from(u32::MAX))),
+                ("memory_mib", integer(u64::from(u32::MAX))),
+                ("key", text()),
+            ]),
+            false,
+        ),
+        ToolKind::Job => (
+            "One job as it stands: queued, running, or finished with its verdict and \
+             immutable evidence. A job you may not read is reported as not found.",
+            schema(&[("job", text())]),
+            true,
         ),
     };
     let mut tool = Tool::new(kind.name(), schema);

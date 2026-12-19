@@ -5,7 +5,9 @@ mod common;
 
 use common::*;
 use continuum_agent_mcp::{Follower, Freshness, GatewayError, Limits, Millis};
-use continuum_ports::{Applied, ExpectedVersion, Permission, PortError};
+use continuum_ports::{
+    Applied, ExpectedVersion, JobSpec, Permission, PortError, SourceRevision, TaskName,
+};
 
 fn positions(feed: &continuum_agent_mcp::Feed) -> Vec<u64> {
     feed.events.iter().map(|r| r.position.get()).collect()
@@ -340,4 +342,66 @@ fn every_call_needs_its_own_grant_on_the_stream_repository() {
         g.snapshot(&elsewhere, &s),
         Err(forbidden(Permission::ReadEvents))
     );
+}
+
+fn spec() -> JobSpec {
+    JobSpec {
+        at: SourceRevision {
+            repository: repo(MILL),
+            revision: continuum_kernel::GitObjectId::from_hex(1, &"1".repeat(40))
+                .expect("revision"),
+        },
+        task: TaskName::new("cargo-test").expect("task"),
+        limits: continuum_ports::Limits::new(60, 512).expect("limits"),
+    }
+}
+
+fn exhausted<T: std::fmt::Debug>(r: Result<T, GatewayError>) -> bool {
+    matches!(r, Err(GatewayError::QuotaExceeded { .. }))
+}
+
+/// Assembly regression: `Gateway::jobs` is the only way to build job tools, and
+/// they charge that gateway's budget, never another's.
+#[test]
+fn jobs_charge_the_budget_of_the_gateway_that_built_them() {
+    let (dir, other) = (Dir::new("jobs-assembly"), Dir::new("jobs-assembly-other"));
+    let clock = Manual::default();
+    let one = Limits {
+        reads: 1,
+        writes: 1,
+        window_ms: 60_000,
+    };
+    let (g, h) = (gateway(&dir, &clock, one), gateway(&other, &clock, one));
+    let jobs = g.jobs(Box::new(MemoryJobs::default()));
+    let a = auth(
+        "busy",
+        &[
+            Permission::SubmitJobs,
+            Permission::ReadJobs,
+            Permission::ReadEvents,
+            Permission::AppendEvents,
+        ],
+        &[MILL],
+    );
+    let s = stream(MILL, "coord");
+    let publish = |gw: &continuum_agent_mcp::Gateway<Faulty>, k: &str| {
+        gw.publish(&a, &key(k), &s, &event("k", "x"), ExpectedVersion::Absent)
+    };
+
+    let job = jobs.submit(&a, &key("j"), &spec()).expect("submit").job;
+    assert!(
+        exhausted(publish(&g, "e1")),
+        "submit spent g's write budget"
+    );
+    assert!(exhausted(jobs.submit(&a, &key("j2"), &spec())));
+    publish(&h, "e1").expect("h keeps its own write budget");
+
+    jobs.job(&a, &job).expect("job");
+    assert!(
+        exhausted(g.read(&a, &s, None, 10)),
+        "job spent g's read budget"
+    );
+    assert!(exhausted(jobs.job(&a, &job)));
+    h.read(&a, &s, None, 10)
+        .expect("h keeps its own read budget");
 }

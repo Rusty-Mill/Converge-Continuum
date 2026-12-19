@@ -1,8 +1,10 @@
 //! Per-principal call quotas: a fixed window per principal and class.
 
-use continuum_coordinator::Millis;
-use continuum_ports::Principal;
+use crate::GatewayError;
+use continuum_coordinator::{Clock, Millis};
+use continuum_ports::{AuthContext, Principal};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 
 /// What a call is charged as. Writes are budgeted apart from reads so a reader
 /// cannot starve a writer's budget and the reverse.
@@ -72,6 +74,45 @@ impl Quota {
         }
         slot.1 += 1;
         Ok(())
+    }
+}
+
+/// A clock and a [`Quota`] shared by every tool of one server.
+pub(crate) struct Meter {
+    clock: Box<dyn Clock + Send + Sync>,
+    quota: Mutex<Quota>,
+}
+
+impl std::fmt::Debug for Meter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Meter").finish_non_exhaustive()
+    }
+}
+
+impl Meter {
+    pub fn new(clock: Box<dyn Clock + Send + Sync>, limits: Limits) -> Self {
+        Self {
+            clock,
+            quota: Mutex::new(Quota::new(limits)),
+        }
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.lock().limits()
+    }
+
+    /// Charge one call to the caller and return the time it was charged at.
+    pub fn charge(&self, auth: &AuthContext, class: Class) -> Result<Millis, GatewayError> {
+        let now = self.clock.now();
+        self.lock()
+            .charge(auth.principal(), class, now)
+            .map_err(|retry_after_ms| GatewayError::QuotaExceeded { retry_after_ms })?;
+        Ok(now)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Quota> {
+        // Counters stay consistent after any panic.
+        self.quota.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
