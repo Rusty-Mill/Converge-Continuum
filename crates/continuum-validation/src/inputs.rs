@@ -39,12 +39,16 @@ pub enum Field {
     LogLimit,
 }
 
-/// Which part of the candidate is validated. Only `Full` exists until affected
-/// scopes are proven (#990); the tag is still bound so a later scope never
-/// shares a key with a full run.
+/// Which part of the candidate is validated. Bound into the key, so affected
+/// evidence never shares a key with, or satisfies, a full requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Full,
+    /// The members an affected-scope plan selected (`continuum-affected`,
+    /// #990), by the plan's digest.
+    Affected {
+        plan: [u8; 32],
+    },
 }
 
 /// One required check: a stable name, the exact argv run in the candidate
@@ -310,6 +314,9 @@ impl Inputs {
     pub fn environment(&self) -> &[(String, String)] {
         &self.environment
     }
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
     pub fn scope(&self) -> Scope {
         self.scope
     }
@@ -398,9 +405,13 @@ impl Inputs {
         }
         field(&mut out, self.policy.name.as_bytes());
         field(&mut out, self.policy.version.as_bytes());
-        out.push(match self.scope {
-            Scope::Full => 0,
-        });
+        match &self.scope {
+            Scope::Full => out.push(0),
+            Scope::Affected { plan } => {
+                out.push(1);
+                out.extend_from_slice(plan);
+            }
+        }
         count(&mut out, self.checks.len());
         self.checks.iter().for_each(|c| check(&mut out, c));
         out.extend_from_slice(&self.max_log_bytes.to_be_bytes());

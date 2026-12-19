@@ -18,6 +18,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "continuum-affected"
+version = "0.1.0"
+dependencies = [
+ "continuum-application",
+ "continuum-closure",
+ "continuum-coordinator",
+ "continuum-deps",
+ "continuum-git",
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "continuum-validation",
+ "continuum-worker",
+ "continuum-worktree",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-agent-mcp"
 version = "0.1.0"
 dependencies = [
