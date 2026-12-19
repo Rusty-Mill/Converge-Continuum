@@ -1,13 +1,19 @@
-//! [`Hosting`] over GitHub's REST API, read through a [`Fetch`] port.
+//! [`Hosting`] over GitHub's REST API, through a [`Fetch`] port.
 //!
-//! Only GETs: the pull request, the check runs for one commit, and the
-//! reviews, paginated with explicit `page=N`. Authentication is the fetcher's;
-//! [`GhCli`] uses whatever `gh` already holds and handles no credentials.
+//! Reads are GETs: the pull request, the check runs for one commit, the
+//! reviews (paginated with explicit `page=N`), the branch and a commit's
+//! parents. The one write is `PUT pulls/{n}/merge` with `sha` pinned to the
+//! reviewed head and `merge_method=merge`, so GitHub applies its own
+//! protections and lands the head as the merge commit's second parent.
+//! Authentication is the fetcher's; [`GhCli`] uses whatever `gh` already holds
+//! and handles no credentials.
 
 use continuum_kernel::GitObjectId;
 use continuum_ports::RepositoryId;
-use serde_json::Value;
-use std::process::Command;
+use continuum_promotion::Cas;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use crate::hosting::{Hosting, HostingError};
 use crate::model::{
@@ -18,31 +24,75 @@ const PER_PAGE: usize = 100;
 /// Pages read before a list is refused as unbounded.
 const MAX_PAGES: usize = 50;
 
-/// A read-only source of GitHub REST responses; `path` is relative to the API root.
-pub trait Fetch {
-    fn get(&self, path: &str) -> Result<Vec<u8>, String>;
+/// Why a request got no usable answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchError {
+    /// The HTTP status, if a response came back. `None`: no response, so a
+    /// write may or may not have been applied.
+    pub status: Option<u16>,
+    pub message: String,
 }
 
-/// Fetches through `gh api -X GET`.
+/// GitHub REST access; `path` is relative to the API root.
+pub trait Fetch {
+    fn get(&self, path: &str) -> Result<Vec<u8>, FetchError>;
+    /// `PUT` a JSON body; the response body on a 2xx status.
+    fn put(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, FetchError>;
+}
+
+/// Calls `gh api`.
 pub struct GhCli;
 
-impl Fetch for GhCli {
-    fn get(&self, path: &str) -> Result<Vec<u8>, String> {
-        let out = Command::new("gh")
-            .args([
-                "api",
-                "-X",
-                "GET",
-                "-H",
-                "Accept: application/vnd.github+json",
-                path,
-            ])
-            .output()
-            .map_err(|e| format!("could not run gh: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+impl GhCli {
+    fn run(args: &[&str], body: Option<&[u8]>) -> Result<Vec<u8>, FetchError> {
+        let none = |message: String| FetchError {
+            status: None,
+            message,
+        };
+        let mut child = Command::new("gh")
+            .args(["api", "-H", "Accept: application/vnd.github+json"])
+            .args(args)
+            .stdin(if body.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| none(format!("could not run gh: {e}")))?;
+        if let (Some(body), Some(mut stdin)) = (body, child.stdin.take()) {
+            stdin
+                .write_all(body)
+                .map_err(|e| none(format!("could not send the request: {e}")))?;
         }
-        Ok(out.stdout)
+        let out = child
+            .wait_with_output()
+            .map_err(|e| none(format!("gh did not finish: {e}")))?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        let message = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(FetchError {
+            status: http_status(&message),
+            message,
+        })
+    }
+}
+
+/// The status in gh's error text, e.g. `gh: Not Found (HTTP 404)`.
+fn http_status(message: &str) -> Option<u16> {
+    let (_, rest) = message.rsplit_once("(HTTP ")?;
+    rest.get(..3)?.parse().ok()
+}
+
+impl Fetch for GhCli {
+    fn get(&self, path: &str) -> Result<Vec<u8>, FetchError> {
+        Self::run(&["-X", "GET", path], None)
+    }
+
+    fn put(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, FetchError> {
+        Self::run(&["-X", "PUT", path, "--input", "-"], Some(body))
     }
 }
 
@@ -57,12 +107,7 @@ impl<F: Fetch> GitHub<F> {
     /// `slug` is `owner/name`; anything else is refused.
     pub fn new(repository: RepositoryId, slug: &str, fetch: F) -> Option<Self> {
         let (owner, name) = slug.split_once('/')?;
-        let part = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        };
-        (part(owner) && part(name)).then(|| Self {
+        (part(owner) && part(name) && name != "." && name != "..").then(|| Self {
             repository,
             slug: slug.to_owned(),
             fetch,
@@ -73,7 +118,7 @@ impl<F: Fetch> GitHub<F> {
         let bytes = self
             .fetch
             .get(path)
-            .map_err(|e| HostingError(format!("GET {path}: {e}")))?;
+            .map_err(|e| HostingError(format!("GET {path}: {}", e.message)))?;
         serde_json::from_slice(&bytes).map_err(|e| HostingError(format!("GET {path}: {e}")))
     }
 
@@ -95,6 +140,12 @@ impl<F: Fetch> GitHub<F> {
         }
         Err(HostingError(format!("{path}: more than {MAX_PAGES} pages")))
     }
+}
+
+fn part(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 impl<F: Fetch> Hosting for GitHub<F> {
@@ -132,6 +183,65 @@ impl<F: Fetch> Hosting for GitHub<F> {
             .filter(|r| r.get("state").and_then(Value::as_str) != Some("PENDING"))
             .map(|r| decode_review(r).ok_or_else(|| bad(&path, "review")))
             .collect()
+    }
+
+    fn branch(&mut self, branch: &str) -> Result<Option<GitObjectId>, HostingError> {
+        if !branch.split('/').all(|c| part(c) && c != "." && c != "..") {
+            return Err(HostingError(format!("unsupported branch name {branch:?}")));
+        }
+        let path = format!("repos/{}/git/ref/heads/{branch}", self.slug);
+        let bytes = match self.fetch.get(&path) {
+            Ok(bytes) => bytes,
+            Err(FetchError {
+                status: Some(404), ..
+            }) => return Ok(None),
+            Err(e) => return Err(HostingError(format!("GET {path}: {}", e.message))),
+        };
+        let v: Value =
+            serde_json::from_slice(&bytes).map_err(|e| HostingError(format!("GET {path}: {e}")))?;
+        let exact = text(&v, "/ref") == Some(&format!("refs/heads/{branch}"));
+        let commit = text(&v, "/object/type") == Some("commit");
+        match (exact, commit, text(&v, "/object/sha").and_then(oid)) {
+            (true, true, Some(head)) => Ok(Some(head)),
+            _ => Err(bad(&path, "ref")),
+        }
+    }
+
+    fn parents(&mut self, commit: &GitObjectId) -> Result<Vec<GitObjectId>, HostingError> {
+        let sha = continuum_git::hex(commit);
+        let path = format!("repos/{}/git/commits/{sha}", self.slug);
+        let v = self.get(&path)?;
+        let parents = v
+            .get("parents")
+            .and_then(Value::as_array)
+            .ok_or_else(|| bad(&path, "commit"))?;
+        parents
+            .iter()
+            .map(|p| {
+                text(p, "/sha")
+                    .and_then(oid)
+                    .ok_or_else(|| bad(&path, "parent"))
+            })
+            .collect()
+    }
+
+    fn merge(&mut self, number: PullNumber, head: &GitObjectId) -> Cas {
+        let path = format!("repos/{}/pulls/{}/merge", self.slug, number.0);
+        let body = json!({"sha": continuum_git::hex(head), "merge_method": "merge"});
+        match self.fetch.put(&path, body.to_string().as_bytes()) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(v) if v.get("merged").and_then(Value::as_bool) == Some(true) => Cas::Updated,
+                _ => Cas::Unknown(format!("PUT {path}: unexpected reply")),
+            },
+            // A refusal: not mergeable or protected (405), head moved (409),
+            // invalid (422), forbidden (403) or missing (404).
+            Err(FetchError {
+                status: Some(status @ 400..=499),
+                message,
+            }) => Cas::Rejected(format!("PUT {path}: HTTP {status}: {message}")),
+            // A server error or no response: GitHub may have merged.
+            Err(e) => Cas::Unknown(format!("PUT {path}: {}", e.message)),
+        }
     }
 }
 
@@ -223,28 +333,55 @@ mod tests {
 
     const HEAD: &str = "2222222222222222222222222222222222222222";
 
-    /// Canned responses by exact path; every request is logged.
-    #[derive(Default)]
+    /// Canned responses by exact path; every request is logged. A path with
+    /// no page answers with `missing` (`None`: no response at all).
     struct Canned {
         pages: BTreeMap<String, Value>,
+        missing: Option<u16>,
         asked: RefCell<Vec<String>>,
+        sent: RefCell<Vec<Value>>,
+    }
+
+    impl Canned {
+        fn answer(&self, path: &str) -> Result<Vec<u8>, FetchError> {
+            self.asked.borrow_mut().push(path.to_owned());
+            match self.pages.get(path) {
+                Some(page) => Ok(page.to_string().into_bytes()),
+                None => Err(FetchError {
+                    status: self.missing,
+                    message: format!("HTTP {:?}", self.missing),
+                }),
+            }
+        }
     }
 
     impl Fetch for Canned {
-        fn get(&self, path: &str) -> Result<Vec<u8>, String> {
-            self.asked.borrow_mut().push(path.to_owned());
-            let page = self.pages.get(path).ok_or("HTTP 502")?;
-            Ok(page.to_string().into_bytes())
+        fn get(&self, path: &str) -> Result<Vec<u8>, FetchError> {
+            self.answer(path)
+        }
+        fn put(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, FetchError> {
+            let body = serde_json::from_slice(body).map_err(|e| FetchError {
+                status: None,
+                message: e.to_string(),
+            })?;
+            self.sent.borrow_mut().push(body);
+            self.answer(path)
         }
     }
 
     fn github(pages: &[(&str, Value)]) -> GitHub<Canned> {
+        github_missing(pages, Some(502))
+    }
+
+    fn github_missing(pages: &[(&str, Value)], missing: Option<u16>) -> GitHub<Canned> {
         let fetch = Canned {
             pages: pages
                 .iter()
                 .map(|(p, v)| ((*p).to_owned(), v.clone()))
                 .collect(),
-            ..Canned::default()
+            missing,
+            asked: RefCell::default(),
+            sent: RefCell::default(),
         };
         GitHub::new(RepositoryId::new("repo").expect("repo"), "o/r", fetch).expect("github")
     }
@@ -342,6 +479,78 @@ mod tests {
     fn a_failed_fetch_is_a_hosting_error() {
         let mut gh = github(&[]);
         let err = gh.pull(PullNumber(7)).expect_err("fails");
-        assert!(err.0.contains("HTTP 502"), "{err}");
+        assert!(err.0.contains("502"), "{err}");
+    }
+
+    #[test]
+    fn gh_errors_carry_their_http_status() {
+        assert_eq!(http_status("gh: Not Found (HTTP 404)"), Some(404));
+        assert_eq!(
+            http_status("gh: Pull Request is not mergeable (HTTP 405)"),
+            Some(405)
+        );
+        assert_eq!(http_status("connection reset by peer"), None);
+    }
+
+    #[test]
+    fn reads_the_exact_branch_ref_and_treats_404_as_absent() {
+        let path = "repos/o/r/git/ref/heads/main";
+        let found = json!({"ref": "refs/heads/main", "object": {"type": "commit", "sha": HEAD}});
+        let mut gh = github(&[(path, found)]);
+        assert_eq!(gh.branch("main").expect("read"), oid(HEAD));
+        let mut gh = github_missing(&[], Some(404));
+        assert_eq!(gh.branch("main").expect("read"), None);
+        // A prefix match (GitHub returns refs/heads/main-x for main) is refused.
+        let prefix = json!({"ref": "refs/heads/main-x", "object": {"type": "commit", "sha": HEAD}});
+        let mut gh = github(&[(path, prefix)]);
+        assert!(gh.branch("main").is_err());
+        assert!(gh.branch("../x").is_err());
+        let mut gh = github(&[]);
+        assert!(gh.branch("main").is_err(), "a 502 is an error, not absence");
+    }
+
+    #[test]
+    fn reads_parents_in_order() {
+        let base = "1111111111111111111111111111111111111111";
+        let path = format!("repos/o/r/git/commits/{HEAD}");
+        let mut gh = github(&[(
+            &path,
+            json!({"sha": HEAD, "parents": [{"sha": base}, {"sha": HEAD}]}),
+        )]);
+        let parents = gh.parents(&oid(HEAD).expect("oid")).expect("parents");
+        assert_eq!(
+            parents,
+            vec![oid(base).expect("oid"), oid(HEAD).expect("oid")]
+        );
+    }
+
+    #[test]
+    fn merges_with_the_head_pinned_and_classifies_the_reply() {
+        let path = "repos/o/r/pulls/7/merge";
+        let head = oid(HEAD).expect("oid");
+        let mut gh = github(&[(path, json!({"merged": true, "sha": HEAD}))]);
+        assert_eq!(gh.merge(PullNumber(7), &head), Cas::Updated);
+        assert_eq!(
+            gh.fetch.sent.borrow()[0],
+            json!({"sha": HEAD, "merge_method": "merge"})
+        );
+        // Refused by GitHub (protection, stale head): nothing changed.
+        for status in [405, 409, 422] {
+            let mut gh = github_missing(&[], Some(status));
+            assert!(
+                matches!(gh.merge(PullNumber(7), &head), Cas::Rejected(_)),
+                "{status}"
+            );
+        }
+        // A server error, no response, or an odd reply: it may have merged.
+        for missing in [Some(502), None] {
+            let mut gh = github_missing(&[], missing);
+            assert!(
+                matches!(gh.merge(PullNumber(7), &head), Cas::Unknown(_)),
+                "{missing:?}"
+            );
+        }
+        let mut gh = github(&[(path, json!({"merged": false}))]);
+        assert!(matches!(gh.merge(PullNumber(7), &head), Cas::Unknown(_)));
     }
 }

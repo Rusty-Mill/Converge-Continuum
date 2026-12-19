@@ -1,10 +1,13 @@
-//! The port to the hosting provider's pull requests, checks and reviews.
+//! The port to the hosting provider: pull requests, checks, reviews, the
+//! branch, and the provider's own merge.
 //!
-//! Read only. Converge never merges through the provider: the branch moves
-//! only by the Git compare-and-swap in `continuum-promotion`.
+//! The provider's native merge is the only write. It runs the provider's
+//! protections (branch protection, rulesets, code owners) at the moment of
+//! the merge, which a direct ref update could bypass.
 
 use continuum_kernel::GitObjectId;
 use continuum_ports::RepositoryId;
+use continuum_promotion::Cas;
 use std::fmt;
 
 use crate::model::{CheckRun, Pull, PullNumber, Review};
@@ -22,7 +25,7 @@ impl fmt::Display for HostingError {
 
 impl std::error::Error for HostingError {}
 
-/// One repository's pull requests on a hosting provider.
+/// One repository on a hosting provider.
 pub trait Hosting {
     /// The repository this adapter serves.
     fn repository(&self) -> &RepositoryId;
@@ -31,4 +34,13 @@ pub trait Hosting {
     fn checks(&mut self, commit: &GitObjectId) -> Result<Vec<CheckRun>, HostingError>;
     /// Every submitted review of the pull request, in any order.
     fn reviews(&mut self, number: PullNumber) -> Result<Vec<Review>, HostingError>;
+    /// The commit `refs/heads/<branch>` holds now, or `None` if it is absent.
+    fn branch(&mut self, branch: &str) -> Result<Option<GitObjectId>, HostingError>;
+    /// The parents of `commit`, in order.
+    fn parents(&mut self, commit: &GitObjectId) -> Result<Vec<GitObjectId>, HostingError>;
+    /// Ask the provider to merge the pull request with a merge commit, only if
+    /// its head is still exactly `head`. `Updated` means the provider reported
+    /// the merge; `Rejected` that it refused (protection, stale head, not
+    /// mergeable) and nothing changed; `Unknown` that no answer came back.
+    fn merge(&mut self, number: PullNumber, head: &GitObjectId) -> Cas;
 }

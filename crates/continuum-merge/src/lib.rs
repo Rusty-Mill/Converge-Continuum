@@ -1,14 +1,14 @@
 //! The Git review and merge path for Converge Continuum. See `docs/merge-v1.md`.
 //!
-//! Git source and ref operations stay in `continuum-promotion` (`Remote`,
-//! `GitRemote`); this crate adds the hosting side as a read-only port
-//! ([`Hosting`], with [`GitHub`] over the REST API) and a pure gate
-//! ([`assess`]) over a pull request's exact head: fresh required checks and
-//! independent approvals. [`Merges`] runs the gate, prepares and promotes the
-//! head through the conditional promotion protocol (which re-checks the
-//! `continuum-authority` grant), and links the coordinator job to the
-//! operation, so [`Merges::trace`] answers which job's pull request became which
-//! commit. Nothing is ever merged through the provider.
+//! A pull request's exact head is gated ([`assess`]) on fresh required checks
+//! from their trusted producers, independent approvals of that head, an
+//! unchanged base and the provider's own verdict on its protections. [`Merges`]
+//! then prepares the head through the conditional promotion protocol (which
+//! authorizes it with `continuum-authority`) and lands it through
+//! [`HostedRemote`], whose only update is the provider's native merge with the
+//! head pinned, so the provider enforces its protections at the merge. The
+//! coordinator job is linked to the operation, and [`Merges::trace`] answers
+//! which job's pull request became which merge commit.
 #![forbid(unsafe_code)]
 
 mod gate;
@@ -18,9 +18,9 @@ mod merge;
 mod model;
 
 pub use gate::{Observation, assess};
-pub use github::{Fetch, GhCli, GitHub};
+pub use github::{Fetch, FetchError, GhCli, GitHub};
 pub use hosting::{Hosting, HostingError};
-pub use merge::{Landing, Ledger, Merges, Prepared, Provider, Trace};
+pub use merge::{HostedRemote, Landing, Ledger, Merges, Prepared, Trace};
 pub use model::{
     Approved, CheckRun, CheckState, Hold, Login, Protection, Pull, PullNumber, PullState,
     RequiredCheck, Review, ReviewState, Rules,
