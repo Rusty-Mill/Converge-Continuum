@@ -50,6 +50,9 @@ pub struct Pull {
     /// Whether the provider's own merge rules (branch protection, rulesets,
     /// code owners) are satisfied for this head.
     pub protection: Protection,
+    /// The commit the provider's merge created, once merged
+    /// (`merge_commit_sha` when `merged`); `None` otherwise.
+    pub merge_commit: Option<GitObjectId>,
 }
 
 /// The provider's verdict on its own merge rules for the pull request.
@@ -145,6 +148,9 @@ pub enum Hold {
     StaleHead(GitObjectId),
     /// The authoritative branch no longer holds the expected base.
     BaseMoved(Option<GitObjectId>),
+    /// The provider would merge this head onto a newer base than the one it
+    /// was validated on: the branch does not require heads to be up to date.
+    BaseUnenforced,
     /// The provider reports its own merge rules unsatisfied (its state).
     Protected(String),
     /// Two records with one id disagree (`check <id>` or `review <id>`).

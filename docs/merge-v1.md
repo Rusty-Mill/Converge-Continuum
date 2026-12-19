@@ -14,8 +14,9 @@ a GitHub adapter must use the Git transport; see "Promotion protocol change".
 
 ## Ports
 
-`Hosting` is the provider port: pull request, check runs for one exact commit,
-reviews, the branch head, a commit's parents, and one write, `merge(pull,
+`Hosting` is the provider port: pull request (with its merge commit once
+merged), check runs for one exact commit, reviews, the branch head, whether the
+branch requires heads up to date with it, a commit's parents, and one write, `merge(pull,
 head)`, which merges only if the pull request's head is still exactly `head`.
 
 `HostedRemote` is the promotion protocol's `Remote` over `Hosting`. `read` is
@@ -31,6 +32,7 @@ There is no other write, so a direct push is not reachable from this path.
 | checks | `GET commits/{sha}/check-runs` (`per_page=100&page=N`, ≤ 50 pages) |
 | reviews | `GET pulls/{n}/reviews` (same paging; `PENDING` dropped) |
 | branch | `GET git/ref/heads/{b}`: exact ref name, commit object; 404 is absent |
+| requires up to date | `GET rules/branches/{b}` (a `required_status_checks` rule with `strict_required_status_checks_policy`), else `GET branches/{b}/protection/required_status_checks` `strict`; 404 is `false`, other errors fail the read |
 | parents | `GET git/commits/{sha}` |
 | merge | `PUT pulls/{n}/merge` `{"sha": head, "merge_method": "merge"}` |
 
@@ -51,6 +53,11 @@ ready only if all of these hold; otherwise every failing reason is a `Hold`:
 - the pull request is open, not a draft, and targets `target.branch`;
 - its head is exactly `target.candidate` (`StaleHead`);
 - the branch still holds `target.expected_base` (`BaseMoved`);
+- the provider requires heads up to date with the branch (`BaseUnenforced`
+  otherwise). The native merge pins only the head (`sha`), not the base, so
+  without that rule a base that moves after the last read would receive a head
+  validated on the old one; the provider's check at the merge is what closes
+  that window;
 - GitHub's `mergeable_state` is `clean`, `unstable` or `has_hooks` (`Protected`
   otherwise, including `blocked`, `behind`, `dirty`, `unknown` and missing): an
   early, read-only view of the protections GitHub enforces again at the merge;
@@ -81,7 +88,11 @@ merge is the only way the branch moves, and the provider decides it.
    to the base in between.
 3. An unknown outcome stays `OutcomeUnknown` until `Merges::reconcile` reads the
    branch, or `Promotions::recover` after a restart, given
-   `HostedRemote::new(hosting, pull)`, which only reads.
+   `HostedRemote::new(hosting, pull)`, which only reads. Recovery does not
+   write `merge.landed`: call `Merges::record_landed` for each confirmed
+   operation afterwards (also the repair if a run stopped between confirming
+   and recording). It reads the pull request's merge commit, accepts it only
+   if its parents are `[expected base, head]`, and is idempotent.
 
 ## What counts as landed
 
@@ -90,8 +101,9 @@ accepts exactly a commit whose parents are `[expected base, head]`. A merge
 onto a branch that moved between the remote's read and the merge (parents
 `[other, head]`), a squash or a rebase lands something that was not validated
 and is recorded as `Diverged`, never `Confirmed`; it cannot be undone from here,
-so halt and replan. GitHub's "require branches to be up to date" protection
-makes GitHub refuse that race itself.
+so halt and replan. The gate's `BaseUnenforced` hold makes the first case
+unreachable through this path: GitHub refuses a head that is not up to date
+(405), nothing merges, and the moved branch reads back as `Diverged`.
 
 ## Promotion protocol change
 
@@ -111,7 +123,8 @@ Payload schema 1, strict lengths: job (32 bytes), pull number (u64 big
 endian), then an object id as format byte and bytes. The link is written once
 (`NoStream`, key `merge/<op>/link`); an identical retry replays, another job or
 pull request for the same operation is `LinkConflict`. `merge.landed` is
-written after a confirmed `promote` or `reconcile`. `Merges::trace` gives job →
+written after a confirmed `promote` or `reconcile`, or by
+`Merges::record_landed` after recovery. `Merges::trace` gives job →
 pull request → operation → phase → merge commit. A Mill Board card reaches the
 job through the job's subject (`mill-board/card/<uuid>`, #915).
 
@@ -125,10 +138,10 @@ branch and commit graph and merges with merge commits:
 | --- | --- |
 | Traceable PR to merge commit | native merge confirms; parents `[base, head]`; trace survives restart |
 | Stale head | held before preparing (nothing recorded) and at promote (nothing sent) |
-| Changed base | held before preparing and at promote; moved during the merge is `Diverged` |
+| Changed base | held before preparing and at promote; a branch without the up-to-date rule holds unsent; moved during the merge is refused by the provider, nothing merges |
 | Missing approval | none, author-only, stale-head approval; provider-approved but no authority approval is `Denied` |
 | Failed checks | failed, missing on the head, re-run pending at promote |
-| Ambiguous provider outcome | provider unreadable records nothing; lost merge reply stays unmerged until reconcile, and recover after restart confirms one merge |
+| Ambiguous provider outcome | provider unreadable records nothing; lost merge reply stays unmerged until reconcile, and recover after restart confirms one merge, whose landing `record_landed` then records once |
 | Provider protection | `mergeable_state` blocked holds; a merge refused at merge time lands nothing |
 
 Also: a squash is not a landing; a head already landed confirms unsent and one
@@ -145,3 +158,7 @@ GitHub decoding, paging, branch, parents and merge replies, and the codecs.
   every merge (`Rejected`, then retry eligible until the retry limit).
 - The `Fetch`/`GhCli` adapter overlaps `continuum-history`'s read-only one.
 - No Level 3: every promotion still needs a manual grant (#988).
+- The up-to-date rule is read, not its bypass list: the identity that merges
+  must not be a ruleset bypass actor, or an admin where classic protection does
+  not enforce admins, or GitHub may merge a stale head anyway.
+- A branch with no such rule (including an unprotected one) always holds.

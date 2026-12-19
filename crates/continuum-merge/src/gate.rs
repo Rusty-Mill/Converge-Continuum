@@ -19,13 +19,16 @@ pub struct Observation {
     pub reviews: Vec<Review>,
     /// What the authoritative remote branch holds now.
     pub branch_head: Option<GitObjectId>,
+    /// The provider refuses merges of heads that are not up to date with the
+    /// branch ([`crate::Hosting::requires_up_to_date`]).
+    pub up_to_date_required: bool,
 }
 
 /// Decide whether `target.candidate` may be promoted for `seen.pull`.
 ///
 /// Ready only if the pull request is open, not a draft, targets the branch,
 /// its head is exactly the candidate, the branch still holds the expected
-/// base, every required check's latest run on the candidate succeeded, nobody's
+/// base and the provider refuses merges onto any newer one, every required check's latest run on the candidate succeeded, nobody's
 /// latest review requests changes, and enough reviewers other than the author
 /// approved the candidate itself. An approval of an earlier head does not count.
 pub fn assess(rules: &Rules, target: &Target, seen: &Observation) -> Result<Approved, Vec<Hold>> {
@@ -33,6 +36,9 @@ pub fn assess(rules: &Rules, target: &Target, seen: &Observation) -> Result<Appr
     holds.extend(contradictions(&seen.checks, &seen.reviews));
     if seen.branch_head.as_ref() != Some(&target.expected_base) {
         holds.push(Hold::BaseMoved(seen.branch_head.clone()));
+    }
+    if !seen.up_to_date_required {
+        holds.push(Hold::BaseUnenforced);
     }
     holds.extend(check_holds(rules, &target.candidate, &seen.checks));
     let latest = latest_reviews(&seen.reviews);
@@ -222,10 +228,12 @@ mod tests {
                 base_branch: "main".into(),
                 head: oid(2),
                 protection: Protection::Satisfied,
+                merge_commit: None,
             },
             checks: vec![run(1, 2, CheckState::Succeeded)],
             reviews: vec![review(1, "alice", 2, ReviewState::Approved)],
             branch_head: Some(oid(1)),
+            up_to_date_required: true,
         }
     }
 
@@ -370,6 +378,13 @@ mod tests {
         let mut seen = ready();
         seen.pull.protection = Protection::Unsatisfied("blocked".into());
         assert_eq!(holds(&seen), vec![Hold::Protected("blocked".into())]);
+    }
+
+    #[test]
+    fn a_branch_that_accepts_out_of_date_heads_holds() {
+        let mut seen = ready();
+        seen.up_to_date_required = false;
+        assert_eq!(holds(&seen), vec![Hold::BaseUnenforced]);
     }
 
     #[test]

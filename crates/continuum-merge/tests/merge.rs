@@ -43,6 +43,11 @@ struct Forge {
     reviews: Vec<Review>,
     down: bool,
     branch: Option<GitObjectId>,
+    /// The branch requires heads up to date with it ("strict" checks).
+    strict: bool,
+    /// The branch tip the head contains: merging onto any other is refused
+    /// when `strict`.
+    contains: GitObjectId,
     /// Someone sets the branch to this just before each queued branch read.
     before_reads: VecDeque<Option<GitObjectId>>,
     parents: BTreeMap<GitObjectId, Vec<GitObjectId>>,
@@ -64,11 +69,14 @@ impl Forge {
                 base_branch: "main".into(),
                 head: head.clone(),
                 protection: Protection::Satisfied,
+                merge_commit: None,
             },
             checks: vec![run(1, head, CheckState::Succeeded)],
             reviews: vec![review(1, "alice", head, ReviewState::Approved)],
             down: false,
             branch: Some(base.clone()),
+            strict: true,
+            contains: base.clone(),
             before_reads: VecDeque::new(),
             parents: BTreeMap::new(),
             merges: VecDeque::new(),
@@ -101,6 +109,7 @@ impl Forge {
         let merge = self.commit(vec![base.clone(), head.clone()]);
         self.branch = Some(merge.clone());
         self.pull.state = PullState::Merged;
+        self.pull.merge_commit = Some(merge.clone());
         merge
     }
 }
@@ -133,6 +142,10 @@ impl Hosting for Forge {
         }
         Ok(self.branch.clone())
     }
+    fn requires_up_to_date(&mut self, _: &str) -> Result<bool, HostingError> {
+        self.up()?;
+        Ok(self.strict)
+    }
     fn parents(&mut self, commit: &GitObjectId) -> Result<Vec<GitObjectId>, HostingError> {
         self.up()?;
         self.parents
@@ -148,18 +161,22 @@ impl Hosting for Forge {
         if &self.pull.head != head {
             return Cas::Rejected("HTTP 409: head branch was modified".into());
         }
-        self.sent += 1;
         if let Merge::RaceTo(moved) = &step {
             self.branch = Some(moved.clone());
         }
+        if self.strict && self.branch.as_ref() != Some(&self.contains) {
+            return Cas::Rejected("HTTP 405: head branch is not up to date".into());
+        }
+        self.sent += 1;
         let on = self.branch.clone().expect("branch");
         let parents = match step {
             Merge::Squash => vec![on],
             _ => vec![on, head.clone()],
         };
         let merge = self.commit(parents);
-        self.branch = Some(merge);
+        self.branch = Some(merge.clone());
         self.pull.state = PullState::Merged;
+        self.pull.merge_commit = Some(merge);
         match step {
             Merge::ApplyThenLose => Cas::Unknown("connection reset".into()),
             _ => Cas::Updated,
@@ -349,25 +366,45 @@ fn a_changed_base_holds_and_sends_nothing() {
 }
 
 #[test]
-fn a_base_moving_during_the_merge_is_divergence_not_confirmation() {
+fn a_base_moving_during_the_merge_is_refused_by_the_provider() {
     let mut f = Fixture::new();
     let candidate = f.candidate("c1");
     let moved = f.candidate("raced");
     let mut forge = Forge::ready(&f.base, &candidate).then(&[Merge::RaceTo(moved.clone())]);
+    forge.parents.insert(moved.clone(), vec![f.base.clone()]);
     let prepared = land(&mut f, &mut forge, &candidate).expect("prepare");
-    let phase = push(&mut f, &mut forge, &prepared).expect("promote");
-    let merge = forge.branch.clone().expect("branch");
+    // GitHub refuses the stale-base merge; the branch moved by someone else is
+    // divergence to replan, and nothing was merged.
     assert_eq!(
-        forge.parents[&merge][0], moved,
-        "merged onto the moved base"
-    );
-    assert_eq!(
-        phase,
+        push(&mut f, &mut forge, &prepared).expect("promote"),
         Phase::Diverged {
-            observed: Some(merge)
+            observed: Some(moved.clone())
         }
     );
+    assert_eq!(forge.branch, Some(moved), "nothing merged");
+    assert_eq!(forge.sent, 0);
     assert_eq!(trace(&f, &prepared).merged, None);
+}
+
+#[test]
+fn a_branch_that_accepts_out_of_date_heads_holds_and_sends_nothing() {
+    let mut f = Fixture::new();
+    let candidate = f.candidate("c1");
+    let mut forge = Forge::ready(&f.base, &candidate);
+    forge.strict = false;
+    assert_eq!(
+        held(land(&mut f, &mut forge, &candidate)),
+        vec![Hold::BaseUnenforced]
+    );
+    nothing_recorded(&f);
+    forge.strict = true;
+    let prepared = land(&mut f, &mut forge, &candidate).expect("prepare");
+    forge.strict = false;
+    assert_eq!(
+        held(push(&mut f, &mut forge, &prepared)),
+        vec![Hold::BaseUnenforced]
+    );
+    assert_eq!(forge.sent, 0);
 }
 
 #[test]
@@ -530,6 +567,45 @@ fn recovery_after_a_restart_settles_through_the_provider_without_sending() {
     assert_eq!(found.len(), 1);
     assert_eq!(f.phase(&prepared.operation), Phase::Confirmed);
     assert_eq!(forge.sent, 1);
+    // Recovery confirms without recording the landing; record it afterwards.
+    assert_eq!(trace(&f, &prepared).merged, None);
+    let merge = forge.branch.clone();
+    let recorded = Merges::record_landed(&mut ledger(&mut f), &mut forge, &prepared.operation)
+        .expect("record");
+    assert_eq!(recorded, merge);
+    assert_eq!(trace(&f, &prepared).merged, merge);
+    let again =
+        Merges::record_landed(&mut ledger(&mut f), &mut forge, &prepared.operation).expect("again");
+    assert_eq!(again, merge, "idempotent");
+    assert_eq!(forge.sent, 1);
+}
+
+#[test]
+fn a_landing_is_recorded_only_for_a_confirmed_merge_of_base_and_head() {
+    let mut f = Fixture::new();
+    let candidate = f.candidate("c1");
+    let mut forge = Forge::ready(&f.base, &candidate);
+    let prepared = land(&mut f, &mut forge, &candidate).expect("prepare");
+    // Not confirmed yet: nothing to record, even if the provider says merged.
+    forge.pull.merge_commit = Some(GitObjectId::Sha1([0xaa; 20]));
+    assert_eq!(
+        Merges::record_landed(&mut ledger(&mut f), &mut forge, &prepared.operation)
+            .expect("record"),
+        None
+    );
+    forge.pull.merge_commit = None;
+    assert_eq!(
+        push(&mut f, &mut forge, &prepared).expect("promote"),
+        Phase::Confirmed
+    );
+    let merged = trace(&f, &prepared).merged;
+    assert!(merged.is_some());
+    // Already recorded: the stored commit stands, whatever the provider says.
+    assert_eq!(
+        Merges::record_landed(&mut ledger(&mut f), &mut forge, &prepared.operation)
+            .expect("record"),
+        merged
+    );
 }
 
 #[test]

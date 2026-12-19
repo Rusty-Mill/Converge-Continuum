@@ -94,11 +94,13 @@ impl Merges {
         let checks = hosting.checks(&target.candidate)?;
         let reviews = hosting.reviews(pull.number)?;
         let branch_head = hosting.branch(target.branch.as_str())?;
+        let up_to_date_required = hosting.requires_up_to_date(target.branch.as_str())?;
         Ok(Observation {
             pull,
             checks,
             reviews,
             branch_head,
+            up_to_date_required,
         })
     }
 
@@ -201,6 +203,50 @@ impl Merges {
         Ok(phase)
     }
 
+    /// Record the merge commit of a confirmed operation that has none yet: one
+    /// settled by `Promotions::recover` after a restart, or stopped between
+    /// confirming and recording. Idempotent. Returns the recorded commit, or
+    /// `None` if the operation is not `Confirmed` or the provider shows no
+    /// merge commit of exactly the expected base and the head.
+    pub fn record_landed(
+        ledger: &mut Ledger<'_>,
+        hosting: &mut dyn Hosting,
+        operation: &OperationId,
+    ) -> Result<Option<GitObjectId>, MergeError> {
+        let link = read_link(ledger.journal, operation)?.ok_or(MergeError::Unlinked)?;
+        if let Some(commit) = read_landed(ledger.journal, operation)? {
+            return Ok(Some(commit));
+        }
+        let op = ledger
+            .promotions
+            .get(operation)
+            .ok_or(MergeError::Corrupt("link without operation"))?;
+        if op.phase != Phase::Confirmed {
+            return Ok(None);
+        }
+        let target = op.intent.target.clone();
+        if hosting.repository() != &target.repository {
+            return Err(MergeError::WrongRepository);
+        }
+        let Some(commit) = hosting.pull(link.pull)?.merge_commit else {
+            return Ok(None);
+        };
+        let mut remote = HostedRemote::new(hosting, link.pull);
+        let lands = remote
+            .lands(&commit, &target.expected_base, &target.candidate)
+            .map_err(MergeError::Remote)?;
+        if !lands {
+            return Ok(None);
+        }
+        record_landing(
+            ledger.journal,
+            operation,
+            &Phase::Confirmed,
+            Some(commit.clone()),
+        )?;
+        Ok(Some(commit))
+    }
+
     /// The job, pull request and merge commit behind an operation, if it was
     /// prepared through this path.
     pub fn trace(
@@ -236,8 +282,10 @@ impl Merges {
 ///
 /// The branch then holds a merge commit, not the head itself:
 /// [`Remote::lands`] accepts exactly a commit whose parents are
-/// `[expected base, head]`. A merge onto a branch that moved in between has
-/// another first parent and is reported as divergence, never as confirmed.
+/// `[expected base, head]`. The gate only lets it send when the provider
+/// refuses heads that are not up to date with the branch, so a base that moves
+/// in between is refused there; a merge that still lands on another first
+/// parent is reported as divergence, never as confirmed.
 pub struct HostedRemote<'a> {
     hosting: &'a mut dyn Hosting,
     pull: PullNumber,

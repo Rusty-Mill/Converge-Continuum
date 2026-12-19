@@ -186,9 +186,7 @@ impl<F: Fetch> Hosting for GitHub<F> {
     }
 
     fn branch(&mut self, branch: &str) -> Result<Option<GitObjectId>, HostingError> {
-        if !branch.split('/').all(|c| part(c) && c != "." && c != "..") {
-            return Err(HostingError(format!("unsupported branch name {branch:?}")));
-        }
+        branch_name(branch)?;
         let path = format!("repos/{}/git/ref/heads/{branch}", self.slug);
         let bytes = match self.fetch.get(&path) {
             Ok(bytes) => bytes,
@@ -204,6 +202,41 @@ impl<F: Fetch> Hosting for GitHub<F> {
         match (exact, commit, text(&v, "/object/sha").and_then(oid)) {
             (true, true, Some(head)) => Ok(Some(head)),
             _ => Err(bad(&path, "ref")),
+        }
+    }
+
+    /// A ruleset rule (`GET rules/branches/{b}`, readable with read access) or
+    /// classic protection (`GET branches/{b}/protection/required_status_checks`,
+    /// 404 when unprotected) with `strict` set. Anything else is `false`, and
+    /// an unreadable answer is an error: neither lets the gate pass.
+    fn requires_up_to_date(&mut self, branch: &str) -> Result<bool, HostingError> {
+        branch_name(branch)?;
+        let rules = self.list(
+            &format!("repos/{}/rules/branches/{branch}", self.slug),
+            |v| match v {
+                Value::Array(a) => Some(a),
+                _ => None,
+            },
+        )?;
+        if strict_rule(&rules) {
+            return Ok(true);
+        }
+        let path = format!(
+            "repos/{}/branches/{branch}/protection/required_status_checks",
+            self.slug
+        );
+        match self.fetch.get(&path) {
+            Ok(bytes) => {
+                let v: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| HostingError(format!("GET {path}: {e}")))?;
+                v.get("strict")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| bad(&path, "status checks protection"))
+            }
+            Err(FetchError {
+                status: Some(404), ..
+            }) => Ok(false),
+            Err(e) => Err(HostingError(format!("GET {path}: {}", e.message))),
         }
     }
 
@@ -245,6 +278,15 @@ impl<F: Fetch> Hosting for GitHub<F> {
     }
 }
 
+/// Refuse a branch name that could change the request path.
+fn branch_name(branch: &str) -> Result<(), HostingError> {
+    if branch.split('/').all(|c| part(c) && c != "." && c != "..") {
+        Ok(())
+    } else {
+        Err(HostingError(format!("unsupported branch name {branch:?}")))
+    }
+}
+
 fn bad(path: &str, what: &str) -> HostingError {
     HostingError(format!("GET {path}: unexpected {what} shape"))
 }
@@ -278,6 +320,22 @@ fn decode_pull(v: &Value) -> Option<Pull> {
         base_branch: text(v, "/base/ref")?.to_owned(),
         head: oid(text(v, "/head/sha")?)?,
         protection: protection(v.get("mergeable_state")?),
+        // Before a merge GitHub fills this with a test merge: never a landing.
+        merge_commit: match state {
+            PullState::Merged => text(v, "/merge_commit_sha").and_then(oid),
+            _ => None,
+        },
+    })
+}
+
+/// Whether one of GitHub's rulesets for the branch requires status checks with
+/// `strict_required_status_checks_policy` (branches up to date).
+fn strict_rule(rules: &[Value]) -> bool {
+    rules.iter().any(|r| {
+        text(r, "/type") == Some("required_status_checks")
+            && r.pointer("/parameters/strict_required_status_checks_policy")
+                .and_then(Value::as_bool)
+                == Some(true)
     })
 }
 
@@ -507,6 +565,58 @@ mod tests {
         assert!(gh.branch("../x").is_err());
         let mut gh = github(&[]);
         assert!(gh.branch("main").is_err(), "a 502 is an error, not absence");
+    }
+
+    #[test]
+    fn up_to_date_comes_from_a_strict_ruleset_or_classic_protection() {
+        let rules = "repos/o/r/rules/branches/main?per_page=100&page=1";
+        let classic = "repos/o/r/branches/main/protection/required_status_checks";
+        let checks = |strict: bool| {
+            json!([{"type": "required_status_checks",
+                    "parameters": {"strict_required_status_checks_policy": strict}}])
+        };
+        let mut gh = github(&[(rules, checks(true))]);
+        assert!(gh.requires_up_to_date("main").expect("read"));
+        assert_eq!(gh.fetch.asked.borrow().len(), 1, "ruleset decides alone");
+
+        let mut gh = github(&[(rules, checks(false)), (classic, json!({"strict": true}))]);
+        assert!(gh.requires_up_to_date("main").expect("read"));
+        let mut gh = github(&[(rules, json!([])), (classic, json!({"strict": false}))]);
+        assert!(!gh.requires_up_to_date("main").expect("read"));
+
+        // Unprotected: no rules and classic protection answers 404.
+        let fetch = Canned {
+            pages: [(rules.to_owned(), json!([]))].into(),
+            missing: Some(404),
+            asked: RefCell::default(),
+            sent: RefCell::default(),
+        };
+        let mut gh =
+            GitHub::new(RepositoryId::new("repo").expect("repo"), "o/r", fetch).expect("github");
+        assert!(!gh.requires_up_to_date("main").expect("read"));
+
+        // Unreadable (403, 502) is an error, never an answer.
+        let mut gh = github_missing(&[(rules, json!([]))], Some(403));
+        assert!(gh.requires_up_to_date("main").is_err());
+        let mut gh = github(&[]);
+        assert!(gh.requires_up_to_date("main").is_err());
+        assert!(gh.requires_up_to_date("../x").is_err());
+    }
+
+    #[test]
+    fn a_merge_commit_is_read_only_once_merged() {
+        let merge = "3333333333333333333333333333333333333333";
+        let mut v = pull_json("open", false);
+        v["merge_commit_sha"] = json!(merge);
+        let mut gh = github(&[("repos/o/r/pulls/7", v.clone())]);
+        assert_eq!(gh.pull(PullNumber(7)).expect("pull").merge_commit, None);
+        v["state"] = json!("closed");
+        v["merged"] = json!(true);
+        let mut gh = github(&[("repos/o/r/pulls/7", v)]);
+        assert_eq!(
+            gh.pull(PullNumber(7)).expect("pull").merge_commit,
+            oid(merge)
+        );
     }
 
     #[test]

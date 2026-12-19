@@ -36,6 +36,11 @@ pub trait Hosting {
     fn reviews(&mut self, number: PullNumber) -> Result<Vec<Review>, HostingError>;
     /// The commit `refs/heads/<branch>` holds now, or `None` if it is absent.
     fn branch(&mut self, branch: &str) -> Result<Option<GitObjectId>, HostingError>;
+    /// Whether the provider refuses to merge a pull request whose head does not
+    /// contain the branch's current tip, at the moment of the merge. The native
+    /// merge pins only the head, so this is what keeps a base that moved after
+    /// the last read from receiving a head validated on the old one.
+    fn requires_up_to_date(&mut self, branch: &str) -> Result<bool, HostingError>;
     /// The parents of `commit`, in order.
     fn parents(&mut self, commit: &GitObjectId) -> Result<Vec<GitObjectId>, HostingError>;
     /// Ask the provider to merge the pull request with a merge commit, only if
