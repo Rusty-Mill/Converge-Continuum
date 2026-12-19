@@ -1,0 +1,23 @@
+[package]
+name = "continuum-affected"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-deps = { path = "../continuum-deps" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-validation = { path = "../continuum-validation" }
+# The plan digest bound into the validation scope; the workspace's one hash crate.
+sha2 = "0.10.9"
+
+[dev-dependencies]
+continuum-application = { path = "../continuum-application" }
+continuum-closure = { path = "../continuum-closure" }
+continuum-coordinator = { path = "../continuum-coordinator" }
+continuum-git = { path = "../continuum-git" }
+continuum-journal = { path = "../continuum-journal" }
+continuum-ports = { path = "../continuum-ports" }
+continuum-store = { path = "../continuum-store" }
+continuum-worker = { path = "../continuum-worker" }
+continuum-worktree = { path = "../continuum-worktree" }
