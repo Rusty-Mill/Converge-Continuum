@@ -585,7 +585,7 @@ impl Slice {
         let requirements = Requirements {
             toolchain: toolchain(),
             tools: Vec::new(),
-            environment: self.environment(),
+            environment: self.environment(&m.tree.tree),
             policy: CheckPolicy::new("slice", "1").expect("policy"),
             scope: affected.scope(),
             checks: continuum_affected::checks(&affected, &self.templates).expect("checks"),
@@ -709,12 +709,17 @@ impl Slice {
         snapshot
     }
 
-    pub fn environment(&self) -> Vec<(String, String)> {
+    /// The checks' environment. Each candidate tree gets its own Cargo target
+    /// directory: candidates of one base in separate worktrees can look fresh
+    /// to Cargo's mtime fingerprints in a shared one, so one candidate's test
+    /// binary would stand in for another's.
+    pub fn environment(&self, tree: &GitObjectId) -> Vec<(String, String)> {
+        let target = self
+            .repo
+            .root
+            .join(format!("target-{}", continuum_git::hex(tree)));
         let mut environment = vec![
-            (
-                "CARGO_TARGET_DIR".to_owned(),
-                path_str(&self.repo.root.join("target")).to_owned(),
-            ),
+            ("CARGO_TARGET_DIR".to_owned(), path_str(&target).to_owned()),
             ("PATH".to_owned(), std::env::var("PATH").expect("PATH")),
             ("RUSTC".to_owned(), path_str(&tool_path("rustc")).to_owned()),
             (
@@ -751,7 +756,18 @@ impl Slice {
 
     /// Submit `validation` to the pool for `workstream`.
     pub fn submit(&mut self, validation: &Validation, workstream: &str) -> JobId {
-        let admission = Admission::slot(Workstream::new(workstream).expect("workstream"));
+        self.submit_after(validation, workstream, &[])
+    }
+
+    /// Submit `validation`, admitted only once every job in `needs` verified.
+    pub fn submit_after(
+        &mut self,
+        validation: &Validation,
+        workstream: &str,
+        needs: &[JobId],
+    ) -> JobId {
+        let mut admission = Admission::slot(Workstream::new(workstream).expect("workstream"));
+        admission.needs = needs.iter().copied().collect();
         self.pool
             .submit(&mut self.journal, validation.task(), admission)
             .expect("submit")
@@ -936,13 +952,28 @@ impl Slice {
             .expect("scratch journal")
             .0;
         drop(std::mem::replace(&mut self.journal, scratch));
-        self.journal = Journal::open(self.repo.root.join("journal"))
-            .expect("reopen")
-            .0;
+        self.journal = reopen(&self.repo.root.join("journal"));
         self.pool = new_pool(&self.repo, &self.journal, &self.setup, &self.workers);
         self.authority =
             Authority::load(&self.journal, Box::new(AuthorityTime)).expect("authority");
         self.promotions = Promotions::load(&self.journal, retries()).expect("promotions");
+    }
+}
+
+/// Open the journal just released. A worker thread spawning a check can fork
+/// while the old handle is dropped, and the child holds a copy of the lock's
+/// descriptor until it execs; so `Locked`, and only `Locked`, is retried
+/// briefly.
+fn reopen(root: &Path) -> Journal {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Journal::open(root) {
+            Ok((journal, _)) => return journal,
+            Err(continuum_journal::JournalError::Locked { .. }) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("reopen: {e:?}"),
+        }
     }
 }
 
@@ -1067,6 +1098,10 @@ pub struct Run {
     pub rebased_job: JobId,
     pub rebased_phase: JobPhase,
     pub rebased_gate: String,
+    /// The rebased run's recorded checks: name, status and log.
+    pub rebased_results: Vec<(String, String, String)>,
+    /// Whether the failed evidence was offered for reuse.
+    pub rebased_reusable: bool,
     pub feature_card: mill::FixtureCard,
     pub rival_card: mill::FixtureCard,
     pub telemetry: continuum_telemetry::model::Snapshot,
@@ -1263,6 +1298,23 @@ pub fn run() -> Run {
         .latest(&s.journal, &rebased.inputs)
         .expect("store")
         .expect("failed evidence recorded");
+    let rebased_reusable = store
+        .reusable(&s.journal, &rebased.inputs)
+        .expect("store")
+        .is_some();
+    let logs = store.logs(&s.journal);
+    let rebased_results: Vec<(String, String, String)> = failed
+        .results()
+        .iter()
+        .map(|r| {
+            let log = logs.read(&r.log).expect("read log").unwrap_or_default();
+            (
+                r.name.clone(),
+                format!("{:?}", r.status),
+                String::from_utf8_lossy(&log).into_owned(),
+            )
+        })
+        .collect();
     let rebased_target = s.target(&rebased);
     let rebased_grant = s.issue(&rebased_target, RIVAL);
     let rebased_gate = format!(
@@ -1332,6 +1384,8 @@ pub fn run() -> Run {
         rebased_job,
         rebased_phase,
         rebased_gate,
+        rebased_results,
+        rebased_reusable,
         feature_card: s.mill.card(FEATURE_CARD),
         rival_card: s.mill.card(RIVAL_CARD),
         telemetry,

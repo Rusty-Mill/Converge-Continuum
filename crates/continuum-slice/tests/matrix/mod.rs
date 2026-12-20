@@ -615,7 +615,8 @@ fn requirements(s: &Slice, item: &Item, trial: Trial) -> Requirements {
     Requirements {
         toolchain: Toolchain::new(probe, "tool 1.0").expect("toolchain"),
         tools: Vec::new(),
-        environment: s.environment(),
+        // The gate check runs no Cargo; the target directory is only keyed.
+        environment: s.environment(&s.base()),
         policy: CheckPolicy::new("matrix", "1").expect("policy"),
         scope: Scope::Full,
         checks: vec![Check::new(GATE, &["sh", "-c", &script], timeout).expect("check")],
