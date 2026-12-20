@@ -104,7 +104,7 @@ fn main() {
                 shape.name()
             );
             out.push_str(
-                &compare::render(&c)
+                compare::render(&c)
                     .split("declared confounders:")
                     .next()
                     .unwrap_or(""),

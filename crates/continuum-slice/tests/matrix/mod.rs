@@ -227,21 +227,26 @@ impl Remote for Link {
     }
 }
 
+/// A change whose intent is recorded and whose update is being sent or
+/// resolved.
+#[derive(Clone)]
+struct Promoting {
+    validation: Validation,
+    job: JobId,
+    op: OperationId,
+    permit: continuum_authority::Permit,
+}
+
 /// Where one change stands.
 #[derive(Clone)]
 enum Stage {
     Pending,
     Validating {
-        validation: Validation,
+        validation: Box<Validation>,
         job: JobId,
         submitted: u64,
     },
-    Promoting {
-        validation: Validation,
-        job: JobId,
-        op: OperationId,
-        permit: continuum_authority::Permit,
-    },
+    Promoting(Box<Promoting>),
     Integrated,
 }
 
@@ -459,7 +464,7 @@ impl<'a> Driver<'a> {
         let i = match self
             .items
             .iter()
-            .position(|i| matches!(i.stage, Stage::Promoting { .. }))
+            .position(|i| matches!(i.stage, Stage::Promoting(_)))
         {
             Some(i) => i,
             None => {
@@ -544,31 +549,8 @@ impl<'a> Driver<'a> {
     }
 
     fn finish(self, makespan: Duration, started: Instant) -> TrialRun {
-        let spent = self.spent.clone();
-        let mut run = finish(
-            self.bench,
-            self.trial,
-            self.s,
-            self.items,
-            self.link,
-            Outcomes {
-                external: self.external,
-                checks: self.checks,
-                notes: self.notes,
-            },
-            makespan,
-            started,
-        );
-        run.spent = spent;
-        run
+        finish(self, makespan, started)
     }
-}
-
-/// What the faults left behind for the correctness checks.
-struct Outcomes {
-    external: Option<GitObjectId>,
-    checks: Checks,
-    notes: Vec<String>,
 }
 
 /// Host time Converge spent outside the checks, by activity.
@@ -712,7 +694,7 @@ fn revalidate(s: &mut Slice, item: &mut Item, trial: Trial, repeat: bool) {
         item.jobs.push(job);
     }
     item.stage = Stage::Validating {
-        validation,
+        validation: Box::new(validation),
         job,
         submitted,
     };
@@ -766,12 +748,12 @@ fn start_promotion(s: &mut Slice, item: &mut Item) {
         .prepare(&item.actor, target, grant, &validation, Some(&evidence))
         .expect("prepare");
     item.landed = Some(landed_times(s, &job, submitted));
-    item.stage = Stage::Promoting {
-        validation,
+    item.stage = Stage::Promoting(Box::new(Promoting {
+        validation: *validation,
         job,
         op,
         permit,
-    };
+    }));
 }
 
 /// Queue wait and execution of `job`'s passing attempt, from the admission log.
@@ -805,12 +787,12 @@ fn settle_promotion(
     trial: Trial,
     repeat: bool,
 ) {
-    let Stage::Promoting {
-        job, op, permit, ..
-    } = item.stage.clone()
-    else {
+    let Stage::Promoting(p) = item.stage.clone() else {
         return;
     };
+    let Promoting {
+        job, op, permit, ..
+    } = *p;
     let phase = s.promotions.get(&op).expect("operation").phase.clone();
     let phase = match phase {
         Phase::Prepared | Phase::RetryEligible { .. } => {
@@ -936,21 +918,20 @@ pub fn estimate(planned: &[Planned]) -> (Vec<i64>, Vec<i64>) {
     (latency, queue)
 }
 
-fn finish(
-    bench: &Bench,
-    trial: Trial,
-    mut s: Slice,
-    items: Vec<Item>,
-    link: Link,
-    outcomes: Outcomes,
-    makespan: Duration,
-    started: Instant,
-) -> TrialRun {
-    let Outcomes {
+/// Measure the finished trial and check its correctness.
+fn finish(d: Driver, makespan: Duration, started: Instant) -> TrialRun {
+    let Driver {
+        bench,
+        trial,
+        mut s,
+        items,
+        link,
         external,
         checks,
         notes,
-    } = outcomes;
+        spent,
+        ..
+    } = d;
     let to_s = |us: u128| i64::try_from(us / u128::from(trial.us_per_s)).unwrap_or(i64::MAX);
     let ms_to_s = |ms: u64| to_s(u128::from(ms) * 1000);
     let latency: Vec<i64> = items
@@ -1026,7 +1007,7 @@ fn finish(
     let last_writer = last_writers(&items);
     for (path, content) in &last_writer {
         let shown = s.repo.git(&["show", &format!("{head_hex}:{path}")], b"");
-        contents_ok &= &shown == content.trim_end_matches('\n') || shown == *content;
+        contents_ok &= shown == content.trim_end_matches('\n') || shown == *content;
     }
     correctness.push((
         "main holds each path's last integrated content".to_owned(),
@@ -1102,7 +1083,7 @@ fn finish(
         deferrals,
         correctness,
         notes,
-        spent: Spent::default(),
+        spent,
         makespan,
         wall: started.elapsed(),
     }
