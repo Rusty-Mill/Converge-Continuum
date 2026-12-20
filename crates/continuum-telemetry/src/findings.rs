@@ -264,11 +264,8 @@ fn wait_over_work(s: &Snapshot, metrics: &[Metric], out: &mut Vec<Finding>) {
             if q.len() < s.config.min_n || wait_p50 < bound {
                 continue;
             }
-            let over: Vec<usize> = q
-                .iter()
-                .filter(|&&(_, x)| x > work_p50)
-                .map(|&(i, _)| i)
-                .collect();
+            // Both medians rest on both whole populations: cite them interleaved.
+            let support = interleave(&q, &w);
             let statement = format!(
                 "{} p50 {} is at least {}x {} p50 {}",
                 wait.name(),
@@ -283,7 +280,7 @@ fn wait_over_work(s: &Snapshot, metrics: &[Metric], out: &mut Vec<Finding>) {
                 "wait_over_work",
                 wait,
                 statement,
-                over.clone(),
+                support.clone(),
             ));
             let statement = format!(
                 "waiting in {} may bound throughput more than {}; confirm with a controlled \
@@ -297,7 +294,7 @@ fn wait_over_work(s: &Snapshot, metrics: &[Metric], out: &mut Vec<Finding>) {
                 "wait_over_work",
                 wait,
                 statement,
-                over,
+                support,
             ));
         }
     }
@@ -402,6 +399,16 @@ fn bypassed(s: &Snapshot, out: &mut Vec<Finding>) {
         statement,
         hit,
     ));
+}
+
+/// Indexes of `a` and `b` alternately, so a bounded citation shows both.
+fn interleave(a: &[(usize, i64)], b: &[(usize, i64)]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for i in 0..a.len().max(b.len()) {
+        out.extend(a.get(i).map(|&(x, _)| x));
+        out.extend(b.get(i).map(|&(x, _)| x));
+    }
+    out
 }
 
 fn percentile(v: &[(usize, i64)], pct: usize) -> Option<i64> {

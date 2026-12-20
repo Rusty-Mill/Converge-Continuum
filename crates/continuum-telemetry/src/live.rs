@@ -173,6 +173,8 @@ struct JobFlow {
     spec: JobSpec,
     stream: String,
     submitted: Mark,
+    /// The latest accepted event that changed the job's phase: outcome provenance.
+    phase_mark: Mark,
     /// When the job last became claimable: submission or a requeueing end.
     ready: Option<Mark>,
     attempts: Vec<Attempt>,
@@ -217,6 +219,7 @@ impl Flow {
                     spec: spec.clone(),
                     stream: e.stream.as_str().to_owned(),
                     submitted: mark,
+                    phase_mark: mark,
                     ready: Some(mark),
                     attempts: Vec::new(),
                     succeeded: None,
@@ -253,6 +256,9 @@ impl Flow {
 impl JobFlow {
     /// Apply one accepted event; `true` when it puts the job back on the queue.
     fn step(&mut self, event: &Event, mark: Mark, bypassed: usize) -> bool {
+        if !matches!(event, Event::Renewed { .. }) {
+            self.phase_mark = mark;
+        }
         match event {
             Event::Submitted { .. } | Event::Renewed { .. } => false,
             Event::Claimed { fence, .. } => {
@@ -416,21 +422,11 @@ fn job_observations(s: &mut Snapshot, id: JobId, job: &JobFlow, phase: Option<&P
         lag,
         &marks,
     ));
-    let last: Vec<Mark> = [
-        job.integrated,
-        job.attempts.last().and_then(|a| a.end.map(|(m, _)| m)),
-        job.attempts.last().map(|a| a.claimed),
-        Some(job.submitted),
-    ]
-    .into_iter()
-    .flatten()
-    .take(1)
-    .collect();
     s.push(obs(
         LiveMetric::JobOutcome,
         Subject::Job(id),
         Value::Class(phase.map_or("unknown", phase_class)),
-        &last,
+        &[job.phase_mark],
     ));
 }
 

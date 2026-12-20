@@ -169,11 +169,10 @@ impl Metric {
                 | LiveMetric::MergeLandings => Role::Volume,
             },
             Metric::History(m) => match m {
-                H::FinalQueueWait | H::CiQueue | H::OutOfQueue | H::ReviewReadyToMerge => {
-                    Role::Wait
-                }
+                H::FinalQueueWait | H::CiQueue | H::OutOfQueue => Role::Wait,
                 H::CiExecution => Role::Work,
-                H::PrElapsed | H::IntegrationLatency => Role::Integration,
+                // Review-ready to merge spans development, CI and queue time: end to end, not waiting.
+                H::PrElapsed | H::IntegrationLatency | H::ReviewReadyToMerge => Role::Integration,
                 H::PrCiReruns | H::FailedQueueAnchorRuns | H::CommitsAfterReview => Role::Rework,
                 H::HeadRewrites | H::QueueEjections => Role::Churn,
                 H::QueueEntries | H::PrCiRuns | H::QueueAnchorRuns => Role::Volume,

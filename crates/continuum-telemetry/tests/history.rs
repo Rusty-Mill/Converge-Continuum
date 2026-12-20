@@ -86,7 +86,14 @@ fn findings_distinguish_observations_from_hypotheses() {
         .expect("churn observation");
     assert_eq!(observed.kind, Kind::Observed);
     assert_eq!(observed.support_total, 67);
-    for f in &found {
+    // Review-ready to merge is end to end, so it is never compared as waiting.
+    assert!(
+        !found
+            .iter()
+            .any(|f| f.metric == Metric::History(H::ReviewReadyToMerge)
+                && f.rule == "wait_over_work")
+    );
+    for f in found.iter().filter(|f| f.rule != "wait_over_work") {
         for &i in &f.support {
             assert_eq!(s.observations[i].metric, f.metric, "{}", f.rule);
         }

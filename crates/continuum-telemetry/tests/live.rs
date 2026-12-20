@@ -77,12 +77,13 @@ struct Pilot {
     b: JobId,
     c: JobId,
     d: JobId,
+    e: JobId,
     forged: u64,
 }
 
-/// Four jobs: A integrates, C fails with a reason that must never be copied,
-/// B expires once and is running again, D waits. Plus one forged event and
-/// promotion and merge events to count.
+/// Five jobs: A integrates, C fails with a reason that must never be copied,
+/// B expires once and is running again, D waits, E is cancelled while queued.
+/// Plus one forged event, and promotion and merge events to count.
 fn pilot(journal: &mut Journal) -> Pilot {
     let clock = TestClock::default();
     let mut co = Coordinator::load(journal, Box::new(clock.clone())).expect("load");
@@ -116,6 +117,10 @@ fn pilot(journal: &mut Journal) -> Pilot {
     co.start(journal, &lb).expect("start b");
     at(300);
     let (d, _) = co.submit(journal, spec("group/d@1", 1)).expect("submit d");
+    at(310);
+    let (e, _) = co.submit(journal, spec("group/e@1", 1)).expect("submit e");
+    at(320);
+    co.cancel(journal, e, name("nano")).expect("cancel e");
     at(400);
     co.integrated(journal, a, name(RECORD))
         .expect("integrated a");
@@ -145,7 +150,14 @@ fn pilot(journal: &mut Journal) -> Pilot {
     ] {
         append(journal, key, "promotion/op-1", kind, vec![1], vec![]);
     }
-    Pilot { a, b, c, d, forged }
+    Pilot {
+        a,
+        b,
+        c,
+        d,
+        e,
+        forged,
+    }
 }
 
 fn append(
@@ -232,6 +244,9 @@ fn pilot_jobs_are_observed_with_times_outcomes_and_missingness() {
     assert_eq!(value(&s, L::QueueWait, p.d, Some(1)), Miss(Missing::Open));
     assert_eq!(value(&s, L::Attempts, p.d, None), Measured(0));
     assert_eq!(value(&s, L::JobOutcome, p.d, None), Class("queued"));
+    // E was cancelled while queued: no attempt, no open wait.
+    assert_eq!(value(&s, L::JobOutcome, p.e, None), Class("cancelled"));
+    assert_eq!(value(&s, L::Attempts, p.e, None), Measured(0));
     // Promotion and merge events are counted per stream.
     let counted: Vec<(Metric, Value)> = s
         .observations
@@ -405,4 +420,59 @@ fn an_empty_journal_has_no_observations_and_no_findings() {
     assert!(s.observations.is_empty());
     assert!(findings::findings(&s).is_empty());
     assert!(report::render(&s).contains("findings:\n  none\n"));
+}
+
+#[test]
+fn job_outcome_cites_the_event_that_set_its_phase() {
+    let dir = Dir::new();
+    let mut journal = dir.journal();
+    let p = pilot(&mut journal);
+    let s = live::observe(&journal, Config::default()).expect("observe");
+    let cited = |job: JobId| -> Vec<&str> {
+        let o = s
+            .observations
+            .iter()
+            .find(|o| {
+                o.metric == Metric::Live(LiveMetric::JobOutcome) && o.subject == Subject::Job(job)
+            })
+            .expect("outcome");
+        match &o.source {
+            Source::Journal { events, .. } => events.iter().map(|e| e.kind).collect(),
+            Source::History { .. } => Vec::new(),
+        }
+    };
+    assert_eq!(cited(p.a), ["coordinator.integrated"]);
+    assert_eq!(cited(p.b), ["coordinator.started"]);
+    assert_eq!(cited(p.c), ["coordinator.failed"]);
+    assert_eq!(cited(p.d), ["coordinator.submitted"]);
+    assert_eq!(cited(p.e), ["coordinator.cancelled"]);
+}
+
+#[test]
+fn wait_over_work_cites_both_populations() {
+    let dir = Dir::new();
+    let mut journal = dir.journal();
+    pilot(&mut journal);
+    let config = Config {
+        min_n: 1,
+        wait_over_work: 1,
+        ..Config::default()
+    };
+    let s = live::observe(&journal, config).expect("observe");
+    let found: Vec<_> = findings::findings(&s)
+        .into_iter()
+        .filter(|f| f.rule == "wait_over_work")
+        .collect();
+    assert_eq!(found.len(), 2, "observed and hypothesis");
+    for f in found {
+        // Four measured waits and two measured executions.
+        assert_eq!(f.support_total, 6);
+        let metrics: std::collections::BTreeSet<Metric> = f
+            .support
+            .iter()
+            .map(|&i| s.observations[i].metric)
+            .collect();
+        assert!(metrics.contains(&Metric::Live(LiveMetric::QueueWait)));
+        assert!(metrics.contains(&Metric::Live(LiveMetric::Execution)));
+    }
 }

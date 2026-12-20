@@ -12,7 +12,7 @@ coverage:
 
 metric                             role         unit  n    n/a  missing                p50       p90       min       max
 history.pr_elapsed                 integration  time  208  0    0                      2h47m39s  1d03h32m  29m13s    6d06h34m
-history.review_ready_to_merge      wait         time  208  0    0                      2h44m34s  1d02h16m  29m13s    6d06h34m
+history.review_ready_to_merge      integration  time  208  0    0                      2h44m34s  1d02h16m  29m13s    6d06h34m
 history.integration_latency        integration  time  208  0    0                      9m58s     1h38m07s  4m22s     6d05h28m
 history.final_queue_wait           wait         time  208  0    0                      9m45s     1h01m04s  4m16s     2h26m28s
 history.out_of_queue               wait         time  208  0    0                      0ms       11m18s    0ms       6d04h53m
@@ -42,10 +42,6 @@ findings:
     evidence #6 #19 #32 #45 #71 #123 #136 #162 #175 #214 (+57 more)
   [observed] repeat_share: history.commits_after_review: 104 of 208 subjects (50%) had at least one
     evidence #86 #99 #112 #125 #138 #151 #164 #177 #190 #216 (+94 more)
-  [observed] wait_over_work: history.review_ready_to_merge p50 2h44m34s is at least 2x history.ci_execution p50 9m05s
-    evidence #1 #14 #27 #40 #53 #66 #79 #92 #105 #118 (+198 more)
-  [hypothesis] wait_over_work: waiting in history.review_ready_to_merge may bound throughput more than history.ci_execution; confirm with a controlled change (capacity, batching or scope) before any policy change
-    evidence #1 #14 #27 #40 #53 #66 #79 #92 #105 #118 (+198 more)
 
 Advisory only: findings cite observations and change no policy. A hypothesis needs a controlled
 experiment before it informs a decision. Compare snapshots only under equivalent policy and inputs.

@@ -56,7 +56,7 @@ listed in the snapshot's `rejected` and never observed.
 | `bypassed` | attempt | jobs ready earlier and still queued when this one was claimed |
 | `attempts`, `failed_attempts`, `expired_attempts` | job | claims; directly observed rework |
 | `integration_lag` | job | success to the `integrated` record |
-| `job_outcome` | job | the coordinator's phase at the basis |
+| `job_outcome` | job | the coordinator's phase at the basis, citing the event that set it |
 | `promotion_attempts`, `merge_landings` | stream | `promotion.attempt` and `merge.landed` events |
 
 Attempt subjects name the worker that held the lease, which gives fairness
@@ -115,7 +115,7 @@ name a possible cause the snapshot cannot establish.
 | `long_tail` | observed | a time metric's p90 is at least `tail_ratio` times its p50 |
 | `repeat_share` | observed | at least `share_pct`% of subjects had rework or churn |
 | `churn_cause` | hypothesis | churn whose cause the source does not record |
-| `wait_over_work` | observed + hypothesis | a wait metric's p50 is at least `wait_over_work` times a work metric's p50 |
+| `wait_over_work` | observed + hypothesis | a wait metric's p50 is at least `wait_over_work` times a work metric's p50; cites both populations |
 | `expiry_over_failure` | hypothesis | more lease expiries than failure reports |
 | `worker_share` | observed | one worker took at least `fairness_ratio` times another's claims |
 | `bypassed` | observed | claims passed over earlier-ready jobs |
@@ -124,9 +124,10 @@ Rules other than `bypassed` and `expiry_over_failure` need `min_n` values.
 
 On rusty-mill-2026w50 the rules report long tails in PR elapsed, review-ready
 to merge, integration latency and final queue wait; queue ejections in 32% of
-PRs (cause not recorded, so a hypothesis); commits after review in 50%; and
-review-ready-to-merge p50 (2h44m) at least twice CI execution p50 (9m05s).
-These are descriptive. No speedup, cost or causal claim follows from them.
+PRs (cause not recorded, so a hypothesis); and commits after review in 50%.
+Review-ready to merge spans development, CI and queue time, so it is an
+integration (end-to-end) measure and is never compared as waiting. These are
+descriptive. No speedup, cost or causal claim follows from them.
 
 **Quality scores stay advisory.** Nothing reads a snapshot or finding to
 change scheduling, validation, authority or promotion policy, and this crate
