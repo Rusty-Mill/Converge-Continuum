@@ -1,0 +1,138 @@
+M5 comparison and staged rollout (continuum-report/v1), Mill Board #924
+Sections 1 and 2 are deterministic (pinned inputs, identical bytes). Section 3 is observed experimental results from pinned files.
+
+== 1 deterministic, observed: GitHub merge queue (#919 frozen baseline)
+cohort history:rusty-mill-2026w50 manifest sha256 f9257e7f528a6023279dc4b0d8b5211bae75f6322387ea66245639e62ad6f166: 208 merged PRs over 168 h
+  integration latency (first queue entry to merge): p50 598 s [95% 577..642], p95 18784 s [95% 7384..32158], max 538093 s
+  validated integrations per hour: 1.24 mean over the window (arrival-bound), 11 in the busiest hour
+  redundant work: 0.11 queue anchor runs beyond the first per PR (21 PRs had any); 8 CI re-runs; 3 PRs without run data
+  compute: 768734 runner-seconds of CI execution over 957 runs (p50 545 s per run; 9 later attempts untimed); money not recorded
+  rework, observed: head rewrites in 5 PRs; commits after review in 104 PRs (p90 5); 87 queue ejections in 67 PRs
+  rework, estimated (replay exact-path, last pre-merge revision): resolution paths p50 0, p90 2, max 5
+  regressions caught by the queue: 12 failed anchor runs in 11 PRs; post-merge regressions not recorded by source
+  fairness: latency p95/p50 31.4; final queue wait p50 585 s, p95 5531 s
+  intervals: percentile bootstrap, 2000 resamples, seed 924
+
+== 2 deterministic, estimated: policy simulation (#922 holdout over the #920 scheduler)
+  condition       arm                n   p50 s   p95 s   p50 range s  maxwait  waste inv  verdict
+  disjoint x1     baseline           8     579    2896      539..676     2452   0.0%   0  reference
+  disjoint x1     cost-oracle        8     575    2896      531..676     1953   0.0%   0  no effect (keep baseline) (4/8)
+  disjoint x1     footprint-first    8     575    2826      539..676     2113   0.0%   0  disabled (rollback) (2/8)
+  disjoint x1     speculative        8     579    2896      539..676     2452   0.0%   0  no effect (keep baseline) (0/8)
+  disjoint x4     baseline           8    1115    4380     615..3080     5321   0.0%   0  reference
+  disjoint x4     cost-oracle        8     981    4270     615..1391     5321   0.0%   0  candidate (needs a live-trial permission) (6/8)
+  disjoint x4     footprint-first    8    1075    4329     615..2467     5321   0.0%   0  disabled (rollback) (4/8)
+  disjoint x4     speculative        8    1115    4380     615..3080     5321   0.0%   0  no effect (keep baseline) (0/8)
+  overlapping x1  baseline           8    1263    5881     818..1602     6568   0.0%   0  reference
+  overlapping x1  cost-oracle        8    1080    5432     818..1668     6568   0.0%   0  no effect (keep baseline) (5/8)
+  overlapping x1  footprint-first    8    1242    5514     784..1602     6656   0.0%   0  disabled (rollback) (3/8)
+  overlapping x1  speculative        8     784    4194      639..949    24207  56.1%   0  disabled (rollback) (8/8)
+  overlapping x4  baseline           8    4874   12607    1402..8724    14783   0.0%   0  reference
+  overlapping x4  cost-oracle        8    3842   12607    1363..8639    14783   0.0%   0  candidate (needs a live-trial permission) (6/8)
+  overlapping x4  footprint-first    8    4616   12607    1402..8724    14783   0.0%   0  no effect (keep baseline) (3/8)
+  overlapping x4  speculative        8    3258   10680    1082..7053    27292  77.2%   0  disabled (rollback) (8/8)
+  historical x1   baseline           1     554    9378      554..554     9876   0.0%   0  reference
+  historical x1   cost-oracle        1     554    8880      554..554     9889   0.0%   0  no effect (keep baseline) (0/1)
+  historical x1   footprint-first    1     554    9985      554..554    10483   0.0%   0  no effect (keep baseline) (0/1)
+  historical x1   speculative        1     555   12212      555..555    12721   4.8%   0  disabled (rollback) (0/1)
+  historical x4   baseline           1    6521   33069    6521..6521    34928   0.0%   0  reference
+  historical x4   cost-oracle        1    6521   33069    6521..6521    34928   0.0%   0  no effect (keep baseline) (0/1)
+  historical x4   footprint-first    1    6261   32165    6261..6261    34024   0.0%   0  candidate (needs a live-trial permission) (1/1)
+  historical x4   speculative        1    6555   33196    6555..6555    35055   6.5%   0  disabled (rollback) (0/1)
+  overall cost-oracle: candidate (needs a live-trial permission)
+  overall footprint-first: disabled (rollback)
+  overall speculative: disabled (rollback)
+  baseline retained unless a treatment is a candidate; cost-oracle knows exact costs and is a bound, not a policy
+
+== 3 experimental, observed: scale, failure and recovery matrix (#923), 500 us per workload s
+file m5-matrix-923-12-2-500.md sha256 ea6586f179f2e4f3c6db74390b395fc57c0e7df03bb3668e38a0d77a35b74257
+command cargo run --locked --release -p continuum-slice --example m5_matrix -- 923 12 2 500
+  shape       fault               int   lat p50/p95       est red/ch  reb util maxwait    ok   int/h ms prep/pro
+  disjoint    none              12/12    6490/16521  584/1284   1.75    0  44%    1442   9/9    1.02   247/343
+  disjoint    restart           12/12    7319/19056  584/1284   1.67    0  53%    5196 10/10    1.00   265/355
+  disjoint    lost-lease        12/12    6195/17218  584/1284   1.92    0  53%    1230   9/9    1.02   263/350
+  disjoint    stale-ref         12/12    5671/12223  584/1284   2.17    0  49%     446 10/10    1.03   228/369
+  disjoint    partition         12/12    7512/12010  584/1284   1.75    0  41%    1866   9/9    1.00   257/347
+  disjoint    repeated-delivery 12/12    3768/18517  584/1284   1.67    0  48%     770   9/9    1.02   302/362
+  overlapping none              12/12    4965/21303  584/1284   1.75   21  53%     832   9/9    0.98   359/352
+  overlapping restart           12/12    7128/26093  584/1284   1.67   20  56%    4816 10/10    0.98   383/354
+  overlapping lost-lease        12/12    5199/20685  584/1284   1.67   20  51%    1600   9/9    0.96   377/356
+  overlapping stale-ref         12/12    8603/23524  584/1284   2.25   23  61%     816 10/10    0.96   353/387
+  overlapping partition         12/12    8136/17621  584/1284   1.92   23  55%    2470   9/9    0.98   370/350
+  overlapping repeated-delivery 12/12    6173/21759  584/1284   1.75   21  54%     704   9/9    0.97   380/350
+  host overhead, not time-compressed: prepare p50 302 ms (228..383), 604 workload s per validation; promote p50 352 ms (343..387), 704 workload s per integration
+  each cell is one run of 12 changes, so p95 is the largest value; int/h is integrations per workload hour over the makespan
+
+== 3 experimental, observed: scale, failure and recovery matrix (#923), 2000 us per workload s
+file m5-matrix-923-12-2-2000.md sha256 11d5405300b5993079745a6cf55837909e75ad2da5feacec7ad1b18589923646
+command cargo run --locked --release -p continuum-slice --example m5_matrix -- 923 12 2 2000
+  shape       fault               int   lat p50/p95       est red/ch  reb util maxwait    ok   int/h ms prep/pro
+  disjoint    none              12/12     1465/5555  584/1284   1.08    0  21%       3   9/9    1.15   278/357
+  disjoint    restart           12/12     1151/4755  584/1284   0.67    0  18%       1 10/10    1.14   273/343
+  disjoint    lost-lease        12/12     1105/4626  584/1284   0.92    0  21%      11   9/9    1.15   264/349
+  disjoint    stale-ref         12/12     2059/5304  584/1284   1.58    0  26%     661 10/10    1.14   259/386
+  disjoint    partition         12/12     1611/4563  584/1284   1.17    0  21%       2   9/9    1.15   257/346
+  disjoint    repeated-delivery 12/12     1297/4000  584/1284   0.92    0  19%       2   9/9    1.15   303/352
+  overlapping none              12/12      988/4395  584/1284   1.00   12  20%       2   9/9    1.15   346/352
+  overlapping restart           12/12    2254/10759  584/1284   1.42   17  31%    2516 10/10    1.14   374/354
+  overlapping lost-lease        12/12     1783/6256  584/1284   1.25   15  25%     319   9/9    1.14   378/356
+  overlapping stale-ref         12/12     2041/5380  584/1284   1.58   16  26%     637 10/10    1.14   325/375
+  overlapping partition         12/12     2384/5041  584/1284   1.25   15  23%     180   9/9    1.14   374/356
+  overlapping repeated-delivery 12/12      991/5514  584/1284   1.00   12  20%      60   9/9    1.15   369/352
+  host overhead, not time-compressed: prepare p50 303 ms (257..378), 152 workload s per validation; promote p50 352 ms (343..386), 176 workload s per integration
+  each cell is one run of 12 changes, so p95 is the largest value; int/h is integrations per workload hour over the makespan
+
+== 3 experimental, observed: scale, failure and recovery matrix (#923), 10000 us per workload s
+file m5-matrix-923-12-2-10000.md sha256 78a92abad72c5cf8ec52820aeb1b1654795afa278cc5ce976a4384849ad65add
+command cargo run --locked --release -p continuum-slice --example m5_matrix -- 923 12 2 10000
+  shape       fault               int   lat p50/p95       est red/ch  reb util maxwait    ok   int/h ms prep/pro
+  disjoint    none              12/12      824/1996  584/1284   0.67    0  14%       0   9/9    1.20   225/311
+  disjoint    restart           12/12      655/3935  584/1284   0.58    0  15%       0 10/10    1.20   230/306
+  disjoint    lost-lease        12/12     1063/2406  584/1284   0.92    0  18%       0   9/9    1.20   230/318
+  disjoint    stale-ref         12/12      656/3753  584/1284   0.83    0  16%       0 10/10    1.20   222/348
+  disjoint    partition         12/12     1062/3183  584/1284   0.83    0  16%       0   9/9    1.20   231/325
+  disjoint    repeated-delivery 12/12      828/2007  584/1284   0.67    0  14%       0   9/9    1.20   267/310
+  overlapping none              12/12      837/2025  584/1284   0.67    8  14%       0   9/9    1.20   290/321
+  overlapping restart           12/12      654/3968  584/1284   0.58    7  15%       0 10/10    1.20   284/317
+  overlapping lost-lease        12/12     1068/2445  584/1284   0.92   11  18%       0   9/9    1.20   307/321
+  overlapping stale-ref         12/12      657/3793  584/1284   0.83    8  16%       0 10/10    1.20   271/336
+  overlapping partition         12/12     1068/3220  584/1284   0.83   10  16%       0   9/9    1.20   292/318
+  overlapping repeated-delivery 12/12      841/2036  584/1284   0.67    8  14%       0   9/9    1.20   324/319
+  host overhead, not time-compressed: prepare p50 267 ms (222..324), 27 workload s per validation; promote p50 318 ms (306..348), 32 workload s per integration
+  each cell is one run of 12 changes, so p95 is the largest value; int/h is integrations per workload hour over the makespan
+
+== 4 criteria (fixed before evaluation; matrix figures from the 10000 us run)
+  met     correctness: every #923 trial integrates every change and passes every check; no #922 run breaks a scheduler invariant
+          observed: 36/36 trials correct; 0 invariant violations
+  met     overhead: fault-free latency p50 at most 2x the zero-overhead estimate, at 10000 us per workload s
+          observed: disjoint 824 vs 584, overlapping 837 vs 584
+  met     tail latency: fault-free latency p95 at most the merge queue's p95 (18784 s), at 10000 us per workload s; pairing by name only
+          observed: disjoint 1996, overlapping 2025
+  met     redundant work: fault-free redundant validations per change at most 1.0, at 10000 us per workload s
+          observed: disjoint 0.67, overlapping 0.67; merge queue 0.11 extra anchor runs per PR
+
+== 5 recommendation
+  GO    stage 1: shadow: read-only on Rusty Mill: import PRs, plan and validate in Converge's own worktrees, record what it would have done beside the merge queue; no ref writes, no board moves
+        needs: correctness
+  GO IF stage 2: promoting pilot: a named PR subset lands through the #916 GitHub native merge path with exact-head evidence
+        needs: every criterion; every precondition, confirmed by a person
+  NO-GO stage 3: autonomous Level 3 or replacing Git: not proposed; out of scope for M5 and refused by continuum-authority
+        needs: a separate decision; no M5 evidence bears on it
+  preconditions for stage 2, not shown by any offline data:
+    - stage 1 has run on real Rusty Mill PRs at real time scale and meets the same criteria there
+    - a strict required-checks ruleset on the target branch, so the #916 merge path is not held at Hold::BaseUnenforced
+    - Nano's explicit permission for the pilot, its repository, branch, PR subset and duration
+    - the GitHub merge queue stays the rollback path and the sole path for PRs outside the subset
+    - authority stays at Level 2 or below; Level 3 is refused by continuum-authority and not requested
+
+== 6 limits
+  - No causal claim: the matrix workload resamples the cohort's sizes, costs and arrivals; it is not the cohort's PRs, and host, scale and policy all differ from GitHub's.
+  - No claim that Converge can replace Git or the merge queue: Git stays the source authority and every stage keeps the merge queue as the rollback path.
+  - Fixed host overhead (about 0.3 s per validation prepare and per promotion) is not time-compressed in the matrix, so compressed latencies overstate it; the slowest scale run shows it least.
+  - Each matrix cell is one run on one 4-CPU cloud host; fault rows differ within run-to-run spread, and no interval is given for them.
+  - The #922 simulation has no contention model and only validation jobs; its figures are estimates of the scheduler, not of a live system.
+  - Compute cost is runner and slot time only: CPU, memory and money are recorded by neither the cohort nor the matrix.
+  - Post-merge regressions are not recorded by the GitHub sources; the matrix checks content and history, not semantic correctness.
+  - Both cohorts are merged PRs over one week; the nine #919 declared confounders apply to every pairing.
+
+A recommendation for a person to decide on. It authorizes nothing.

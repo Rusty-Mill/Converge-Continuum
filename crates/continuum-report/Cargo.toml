@@ -1,0 +1,13 @@
+[package]
+name = "continuum-report"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Read-only M5 comparison and go/no-go (Mill Board #924) over the #919 frozen
+# baseline, the #922 experiment and the pinned #923 matrix runs. No new
+# third-party dependency.
+[dependencies]
+continuum-bench = { path = "../continuum-bench" }
+continuum-experiment = { path = "../continuum-experiment" }
+continuum-history = { path = "../continuum-history" }
