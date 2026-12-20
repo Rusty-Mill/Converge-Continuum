@@ -133,8 +133,23 @@ fn the_vertical_slice_runs_end_to_end() {
     );
     assert_eq!(scope(&run.rebased.affected), "affected: tool");
     assert_eq!(run.rebased_phase, JobPhase::Failed);
+    let results: Vec<_> = run
+        .rebased_results
+        .iter()
+        .map(|(name, status, _)| (name.as_str(), status.as_str()))
+        .collect();
+    assert_eq!(results[0], ("check:tool", "Passed"), "it compiles");
+    assert_eq!(results[1].0, "test:tool");
+    assert!(results[1].1.starts_with("Failed"), "{results:?}");
+    let log = &run.rebased_results[1].2;
     assert!(
-        run.rebased_gate.contains("NotReady"),
+        log.contains("left: 9") && log.contains("right: 8"),
+        "the tester's assertion is what fails: {log}"
+    );
+    assert!(!run.rebased_reusable, "failed evidence is never reused");
+    assert!(
+        run.rebased_gate
+            .starts_with("NotReady(NotPassed { check: \"test:tool\""),
         "{}",
         run.rebased_gate
     );
@@ -221,4 +236,104 @@ fn a_lost_reply_is_recovered_from_the_remote_without_resending() {
         s.coordinator().job(&job).expect("job").phase,
         JobPhase::Integrated { .. }
     ));
+}
+
+/// Dependents wait for their prerequisites, run after a pass and are blocked
+/// by a failure, and a restarted pool restores ended prerequisites from the
+/// journal instead of running them again.
+#[test]
+fn prerequisites_gate_dependents_across_restart() {
+    let mut s = Slice::new(2);
+    let (_, build) = s.publish(&[("tool/src/lib.rs", TOOL_EIGHT)]);
+    let (_, test) = s.publish(&[("tool/tests/tool.rs", TOOL_TEST)]);
+    // Nine with the test that pins eight: fails `test:tool`.
+    let (_, broken) = s.publish(&[
+        ("tool/src/lib.rs", TOOL_NINE),
+        ("tool/tests/tool.rs", TOOL_TEST),
+    ]);
+    let (_, kernel) = s.publish(&[("kernel/src/lib.rs", "pub fn value() -> u32 {\n    2\n}\n")]);
+    let (_, app) = s.publish(&[(
+        "app/src/lib.rs",
+        "pub fn app() -> u32 {\n    kernel::value() + 2\n}\n",
+    )]);
+    let (_, other) = s.publish(&[("kernel/src/lib.rs", "pub fn value() -> u32 {\n    3\n}\n")]);
+    let txs = [
+        ("T-a", s.define("T-a", &[&build, &test], &["test:tool"])),
+        ("T-b", s.define("T-b", &[&broken], &["test:tool"])),
+        ("T-d1", s.define("T-d1", &[&kernel], &[])),
+        ("T-d2", s.define("T-d2", &[&app], &[])),
+        ("T-d3", s.define("T-d3", &[&other], &[])),
+    ];
+    let plan = s.plan(&txs);
+    let validation = |tx: &str| {
+        let proposal = plan
+            .proposals
+            .iter()
+            .find(|p| {
+                p.group
+                    .pins()
+                    .iter()
+                    .any(|pin| pin.transaction.as_str() == tx)
+            })
+            .expect("proposal");
+        s.validation(proposal, BUILDER)
+    };
+    let (va, vb, v1, v2, v3) = (
+        validation("T-a"),
+        validation("T-b"),
+        validation("T-d1"),
+        validation("T-d2"),
+        validation("T-d3"),
+    );
+
+    // Before the restart: D1 waits for A, then runs.
+    let a = s.submit(&va, "card-a");
+    let b = s.submit(&vb, "card-b");
+    let d1 = s.submit_after(&v1, "card-d1", &[a]);
+    s.settle(&[a, b, d1]);
+    assert!(matches!(s.job_phase(&a), JobPhase::Verified { .. }));
+    assert_eq!(s.job_phase(&b), JobPhase::Failed);
+    assert!(matches!(s.job_phase(&d1), JobPhase::Verified { .. }));
+    let log = s.admissions();
+    let at = |job, pick: fn(&Scheduled) -> bool| {
+        log.iter()
+            .position(|r| r.job == job && pick(&r.scheduled))
+            .expect("record")
+    };
+    let a_passed = at(a, |e| matches!(e, Scheduled::Released(Ending::Passed)));
+    let d1_admitted = at(d1, |e| matches!(e, Scheduled::Admitted { .. }));
+    assert!(
+        a_passed < d1_admitted,
+        "the dependent waited for its prerequisite"
+    );
+    let before = log.len();
+
+    // After the restart: resubmitted prerequisites keep their outcome.
+    s.restart();
+    assert_eq!(s.submit(&va, "card-a"), a);
+    assert_eq!(s.submit(&vb, "card-b"), b);
+    let d2 = s.submit_after(&v2, "card-d2", &[b]);
+    let d3 = s.submit_after(&v3, "card-d3", &[a]);
+    s.settle(&[d2, d3]);
+    assert_eq!(
+        s.job_phase(&d2),
+        JobPhase::Cancelled,
+        "blocked by the failure"
+    );
+    assert!(matches!(s.job_phase(&d3), JobPhase::Verified { .. }));
+    let after = &s.admissions()[before..];
+    assert!(
+        after
+            .iter()
+            .any(|r| r.job == d2 && r.scheduled == Scheduled::Blocked { prerequisite: b })
+    );
+    assert!(
+        after.iter().all(|r| r.job != a && r.job != b),
+        "ended prerequisites are neither admitted nor released again"
+    );
+    let mut store = s.evidence();
+    for v in [&va, &vb] {
+        let runs = store.recorded(&s.journal, &v.inputs.key()).expect("store");
+        assert_eq!(runs, 1, "a prerequisite never runs twice");
+    }
 }
