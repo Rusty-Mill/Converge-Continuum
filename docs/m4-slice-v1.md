@@ -14,7 +14,7 @@ slice is a test harness and a demo.
 
 ```sh
 cargo run --locked -p continuum-slice --example m4_slice   # run once, print the report
-cargo test --locked -p continuum-slice --test m4_slice     # the same run, asserted, plus recovery
+cargo test --locked -p continuum-slice --test m4_slice     # the same run, asserted, plus recovery and prerequisites
 ```
 
 Needs only the pinned toolchain and Git: the workspace under test is built
@@ -28,7 +28,7 @@ warm Cargo cache).
 | Path | Role |
 | --- | --- |
 | `crates/continuum-slice/tests/slice/mod.rs` | Harness: the instance, the agents' desks, the main scenario (`run`) and its report |
-| `crates/continuum-slice/tests/m4_slice.rs` | `the_vertical_slice_runs_end_to_end`, `a_lost_reply_is_recovered_from_the_remote_without_resending` |
+| `crates/continuum-slice/tests/m4_slice.rs` | `the_vertical_slice_runs_end_to_end`, `a_lost_reply_is_recovered_from_the_remote_without_resending`, `prerequisites_gate_dependents_across_restart` |
 | `crates/continuum-slice/examples/m4_slice.rs` | Prints the report of one run |
 | `crates/continuum-slice/src/lib.rs` | Crate docs only |
 
@@ -90,9 +90,11 @@ The repository holds a Cargo workspace (`kernel`, `app` depending on `kernel`,
    The rival's card gets a blocker.
 9. **Conflict in meaning.** On the new base both old transactions are
    `StaleBase`. The rival rebases (a new commit) and redefines `T-rival`; its
-   affected checks fail because the tester's test expects 8. The job fails, its
-   failed evidence is recorded and not reusable, the gate refuses it
-   (`NotPassed`), and the card gets a blocker.
+   affected checks fail because the tester's test expects 8: `check:tool`
+   passes, `test:tool` fails with the tester's assertion (`left: 9`,
+   `right: 8`) in its recorded log. The job fails, its failed evidence is
+   recorded and not reusable, the gate refuses it (`NotPassed` for
+   `test:tool`), and the card gets a blocker.
 10. **Telemetry** is observed from the journal of this first run.
 11. **Replay.** The journal is reopened and every projection rebuilt; jobs,
     admission records and promotion phases equal the live ones, no event is
@@ -102,6 +104,19 @@ The second test prepares the feature alone, loses the reply of an update that
 landed (`OutcomeUnknown`), restarts, and recovers `Confirmed` from the remote
 alone with no update resent; the job is then recorded as integrated.
 
+The third test submits a passing prerequisite A, a failing one B and a
+dependent D1 needing A on two slots: D1 is admitted only after A's release.
+After a restart, A and B are resubmitted and restored from the journal with
+their outcomes (#56); a new dependent of B is blocked and cancelled, a new
+dependent of A runs, and neither prerequisite is admitted or run again.
+
+**Cargo target directories.** Each candidate tree gets its own
+`CARGO_TARGET_DIR`. With one shared directory, two candidates of the same base
+validated at once in separate worktrees looked fresh to Cargo's mtime
+fingerprints, and the failing candidate's `test:tool` ran the passing one's
+test binary and passed (reproduced with the third test). The directory is part
+of the bound environment, so reuse still keys on it.
+
 ## Acceptance
 
 | Card asks for | Where |
@@ -109,11 +124,11 @@ alone with no update resent; the job is then recorded as integrated.
 | Changes from existing agents; Converge workers validate without owning agent environments | steps 2, 5 |
 | Exact transaction/group provenance | steps 3–4; asserted: inputs bind the group, every required check runs, target carries the group definition |
 | Conservative/affected checks | step 4 (affected `tool`; full on an unowned path) |
-| Resource admission | step 5 (one slot, deferral journaled, every reservation released) |
+| Resource admission | step 5 (one slot, deferral journaled, every reservation released); prerequisites across restart (third test) |
 | Evidence reuse | step 6 |
 | Independent manual authorization | step 7 |
 | Conditional promotion, remote read-back | step 8 |
-| Recovery | lost-reply test |
+| Recovery | lost-reply test; restored prerequisites (third test) |
 | Event replay | step 11 |
 | Telemetry from the first run | step 10 |
 | Disjoint and conflicting workloads | disjoint paths inside `T-feature`; path conflict (step 8) and semantic conflict (step 9) |
