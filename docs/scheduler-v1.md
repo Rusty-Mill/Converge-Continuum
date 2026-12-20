@@ -50,6 +50,12 @@ an unknown prerequisite, a demand exceeding the whole class budget
 (`Unserved`: it could never run), and, as backpressure, a submission while
 `max_waiting` requests are already queued or following (`Saturated`).
 
+`restore(request, settled, now)` records a request that ended before this
+scheduler existed (a job verified before a restart), with the same checks
+except backpressure. It never runs, reserves nothing and does not wait; a
+passing one satisfies dependents (and its key becomes reusable), any other
+blocks them.
+
 Readiness covers prerequisites only. Gates, review and authorization stay with
 #909, #988 and #910: the caller submits work its gates allow and promotes only
 through them. Admission is not permission.

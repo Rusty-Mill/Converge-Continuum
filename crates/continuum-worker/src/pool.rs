@@ -186,7 +186,9 @@ impl Pool {
     /// Queue `task` for admission under `admission`. Its job is identified by
     /// the task's validation key, so a resubmission (for example after a
     /// restart) is the same job; resubmitting a job this pool already
-    /// scheduled changes nothing. Refused, writing nothing, if no worker admits
+    /// scheduled changes nothing, and resubmitting one that already ended
+    /// (verified, integrated, failed, cancelled) restores its outcome for its
+    /// dependents without running it. Refused, writing nothing, if no worker admits
     /// the task, its lease would exceed the coordinator's longest, or the
     /// scheduler refuses it (backpressure, a demand beyond the validation
     /// budget, an unknown prerequisite).
@@ -236,10 +238,19 @@ impl Pool {
             // request to reuse or follow; reuse stays with the evidence store.
             evidence: None,
         };
+        let now = self.coordinator.now().0;
+        // A job that already ended (before a restart) keeps its outcome, so
+        // its dependents are satisfied or blocked by it, and never runs again.
+        if let Some(settled) = self.coordinator.job(&id).and_then(|j| outcome(&j.phase)) {
+            self.scheduler
+                .restore(request, settled, now)
+                .map_err(PoolError::Scheduler)?;
+            return Ok(id);
+        }
         // Admit on a copy first, so a refusal on either side writes nothing.
         let mut scheduler = self.scheduler.clone();
         scheduler
-            .submit(request, self.coordinator.now().0)
+            .submit(request, now)
             .map_err(PoolError::Scheduler)?;
         let (id, _) = self.coordinator.submit(journal, spec)?;
         self.scheduler = scheduler;
@@ -638,6 +649,17 @@ fn ending(phase: &Phase) -> Ending {
         Phase::Failed => Ending::Failed,
         Phase::Cancelled => Ending::Cancelled,
         Phase::Queued | Phase::Claimed(_) | Phase::Executing(_) => Ending::Aborted,
+    }
+}
+
+/// The scheduler outcome of a job that already ended, if it has.
+fn outcome(phase: &Phase) -> Option<continuum_scheduler::Settled> {
+    use continuum_scheduler::Settled as S;
+    match phase {
+        Phase::Verified { .. } | Phase::Integrated { .. } => Some(S::Passed),
+        Phase::Failed => Some(S::Failed),
+        Phase::Cancelled => Some(S::Cancelled),
+        Phase::Queued | Phase::Claimed(_) | Phase::Executing(_) => None,
     }
 }
 

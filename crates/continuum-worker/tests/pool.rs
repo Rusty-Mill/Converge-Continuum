@@ -978,3 +978,65 @@ fn admission_order_is_the_schedulers_and_reproducible_from_a_seed() {
     assert_eq!(other, by_priority(&other_priorities));
     assert_ne!(other, order, "another seed, another order");
 }
+
+#[test]
+fn a_restarted_pool_restores_ended_prerequisites_instead_of_cancelling_them() {
+    let bench = Bench::new();
+    let config = Config {
+        max_attempts: 1,
+        ..slots(1)
+    };
+    let good = distinct(&bench, 0);
+    let bad = bench.group(vec![sh("fails", "exit 3")]);
+    let (integrated, failed_job) = {
+        let mut journal = bench.journal();
+        let worker = bench.worker("local/0", Mode::Real);
+        let mut pool = bench.pool(&journal, vec![worker], config.clone());
+        let a = pool.submit(&mut journal, good.clone(), slot()).expect("a");
+        let b = pool.submit(&mut journal, bad.clone(), slot()).expect("b");
+        drive(&mut pool, &mut journal, |p| {
+            p.busy() == 0 && verified(p, &a) && phase(p, &b).is_terminal()
+        });
+        let mut coordinator = bench.coordinator(&journal);
+        coordinator
+            .integrated(&mut journal, a, worker_name("promotion/1"))
+            .expect("integrated");
+        (a, b)
+    };
+
+    let mut journal = bench.journal();
+    let mut pool = bench.pool(&journal, vec![bench.worker("local/0", Mode::Real)], config);
+    assert_eq!(
+        pool.submit(&mut journal, good, slot()).expect("a"),
+        integrated
+    );
+    assert_eq!(
+        pool.submit(&mut journal, bad, slot()).expect("b"),
+        failed_job
+    );
+    let needs = |job: JobId| Admission {
+        needs: BTreeSet::from([job]),
+        ..slot()
+    };
+    let after_good = pool
+        .submit(&mut journal, distinct(&bench, 1), needs(integrated))
+        .expect("after good");
+    let after_bad = pool
+        .submit(&mut journal, distinct(&bench, 2), needs(failed_job))
+        .expect("after bad");
+    drive(&mut pool, &mut journal, |p| {
+        p.busy() == 0 && verified(p, &after_good) && phase(p, &after_bad).is_terminal()
+    });
+    assert!(matches!(
+        phase(&pool, &integrated),
+        Phase::Integrated { .. }
+    ));
+    assert_eq!(phase(&pool, &after_bad), Phase::Cancelled);
+    assert_eq!(
+        admitted(&journal),
+        [integrated, failed_job, after_good],
+        "ended jobs never run again"
+    );
+    assert_eq!(endings(&journal, &integrated), [Ending::Passed]);
+    assert!(released(&pool));
+}
