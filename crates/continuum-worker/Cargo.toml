@@ -8,6 +8,7 @@ publish = false
 continuum-closure = { path = "../continuum-closure" }
 continuum-coordinator = { path = "../continuum-coordinator" }
 continuum-journal = { path = "../continuum-journal" }
+continuum-scheduler = { path = "../continuum-scheduler" }
 continuum-validation = { path = "../continuum-validation" }
 continuum-worktree = { path = "../continuum-worktree" }
 

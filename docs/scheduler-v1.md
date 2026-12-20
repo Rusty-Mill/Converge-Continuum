@@ -21,10 +21,10 @@ and wait, a starvation bound, a per-workstream share, backpressure, reuse and
 in-flight coalescing of identical evidence keys, and release of reservations
 on every ending.
 
-Out: I/O, persistence, clocks and threads; wiring into the #925 `Pool` (which
-still dispatches in submission order); resource estimation (callers state each
-demand); predictive or learned scheduling; any authorization, review, gate or
-policy change. The scheduler never edits its `Policy`. No dependency at all.
+Out: I/O, persistence, clocks and threads (the #925 `Pool` wiring is #1900);
+resource estimation (callers state each demand); predictive or learned
+scheduling; any authorization, review, gate or policy change. The scheduler
+never edits its `Policy`. No dependency at all.
 
 ## Inputs
 
@@ -49,6 +49,12 @@ evidence)`:
 an unknown prerequisite, a demand exceeding the whole class budget
 (`Unserved`: it could never run), and, as backpressure, a submission while
 `max_waiting` requests are already queued or following (`Saturated`).
+
+`restore(request, settled, now)` records a request that ended before this
+scheduler existed (a job verified before a restart), with the same checks
+except backpressure. It never runs, reserves nothing and does not wait; a
+passing one satisfies dependents (and its key becomes reusable), any other
+blocks them.
 
 Readiness covers prerequisites only. Gates, review and authorization stay with
 #909, #988 and #910: the caller submits work its gates allow and promotes only
@@ -165,9 +171,10 @@ Unit tests cover resource arithmetic and name bounds.
 
 ## Limits
 
-- Not wired yet: the #925 `Pool` still takes the first admitting job in
-  submission order. A follow-up connects `decide` to `Pool` dispatch
-  (`Admitted` → `claim`) and journals the decisions it acts on.
+- Wired into the #925 `Pool` by #1900 (see
+  [worker-v1.md](worker-v1.md#admission)): `Admitted` → `claim`, each decision
+  acted on journaled. Pool requests carry no evidence key, so reuse and
+  coalescing are not exercised there.
 - Demands are stated by callers; nothing estimates or measures them, and CPU
   and memory are not enforced on processes (validation-v1 limits).
 - Settled requests are kept in memory for prerequisite lookups; there is no

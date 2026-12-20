@@ -19,7 +19,10 @@ use continuum_validation::{
     Artifacts, Evidence, EvidenceStore, Inputs, Lock, Policy, Requirements, Scope, Status,
     Toolchain,
 };
-use continuum_worker::{Capabilities, Config, LocalWorker, Pool, Task, Worker};
+use continuum_worker::{
+    Admission, Capabilities, Config, LocalWorker, Policy as Admit, Pool, Resources, Task, Worker,
+    Workstream,
+};
 use continuum_worktree::prepare;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -159,9 +162,23 @@ impl Bench {
                 )) as Arc<dyn Worker>
             })
             .collect();
+        let budget = Resources {
+            cpu_millis: u64::MAX,
+            memory_mib: u64::MAX,
+            disk_mib: u64::MAX,
+            slots: 2,
+        };
         let config = Config {
             max_attempts: 1,
             allowance: Duration::from_secs(120),
+            policy: Admit {
+                validation: budget,
+                development: Resources::ZERO,
+                aging_step_ms: 1_000,
+                starvation_ms: u64::MAX,
+                workstream_slots: 2,
+                max_waiting: 64,
+            },
         };
         let pool = Pool::new(
             &journal,
@@ -319,7 +336,13 @@ impl Bench {
                     closure: case.closure.clone(),
                     inputs: inputs.clone(),
                 };
-                self.pool.submit(&mut self.journal, task).expect("submit")
+                self.pool
+                    .submit(
+                        &mut self.journal,
+                        task,
+                        Admission::slot(Workstream::new("affected").expect("workstream")),
+                    )
+                    .expect("submit")
             })
             .collect();
         let deadline = Instant::now() + Duration::from_secs(900);

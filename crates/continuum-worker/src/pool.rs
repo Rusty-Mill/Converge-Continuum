@@ -1,9 +1,13 @@
-//! One coordinator, a small local pool of workers, and the only journal writer.
+//! One coordinator, the scheduler, a small local pool of workers, and the only
+//! journal writer.
 
 use continuum_coordinator::{
-    Coordinator, CoordinatorError, JobId, JobSpec, Lease, MAX_ATTEMPTS, MAX_TTL, Name,
+    Coordinator, CoordinatorError, JobId, JobSpec, Lease, MAX_ATTEMPTS, MAX_TTL, Name, Phase,
 };
 use continuum_journal::{ArtifactId, Journal};
+use continuum_scheduler::{
+    Class, Decision, Deferral, Finished, Policy, Request, RequestId, Scheduler, Status,
+};
 use continuum_validation::{Evidence, EvidenceStore, FsArtifacts, StoreError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -14,8 +18,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::PoolError;
+use crate::record::{Ending, Record, Scheduled};
 use crate::report::WorkerReport;
-use crate::task::Task;
+use crate::task::{Admission, Task};
 use crate::worker::{Assignment, Worker, WorkerError};
 
 /// Most workers one pool runs. The pool is deliberately small and local.
@@ -24,14 +29,21 @@ pub const MAX_WORKERS: usize = 16;
 pub const WORK: &str = "validate";
 const WORKSPACE_PREFIX: &str = "attempt-";
 
+/// Who cancels a job whose prerequisite ended without verifying.
+const BLOCKED_BY: &str = "scheduler";
+
 /// Pool settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Attempts each job allows (1 to [`MAX_ATTEMPTS`]).
     pub max_attempts: u8,
     /// Lease time on top of a task's process bound, for preparing the
     /// candidate, the runner's tree checks and recording.
     pub allowance: Duration,
+    /// Admission rules. The pool's requests are all validation work, so only
+    /// `policy.validation` is ever reserved; `policy.development` is the
+    /// agent-development budget, which this pool never draws on.
+    pub policy: Policy,
 }
 
 /// How a finished attempt was settled.
@@ -55,6 +67,8 @@ pub struct Progress {
     pub settled: Vec<Settled>,
     /// Attempts handed to workers.
     pub dispatched: Vec<Lease>,
+    /// Scheduler decisions and releases journaled by this step, in order.
+    pub recorded: Vec<Record>,
 }
 
 struct Pending {
@@ -76,6 +90,14 @@ struct Slot {
     running: Option<Running>,
 }
 
+/// An admitted job holding its scheduler reservation: waiting for an idle
+/// worker that admits it, or running under `lease`. The reservation follows
+/// the live lease, not the worker thread.
+struct Hold {
+    job: JobId,
+    lease: Option<Lease>,
+}
+
 /// A single coordinator driving a small pool of local workers.
 ///
 /// The pool is the only component that writes: it claims jobs, records
@@ -85,13 +107,19 @@ struct Slot {
 /// its own new directory under `scratch`, deleted once the attempt is settled.
 ///
 /// Call [`Pool::step`] repeatedly: it expires overdue leases (cancelling their
-/// runs), settles finished attempts and dispatches queued jobs to idle workers
-/// in submission order.
+/// runs), settles finished attempts, releases the reservations of attempts
+/// that ended, asks the scheduler which jobs to admit and dispatches admitted
+/// jobs to idle workers in admission order.
 pub struct Pool {
     coordinator: Coordinator,
+    scheduler: Scheduler,
     store: EvidenceStore,
     slots: Vec<Slot>,
     tasks: BTreeMap<JobId, Pending>,
+    /// In admission order.
+    holds: Vec<Hold>,
+    /// The last deferral journaled per job, so a repeat is not journaled again.
+    deferred: BTreeMap<JobId, Deferral>,
     scratch: PathBuf,
     config: Config,
 }
@@ -120,10 +148,12 @@ impl Pool {
         }
         let scratch = std::path::absolute(scratch).map_err(|e| io_error("resolve", scratch, e))?;
         std::fs::create_dir_all(&scratch).map_err(|e| io_error("create", &scratch, e))?;
+        let scheduler = Scheduler::new(config.policy.clone()).map_err(PoolError::Scheduler)?;
         clear_leftovers(&scratch)?;
         Ok(Self {
             store: EvidenceStore::load(journal).map_err(PoolError::Store)?,
             coordinator,
+            scheduler,
             slots: workers
                 .into_iter()
                 .map(|worker| Slot {
@@ -132,6 +162,8 @@ impl Pool {
                 })
                 .collect(),
             tasks: BTreeMap::new(),
+            holds: Vec::new(),
+            deferred: BTreeMap::new(),
             scratch,
             config,
         })
@@ -141,16 +173,31 @@ impl Pool {
         &self.coordinator
     }
 
+    /// The scheduler: request status and free budget per class.
+    pub fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
+    }
+
     /// Attempts running now.
     pub fn busy(&self) -> usize {
         self.slots.iter().filter(|s| s.running.is_some()).count()
     }
 
-    /// Queue `task`. Its job is identified by the task's validation key, so a
-    /// resubmission (for example after a restart) is the same job. Refused,
-    /// writing nothing, if no worker admits the task or its lease would exceed
-    /// the coordinator's longest.
-    pub fn submit(&mut self, journal: &mut Journal, task: Task) -> Result<JobId, PoolError> {
+    /// Queue `task` for admission under `admission`. Its job is identified by
+    /// the task's validation key, so a resubmission (for example after a
+    /// restart) is the same job; resubmitting a job this pool already
+    /// scheduled changes nothing, and resubmitting one that already ended
+    /// (verified, integrated, failed, cancelled) restores its outcome for its
+    /// dependents without running it. Refused, writing nothing, if no worker admits
+    /// the task, its lease would exceed the coordinator's longest, or the
+    /// scheduler refuses it (backpressure, a demand beyond the validation
+    /// budget, an unknown prerequisite).
+    pub fn submit(
+        &mut self,
+        journal: &mut Journal,
+        task: Task,
+        admission: Admission,
+    ) -> Result<JobId, PoolError> {
         if !self
             .slots
             .iter()
@@ -175,22 +222,53 @@ impl Pool {
             work: name(WORK)?,
             max_attempts: self.config.max_attempts,
         };
+        let id = spec.id();
+        if self.scheduler.status(&request_id(&id)).is_some() {
+            return Ok(id);
+        }
+        let request = Request {
+            id: request_id(&id),
+            workstream: admission.workstream,
+            class: Class::Validation,
+            priority: admission.priority,
+            demand: admission.demand,
+            needs: admission.needs.iter().map(request_id).collect(),
+            locks: admission.locks,
+            // One job per validation key, so there is never an identical
+            // request to reuse or follow; reuse stays with the evidence store.
+            evidence: None,
+        };
+        let now = self.coordinator.now().0;
+        // A job that already ended (before a restart) keeps its outcome, so
+        // its dependents are satisfied or blocked by it, and never runs again.
+        if let Some(settled) = self.coordinator.job(&id).and_then(|j| outcome(&j.phase)) {
+            self.scheduler
+                .restore(request, settled, now)
+                .map_err(PoolError::Scheduler)?;
+            return Ok(id);
+        }
+        // Admit on a copy first, so a refusal on either side writes nothing.
+        let mut scheduler = self.scheduler.clone();
+        scheduler
+            .submit(request, now)
+            .map_err(PoolError::Scheduler)?;
         let (id, _) = self.coordinator.submit(journal, spec)?;
+        self.scheduler = scheduler;
         let task = Arc::new(task);
         self.tasks.insert(id, Pending { task, ttl });
         Ok(id)
     }
 
     /// Cancel job `id`. A run in progress is told to stop; its result will be
-    /// discarded.
+    /// discarded. Its scheduler request is released at the next step.
     pub fn cancel(&mut self, journal: &mut Journal, id: JobId, by: Name) -> Result<(), PoolError> {
         self.coordinator.cancel(journal, id, by)?;
         self.signal();
         Ok(())
     }
 
-    /// Expire, settle, dispatch. Never blocks on a worker. Tasks of finished
-    /// jobs are forgotten.
+    /// Expire, settle, release, admit, dispatch. Never blocks on a worker.
+    /// Tasks of finished jobs are forgotten.
     pub fn step(&mut self, journal: &mut Journal) -> Result<Progress, PoolError> {
         let mut progress = Progress {
             expired: self.coordinator.expire(journal)?,
@@ -206,15 +284,177 @@ impl Pool {
                 progress.settled.push(self.settle(journal, running)?);
             }
         }
+        self.release(journal, &mut progress.recorded)?;
         let coordinator = &self.coordinator;
         self.tasks
             .retain(|id, _| coordinator.job(id).is_some_and(|j| !j.phase.is_terminal()));
-        for index in 0..self.slots.len() {
-            if let Some(lease) = self.dispatch(journal, index)? {
-                progress.dispatched.push(lease);
-            }
-        }
+        self.admit(journal, &mut progress.recorded)?;
+        progress.dispatched = self.dispatch(journal)?;
         Ok(progress)
+    }
+
+    /// Give back the reservation of every hold whose attempt ended, and settle
+    /// waiting requests whose job ended outside the scheduler (cancelled).
+    fn release(&mut self, journal: &mut Journal, out: &mut Vec<Record>) -> Result<(), PoolError> {
+        let mut index = 0;
+        while index < self.holds.len() {
+            let hold = &self.holds[index];
+            let phase = self.phase(&hold.job)?;
+            let holding = match &hold.lease {
+                Some(lease) => phase.lease() == Some(lease),
+                // Waiting for a claim: queued, or still leased by a previous pool.
+                None => matches!(
+                    phase,
+                    Phase::Queued | Phase::Claimed(_) | Phase::Executing(_)
+                ),
+            };
+            if holding {
+                index += 1;
+                continue;
+            }
+            let ending = ending(phase);
+            let job = self.holds.remove(index).job;
+            self.end(journal, job, ending, out)?;
+        }
+        // Never admitted, so there is no run to report: they leave the queue.
+        let ended: Vec<JobId> = self
+            .tasks
+            .keys()
+            .filter(|id| self.scheduler.status(&request_id(id)) == Some(Status::Queued))
+            .filter(|id| {
+                self.coordinator
+                    .job(id)
+                    .is_some_and(|j| j.phase.is_terminal())
+            })
+            .copied()
+            .collect();
+        for job in ended {
+            self.end(journal, job, Ending::Cancelled, out)?;
+        }
+        Ok(())
+    }
+
+    /// Report `ending` to the scheduler and journal it.
+    fn end(
+        &mut self,
+        journal: &mut Journal,
+        job: JobId,
+        ending: Ending,
+        out: &mut Vec<Record>,
+    ) -> Result<(), PoolError> {
+        let id = request_id(&job);
+        let decisions = match ending {
+            Ending::Passed => self.scheduler.finish(&id, Finished::Passed),
+            Ending::Failed => self.scheduler.finish(&id, Finished::Failed),
+            Ending::Aborted => self.scheduler.finish(&id, Finished::Aborted),
+            Ending::Cancelled => self.scheduler.cancel(&id),
+        }
+        .map_err(PoolError::Scheduler)?;
+        // No request follows another (no evidence keys): only its own requeue.
+        if decisions
+            .iter()
+            .any(|d| !matches!(d, Decision::Requeued { id: r } if *r == id))
+        {
+            return Err(PoolError::Invariant("a pool request had followers"));
+        }
+        self.deferred.remove(&job);
+        self.record(journal, job, Scheduled::Released(ending), out)
+    }
+
+    /// One scheduling pass: hold what is admitted, cancel what is blocked, and
+    /// journal each decision acted on (a deferral only when its reason changes).
+    fn admit(&mut self, journal: &mut Journal, out: &mut Vec<Record>) -> Result<(), PoolError> {
+        let now = self.coordinator.now();
+        for decision in self.scheduler.decide(now.0) {
+            let scheduled = match decision {
+                Decision::Admitted {
+                    id, reserved, rank, ..
+                } => {
+                    let job = JobId(id.0);
+                    self.deferred.remove(&job);
+                    self.holds.push(Hold { job, lease: None });
+                    (job, Scheduled::Admitted { reserved, rank })
+                }
+                Decision::Deferred { id, reason, rank } => {
+                    let job = JobId(id.0);
+                    if self.deferred.get(&job) == Some(&reason) {
+                        continue;
+                    }
+                    self.deferred.insert(job, reason.clone());
+                    (job, Scheduled::Deferred { reason, rank })
+                }
+                Decision::Blocked { id, prerequisite } => {
+                    let job = JobId(id.0);
+                    self.deferred.remove(&job);
+                    match self.coordinator.cancel(journal, job, name(BLOCKED_BY)?) {
+                        Ok(_) | Err(CoordinatorError::Refused(_)) => {}
+                        Err(other) => return Err(PoolError::Coordinator(other)),
+                    }
+                    let prerequisite = JobId(prerequisite.0);
+                    (job, Scheduled::Blocked { prerequisite })
+                }
+                Decision::Reused { .. }
+                | Decision::Coalesced { .. }
+                | Decision::Shared { .. }
+                | Decision::Requeued { .. } => {
+                    return Err(PoolError::Invariant("pool requests carry no evidence key"));
+                }
+            };
+            let (job, scheduled) = scheduled;
+            self.record(journal, job, scheduled, out)?;
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        journal: &mut Journal,
+        job: JobId,
+        scheduled: Scheduled,
+        out: &mut Vec<Record>,
+    ) -> Result<(), PoolError> {
+        let record = Record {
+            job,
+            at: self.coordinator.now(),
+            scheduled,
+        };
+        record.append(journal)?;
+        out.push(record);
+        Ok(())
+    }
+
+    fn phase(&self, job: &JobId) -> Result<&Phase, PoolError> {
+        self.coordinator
+            .job(job)
+            .map(|j| &j.phase)
+            .ok_or(PoolError::Invariant("a held job is unknown"))
+    }
+
+    /// Hand each admitted, queued job, in admission order, to the first idle
+    /// worker that admits its task. A job no idle worker admits keeps waiting,
+    /// and keeps its reservation.
+    fn dispatch(&mut self, journal: &mut Journal) -> Result<Vec<Lease>, PoolError> {
+        let mut dispatched = Vec::new();
+        for index in 0..self.holds.len() {
+            let job = self.holds[index].job;
+            if self.holds[index].lease.is_some() || *self.phase(&job)? != Phase::Queued {
+                continue;
+            }
+            let pending = self
+                .tasks
+                .get(&job)
+                .ok_or(PoolError::Invariant("an admitted job has no task"))?;
+            let (task, ttl) = (Arc::clone(&pending.task), pending.ttl);
+            let idle = self
+                .slots
+                .iter()
+                .position(|s| s.running.is_none() && s.worker.capabilities().admits(&task));
+            let Some(slot) = idle else { continue };
+            let lease = self.launch(journal, slot, job, task, ttl)?;
+            self.holds[index].lease = Some(lease.clone());
+            dispatched.push(lease);
+        }
+        Ok(dispatched)
     }
 
     /// Tell every run whose attempt is no longer the live lease to stop.
@@ -326,27 +566,16 @@ impl Pool {
         }
     }
 
-    /// Give the idle worker in slot `index` the first queued job it admits.
-    fn dispatch(
+    /// Claim job `id` for the idle worker in slot `index` and start its run.
+    fn launch(
         &mut self,
         journal: &mut Journal,
         index: usize,
-    ) -> Result<Option<Lease>, PoolError> {
-        let slot = &self.slots[index];
-        if slot.running.is_some() {
-            return Ok(None);
-        }
-        let capabilities = slot.worker.capabilities();
-        let next = self.coordinator.queued().into_iter().find_map(|job| {
-            self.tasks
-                .get(&job.id)
-                .filter(|p| capabilities.admits(&p.task))
-                .map(|p| (job.id, Arc::clone(&p.task), p.ttl))
-        });
-        let Some((id, task, ttl)) = next else {
-            return Ok(None);
-        };
-        let worker = Arc::clone(&slot.worker);
+        id: JobId,
+        task: Arc<Task>,
+        ttl: u64,
+    ) -> Result<Lease, PoolError> {
+        let worker = Arc::clone(&self.slots[index].worker);
         let lease = self
             .coordinator
             .claim(journal, id, worker.name().clone(), ttl)?;
@@ -389,7 +618,7 @@ impl Pool {
             logs: workspace.join("logs"),
             workspace,
         });
-        Ok(Some(lease))
+        Ok(lease)
     }
 }
 
@@ -407,6 +636,31 @@ enum Verdict {
     /// Passing evidence under this validation key is recorded.
     Pass([u8; 32]),
     Fail(&'static str),
+}
+
+fn request_id(job: &JobId) -> RequestId {
+    RequestId(job.0)
+}
+
+/// How the scheduler request of an attempt that ended in `phase` ends.
+fn ending(phase: &Phase) -> Ending {
+    match phase {
+        Phase::Verified { .. } | Phase::Integrated { .. } => Ending::Passed,
+        Phase::Failed => Ending::Failed,
+        Phase::Cancelled => Ending::Cancelled,
+        Phase::Queued | Phase::Claimed(_) | Phase::Executing(_) => Ending::Aborted,
+    }
+}
+
+/// The scheduler outcome of a job that already ended, if it has.
+fn outcome(phase: &Phase) -> Option<continuum_scheduler::Settled> {
+    use continuum_scheduler::Settled as S;
+    match phase {
+        Phase::Verified { .. } | Phase::Integrated { .. } => Some(S::Passed),
+        Phase::Failed => Some(S::Failed),
+        Phase::Cancelled => Some(S::Cancelled),
+        Phase::Queued | Phase::Claimed(_) | Phase::Executing(_) => None,
+    }
 }
 
 fn name(text: &str) -> Result<Name, PoolError> {

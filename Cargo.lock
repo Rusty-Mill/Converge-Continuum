@@ -405,6 +405,7 @@ dependencies = [
  "continuum-journal",
  "continuum-kernel",
  "continuum-ports",
+ "continuum-scheduler",
  "continuum-store",
  "continuum-validation",
  "continuum-worktree",

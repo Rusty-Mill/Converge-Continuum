@@ -84,6 +84,11 @@ impl Coordinator {
         Ok(coordinator)
     }
 
+    /// The time on this coordinator's clock, which stamps its transitions.
+    pub fn now(&self) -> Millis {
+        self.clock.now()
+    }
+
     /// The journal position applied so far.
     pub fn cursor(&self) -> Cursor {
         self.cursor

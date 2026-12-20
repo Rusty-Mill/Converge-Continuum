@@ -174,6 +174,43 @@ impl Scheduler {
     /// Queues a request at `now`. Refused, changing nothing, if it is invalid,
     /// could never fit its class's budget, or too many requests are waiting.
     pub fn submit(&mut self, request: Request, now: Millis) -> Result<(), Error> {
+        self.check(&request)?;
+        let waiting = self.waiting();
+        if waiting >= self.policy.max_waiting {
+            return Err(Error::Saturated {
+                waiting,
+                limit: self.policy.max_waiting,
+            });
+        }
+        self.insert(request, now, Status::Queued);
+        Ok(())
+    }
+
+    /// Records a request that already ended before this scheduler existed
+    /// (for example, a job a previous run verified), so dependents see its
+    /// outcome: a passing one satisfies them, any other blocks them. It never
+    /// runs, reserves nothing and does not count as waiting. A passing
+    /// `Reused` or `Shared` is recorded as `Passed`. Refused, changing nothing,
+    /// on the same grounds as [`Scheduler::submit`] except backpressure.
+    pub fn restore(
+        &mut self,
+        request: Request,
+        settled: Settled,
+        now: Millis,
+    ) -> Result<(), Error> {
+        self.check(&request)?;
+        let settled = match settled {
+            Settled::Reused { .. } | Settled::Shared { passed: true, .. } => Settled::Passed,
+            other => other,
+        };
+        if let (Settled::Passed, Some(key)) = (settled, request.evidence) {
+            self.passing.entry(key).or_insert(request.id);
+        }
+        self.insert(request, now, Status::Settled(settled));
+        Ok(())
+    }
+
+    fn check(&self, request: &Request) -> Result<(), Error> {
         let id = request.id;
         if self.index.contains_key(&id) {
             return Err(Error::Duplicate(id));
@@ -193,24 +230,20 @@ impl Scheduler {
                 needs: *needs,
             });
         }
-        let waiting = self.waiting();
-        if waiting >= self.policy.max_waiting {
-            return Err(Error::Saturated {
-                waiting,
-                limit: self.policy.max_waiting,
-            });
-        }
+        Ok(())
+    }
+
+    fn insert(&mut self, request: Request, since: Millis, status: Status) {
         let seq = self.entries.last_key_value().map_or(0, |(s, _)| s + 1);
-        self.index.insert(id, seq);
+        self.index.insert(request.id, seq);
         self.entries.insert(
             seq,
             Entry {
                 request,
-                since: now,
-                status: Status::Queued,
+                since,
+                status,
             },
         );
-        Ok(())
     }
 
     pub fn status(&self, id: &RequestId) -> Option<Status> {
