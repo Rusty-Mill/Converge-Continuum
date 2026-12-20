@@ -1,7 +1,10 @@
 //! What a worker runs, what a worker can run, and how long a run may take.
 
 use continuum_closure::Closure;
+use continuum_coordinator::JobId;
+use continuum_scheduler::{Lock, Priority, Resources, Workstream};
 use continuum_validation::Inputs;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 /// One validation job: materialize `closure` as a candidate and validate it
@@ -58,5 +61,40 @@ impl Capabilities {
         task.inputs.checks().len() <= self.max_checks
             && task.longest_process() <= self.max_process
             && task.inputs.max_log_bytes() <= self.max_log_bytes
+    }
+}
+
+/// How a task is admitted through the scheduler (`continuum-scheduler`).
+///
+/// The pool submits every task as a [`Class::Validation`] request, so it draws
+/// only on the policy's validation budget, never on agent-development capacity.
+///
+/// [`Class::Validation`]: continuum_scheduler::Class::Validation
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admission {
+    /// The independent line of work (a Mill Board card or project) it belongs to.
+    pub workstream: Workstream,
+    pub priority: Priority,
+    /// Reserved in full from admission until its attempt ends. At least one slot.
+    pub demand: Resources,
+    /// Jobs of this pool that must verify first.
+    pub needs: BTreeSet<JobId>,
+    /// Exclusive resources held while it runs.
+    pub locks: BTreeSet<Lock>,
+}
+
+impl Admission {
+    /// One worker slot and nothing else: default priority, no prerequisites, no locks.
+    pub fn slot(workstream: Workstream) -> Self {
+        Self {
+            workstream,
+            priority: Priority::default(),
+            demand: Resources {
+                slots: 1,
+                ..Resources::ZERO
+            },
+            needs: BTreeSet::new(),
+            locks: BTreeSet::new(),
+        }
     }
 }

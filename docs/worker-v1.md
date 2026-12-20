@@ -20,8 +20,10 @@ leases sized to the task, isolated disposable workspaces, settlement of results
 into recorded evidence and coordinator transitions, expiry, cancellation,
 crash handling and restart.
 
-Out: distributed transport and remote workers, scheduling beyond submission
-order (later M4 cards), the Mill Board adapter (#915), event subscriptions
+Since #1900, admission goes through the #920 scheduler
+([scheduler-v1.md](scheduler-v1.md)); see [Admission](#admission).
+
+Out: distributed transport and remote workers, the Mill Board adapter (#915), event subscriptions
 (#917), affected-scope selection (#990), evidence reuse before dispatch, and
 promotion (#910). No new third-party dependency.
 
@@ -70,12 +72,53 @@ checks and recording. A lease over the coordinator's one-day limit is refused
    the job's live lease (expired, superseded, cancelled) has its cancel flag
    set; the runner kills its process group at the next poll.
 2. **Settle** every attempt whose thread has finished (below).
-3. **Dispatch.** Each idle worker takes the first queued job, in submission
-   order, whose task it admits: `claim`, `start`, a new directory
-   `<scratch>/attempt-<job hex>-<attempt>`, and a thread running
-   `Worker::execute`. Tasks of terminal jobs are dropped.
+3. **Release** the reservation of every admitted job whose attempt ended
+   (below). Tasks of terminal jobs are dropped.
+4. **Admit.** One scheduler pass, `decide(now)`, at the coordinator's clock.
+5. **Dispatch.** Each admitted job, in admission order, whose coordinator job
+   is queued goes to the first idle worker that admits its task: `claim`,
+   `start`, a new directory `<scratch>/attempt-<job hex>-<attempt>`, and a
+   thread running `Worker::execute`. An admitted job no idle worker admits
+   waits, keeping its reservation.
 
 `step` never waits for a worker.
+
+## Admission
+
+`submit(journal, task, admission)` takes an `Admission { workstream, priority,
+demand, needs, locks }` and submits a scheduler `Request` with the job's id,
+class `Validation`, and no evidence key (one job per validation key, so there
+is never an identical request to reuse or follow; reuse stays with the
+evidence store). The scheduler is tried on a copy first, so a refusal from it
+(`Saturated` backpressure, `Unserved` demand, unknown prerequisite) or from
+the coordinator writes nothing. Resubmitting a job this pool already scheduled
+changes nothing. `Config::policy` is the scheduler `Policy`; the pool draws
+only on `policy.validation` and never on `policy.development`, the agent
+development budget.
+
+A reservation follows the job's live lease, not the worker thread: it is held
+from `Admitted` until the job's attempt ends, then released by the coordinator
+phase that attempt left:
+
+| Phase after the attempt | Scheduler | Record |
+| --- | --- | --- |
+| `Verified` / `Integrated` | `finish(Passed)` | `Released(Passed)` |
+| `Failed` (no attempts left) | `finish(Failed)` | `Released(Failed)` |
+| `Queued` (failed with attempts left, expired, crashed) | `finish(Aborted)`: queued again, keeping its wait | `Released(Aborted)` |
+| `Cancelled` | `cancel` | `Released(Cancelled)` |
+
+A job cancelled while it waits leaves the queue at the next step
+(`Released(Cancelled)`). A job whose prerequisite ended without verifying is
+`Blocked`: the pool cancels its coordinator job (by `scheduler`).
+
+Each decision the pool acts on is journaled, one stream per job
+(`scheduler/job/<job hex>`, kinds `scheduler.admitted`, `scheduler.deferred`,
+`scheduler.blocked`, `scheduler.released`, schema 1, big endian, strict):
+the coordinator time, then the reservation and `Rank` for an admission, the
+`Deferral` and `Rank` for a deferral, the prerequisite for a block, the ending
+for a release. A deferral is journaled only when its reason changes, not on
+every pass. `records(journal)` reads them back in journal order: the
+admission log. `Progress::recorded` lists those a step wrote.
 
 ## Settling an attempt
 
@@ -147,9 +190,25 @@ worktrees and real processes, with test workers wrapping `LocalWorker`:
 - a panicking worker fails its attempt and the slot runs the next one;
 - restart: a new pool clears the leftover workspace, waits for the old lease,
   then completes the job;
-- tampered logs refused and not recorded; evidence for other inputs refused.
+- tampered logs refused and not recorded; evidence for other inputs refused;
+- every exit path journals its release (passed, failed for good, aborted then
+  retried, expired, crashed, cancelled running or waiting) and the validation
+  budget is whole afterwards; after expiry the reservation is released while
+  the unresponsive thread still runs;
+- one validation slot runs one job at a time with two idle workers, defers the
+  rest (`Capacity`, journaled once) and never touches development capacity;
+- backpressure (`Saturated`), oversized demands and unknown prerequisites are
+  refused with nothing written, and a submission is accepted once admission
+  makes room;
+- a shared lock keeps two jobs apart (`Locked`);
+- a failed prerequisite blocks and cancels its dependent; a verified one
+  releases its dependent;
+- seeded workloads (SplitMix64): admission order is the scheduler's (priority,
+  then submission order, at a fixed clock), the same seed reproduces it, and
+  another seed reorders it.
 
-`src/report.rs` unit tests cover the report codec round trip and strictness.
+`src/report.rs` and `src/record.rs` unit tests cover the codec round trips and
+strictness.
 
 ## Limits
 
@@ -161,3 +220,9 @@ worktrees and real processes, with test workers wrapping `LocalWorker`:
   pool deletes; `git worktree prune` clears it.
 - The coordinator and evidence store each replay the journal on every call;
   fine for a small pool, not tuned for large ones.
+- After expiry or cancellation a run's reservation is released before its
+  thread stops (at most one runner poll for a cooperative worker), so the
+  budget can be briefly over-committed by work that is being killed.
+- Scheduler state is in memory: a restarted pool starts it afresh from the
+  tasks resubmitted to it, and keeps settled requests for prerequisite lookups
+  with no retention. Demands are stated by the caller; nothing measures them.

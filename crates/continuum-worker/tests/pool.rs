@@ -6,11 +6,14 @@ mod common;
 use common::*;
 use continuum_coordinator::{AttemptEnd, Clock, Coordinator, JobId, Millis, Name, Phase};
 use continuum_journal::{ArtifactId, Journal};
+use continuum_scheduler::{Class, Deferral, Error as SchedulerError};
 use continuum_validation::{Check, EvidenceStore, Inputs};
 use continuum_worker::{
-    Assignment, Capabilities, Config, LocalWorker, Pool, PoolError, Progress, Settled, Task,
-    Worker, WorkerError, WorkerReport,
+    Admission, Assignment, Capabilities, Config, Ending, LocalWorker, Lock, Policy, Pool,
+    PoolError, Priority, Progress, Resources, Scheduled, Settled, Task, Worker, WorkerError,
+    WorkerReport, Workstream, records,
 };
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,9 +24,24 @@ const CAPS: Capabilities = Capabilities {
     max_process: Duration::from_secs(60),
     max_log_bytes: 1 << 20,
 };
+const BUDGET: Resources = Resources {
+    cpu_millis: 64_000,
+    memory_mib: 1 << 20,
+    disk_mib: 1 << 20,
+    slots: 16,
+};
+const POLICY: Policy = Policy {
+    validation: BUDGET,
+    development: BUDGET,
+    aging_step_ms: 60_000,
+    starvation_ms: u64::MAX,
+    workstream_slots: 16,
+    max_waiting: 64,
+};
 const CONFIG: Config = Config {
     max_attempts: 3,
     allowance: Duration::from_secs(30),
+    policy: POLICY,
 };
 /// Test clock start, in ms. Leases only run out when a test moves the clock.
 const T0: u64 = 1_000_000;
@@ -108,6 +126,50 @@ impl Bench {
             .map(|d| d.filter_map(Result::ok).count())
             .unwrap_or(0)
     }
+}
+
+/// One slot in the test workstream.
+fn slot() -> Admission {
+    Admission::slot(Workstream::new("card-1900").expect("workstream"))
+}
+
+/// A config whose validation budget has `slots` worker slots.
+fn slots(slots: u32) -> Config {
+    Config {
+        policy: Policy {
+            validation: Resources { slots, ..BUDGET },
+            ..POLICY
+        },
+        ..CONFIG
+    }
+}
+
+/// The reservation releases journaled for `job`, in order.
+fn endings(journal: &Journal, job: &JobId) -> Vec<Ending> {
+    records(journal)
+        .expect("records")
+        .into_iter()
+        .filter(|r| r.job == *job)
+        .filter_map(|r| match r.scheduled {
+            Scheduled::Released(ending) => Some(ending),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Jobs in the order the scheduler admitted them, from the journal.
+fn admitted(journal: &Journal) -> Vec<JobId> {
+    records(journal)
+        .expect("records")
+        .into_iter()
+        .filter(|r| matches!(r.scheduled, Scheduled::Admitted { .. }))
+        .map(|r| r.job)
+        .collect()
+}
+
+/// Every reservation is back: the pool's validation budget is whole.
+fn released(pool: &Pool) -> bool {
+    pool.scheduler().free(Class::Validation) == pool.scheduler().policy().validation
 }
 
 fn worker_name(text: &str) -> Name {
@@ -265,10 +327,18 @@ fn two_workers_verify_two_jobs_with_exact_evidence_in_disposable_workspaces() {
     let mut pool = bench.pool(&journal, workers, CONFIG);
     let group = bench.group(standard());
     let single = bench.single();
-    let g = pool.submit(&mut journal, group.clone()).expect("submit");
-    let s = pool.submit(&mut journal, single.clone()).expect("submit");
+    let g = pool
+        .submit(&mut journal, group.clone(), slot())
+        .expect("submit");
+    let s = pool
+        .submit(&mut journal, single.clone(), slot())
+        .expect("submit");
     // Resubmitting is the same job.
-    assert_eq!(pool.submit(&mut journal, group.clone()).expect("again"), g);
+    assert_eq!(
+        pool.submit(&mut journal, group.clone(), slot())
+            .expect("again"),
+        g
+    );
 
     let first = pool.step(&mut journal).expect("step");
     let workers: Vec<&str> = first.dispatched.iter().map(|l| l.worker.as_str()).collect();
@@ -298,6 +368,10 @@ fn two_workers_verify_two_jobs_with_exact_evidence_in_disposable_workspaces() {
     }
     assert_eq!(bench.workspaces(), 0, "workspaces are deleted");
     assert_eq!(bench.fx.repo.worktrees(), 1, "candidate worktrees removed");
+    assert_eq!(admitted(&journal), [g, s], "admitted in submission order");
+    assert_eq!(endings(&journal, &g), [Ending::Passed]);
+    assert_eq!(endings(&journal, &s), [Ending::Passed]);
+    assert!(released(&pool));
     assert_eq!(journal.verify().expect("verify").missing, Vec::new());
 
     // The coordinator's state is the journal's: a reload equals it.
@@ -315,12 +389,16 @@ fn failing_checks_are_recorded_and_retried_until_attempts_run_out() {
     };
     let mut pool = bench.pool(&journal, vec![bench.worker("local/0", Mode::Real)], config);
     let task = bench.group(vec![sh("fails", "exit 3")]);
-    let id = pool.submit(&mut journal, task.clone()).expect("submit");
+    let id = pool
+        .submit(&mut journal, task.clone(), slot())
+        .expect("submit");
     drive(&mut pool, &mut journal, finished(id));
     let job = pool.coordinator().job(&id).expect("job");
     assert_eq!(job.phase, Phase::Failed);
     assert_eq!(job.ended, vec![failed("checks-failed"); 2]);
     assert_eq!(recorded(&journal, &task.inputs), 2, "failures are recorded");
+    assert_eq!(endings(&journal, &id), [Ending::Aborted, Ending::Failed]);
+    assert!(released(&pool));
 }
 
 #[test]
@@ -339,13 +417,17 @@ fn a_check_past_its_timeout_is_killed_and_fails_the_attempt() {
     )
     .expect("check");
     let task = bench.group(vec![slow]);
-    let id = pool.submit(&mut journal, task.clone()).expect("submit");
+    let id = pool
+        .submit(&mut journal, task.clone(), slot())
+        .expect("submit");
     let started = Instant::now();
     drive(&mut pool, &mut journal, finished(id));
     assert!(started.elapsed() < Duration::from_secs(20), "bounded");
     let job = pool.coordinator().job(&id).expect("job");
     assert_eq!(job.ended, vec![failed("checks-failed")]);
     assert_eq!(recorded(&journal, &task.inputs), 1);
+    assert_eq!(endings(&journal, &id), [Ending::Failed]);
+    assert!(released(&pool));
 }
 
 #[test]
@@ -365,7 +447,7 @@ fn capabilities_decide_admission_and_assignment() {
 
     // Only the large worker admits a 10 s check, although the small one is first.
     let id = pool
-        .submit(&mut journal, bench.group(vec![long(10)]))
+        .submit(&mut journal, bench.group(vec![long(10)]), slot())
         .expect("submit");
     let progress = pool.step(&mut journal).expect("step");
     let workers: Vec<&str> = progress
@@ -380,7 +462,7 @@ fn capabilities_decide_admission_and_assignment() {
 
     // Nothing admits these: refused and nothing written.
     let jobs = pool.coordinator().jobs().count();
-    let cursor = pool.coordinator().cursor();
+    let head = journal.head();
     let too_long = bench.group(vec![long(61)]);
     let too_many = bench.group((0..9).map(|i| sh(&format!("c{i}"), "true")).collect());
     let mut too_loud = bench.group(standard());
@@ -395,7 +477,7 @@ fn capabilities_decide_admission_and_assignment() {
     worktree.remove().expect("remove");
     for task in [too_long, too_many, too_loud] {
         assert!(matches!(
-            pool.submit(&mut journal, task),
+            pool.submit(&mut journal, task, slot()),
             Err(PoolError::Unserved)
         ));
     }
@@ -405,12 +487,12 @@ fn capabilities_decide_admission_and_assignment() {
     };
     let mut other = bench.pool(&journal, vec![bench.worker("local/0", Mode::Real)], config);
     assert!(matches!(
-        other.submit(&mut journal, bench.single()),
+        other.submit(&mut journal, bench.single(), slot()),
         Err(PoolError::TooLong { .. })
     ));
     pool.step(&mut journal).expect("step");
     assert_eq!(pool.coordinator().jobs().count(), jobs);
-    assert_eq!(pool.coordinator().cursor(), cursor, "nothing written");
+    assert_eq!(journal.head(), head, "nothing written");
 }
 
 /// Lease expiry and duplicate results: an unresponsive worker's attempt
@@ -426,7 +508,9 @@ fn an_expired_attempt_is_requeued_and_its_late_result_discarded() {
     ];
     let mut pool = bench.pool(&journal, workers, CONFIG);
     let task = bench.group(standard());
-    let id = pool.submit(&mut journal, task.clone()).expect("submit");
+    let id = pool
+        .submit(&mut journal, task.clone(), slot())
+        .expect("submit");
     let first = pool.step(&mut journal).expect("step");
     let lease = first.dispatched[0].clone();
     assert_eq!(lease.worker.as_str(), "stuck");
@@ -436,7 +520,16 @@ fn an_expired_attempt_is_requeued_and_its_late_result_discarded() {
     assert_eq!(progress.expired, vec![id]);
     assert_eq!(progress.dispatched[0].worker.as_str(), "local/1");
     assert_eq!(progress.dispatched[0].attempt, 2);
+    assert_eq!(
+        endings(&journal, &id),
+        [Ending::Aborted],
+        "released at expiry"
+    );
     drive(&mut pool, &mut journal, |p| verified(p, &id));
+    assert!(
+        released(&pool),
+        "the reservation follows the lease, not the thread"
+    );
 
     release.store(true, Ordering::SeqCst);
     let late = drive(&mut pool, &mut journal, |p| p.busy() == 0);
@@ -458,7 +551,9 @@ fn cancellation_stops_the_running_check_and_discards_the_result() {
     let mut journal = bench.journal();
     let mut pool = bench.pool(&journal, vec![bench.worker("local/0", Mode::Real)], CONFIG);
     let task = bench.group(vec![sh("long", "sleep 30")]);
-    let id = pool.submit(&mut journal, task.clone()).expect("submit");
+    let id = pool
+        .submit(&mut journal, task.clone(), slot())
+        .expect("submit");
     let lease = pool.step(&mut journal).expect("step").dispatched[0].clone();
     let started = Instant::now();
     pool.cancel(&mut journal, id, worker_name("operator"))
@@ -467,6 +562,8 @@ fn cancellation_stops_the_running_check_and_discards_the_result() {
     assert!(started.elapsed() < Duration::from_secs(20), "run stopped");
     assert_eq!(settled, vec![Settled::Discarded { lease }]);
     assert_eq!(phase(&pool, &id), Phase::Cancelled);
+    assert_eq!(endings(&journal, &id), [Ending::Cancelled]);
+    assert!(released(&pool));
     assert_eq!(recorded(&journal, &task.inputs), 0);
     assert_eq!(bench.workspaces(), 0);
 }
@@ -478,13 +575,15 @@ fn a_crashed_worker_fails_its_attempt_and_its_slot_runs_again() {
     let worker = bench.worker("local/0", Mode::PanicOnce(AtomicBool::new(false)));
     let mut pool = bench.pool(&journal, vec![worker], CONFIG);
     let id = pool
-        .submit(&mut journal, bench.group(standard()))
+        .submit(&mut journal, bench.group(standard()), slot())
         .expect("submit");
     drive(&mut pool, &mut journal, |p| verified(p, &id));
     let job = pool.coordinator().job(&id).expect("job");
     assert_eq!(job.ended, vec![failed("worker-crashed")]);
     assert_eq!(job.attempts, 2);
     assert_eq!(bench.workspaces(), 0, "the crashed attempt's workspace too");
+    assert_eq!(endings(&journal, &id), [Ending::Aborted, Ending::Passed]);
+    assert!(released(&pool));
 }
 
 #[test]
@@ -496,7 +595,9 @@ fn a_restarted_pool_recovers_a_job_left_running() {
         let mut journal = bench.journal();
         let worker = bench.worker("local/0", Mode::Hold(Arc::clone(&release)));
         let mut pool = bench.pool(&journal, vec![worker], CONFIG);
-        let id = pool.submit(&mut journal, task.clone()).expect("submit");
+        let id = pool
+            .submit(&mut journal, task.clone(), slot())
+            .expect("submit");
         let lease = pool.step(&mut journal).expect("step").dispatched[0].clone();
         (id, lease)
         // The pool and journal go away with the attempt still running.
@@ -507,7 +608,10 @@ fn a_restarted_pool_recovers_a_job_left_running() {
     let mut pool = bench.pool(&journal, vec![bench.worker("local/0", Mode::Real)], CONFIG);
     assert_eq!(bench.workspaces(), 0, "leftover workspace cleared");
     assert_eq!(phase(&pool, &id), Phase::Executing(lease.clone()));
-    assert_eq!(pool.submit(&mut journal, task).expect("resubmit"), id);
+    assert_eq!(
+        pool.submit(&mut journal, task, slot()).expect("resubmit"),
+        id
+    );
     let progress = pool.step(&mut journal).expect("step");
     assert!(
         progress.dispatched.is_empty(),
@@ -519,6 +623,12 @@ fn a_restarted_pool_recovers_a_job_left_running() {
     let job = pool.coordinator().job(&id).expect("job");
     assert_eq!(job.ended, vec![AttemptEnd::Expired]);
     assert_eq!(report_of(&journal, &evidence_of(&pool, &id)).attempt, 2);
+    assert_eq!(
+        admitted(&journal),
+        [id, id],
+        "admitted by each pool; the second waited for the old lease"
+    );
+    assert_eq!(endings(&journal, &id), [Ending::Passed]);
     release.store(true, Ordering::SeqCst);
 }
 
@@ -536,12 +646,15 @@ fn tampered_logs_are_refused_and_never_recorded() {
         config,
     );
     let task = bench.group(standard());
-    let id = pool.submit(&mut journal, task.clone()).expect("submit");
+    let id = pool
+        .submit(&mut journal, task.clone(), slot())
+        .expect("submit");
     drive(&mut pool, &mut journal, finished(id));
     let job = pool.coordinator().job(&id).expect("job");
     assert_eq!(job.phase, Phase::Failed);
     assert_eq!(job.ended, vec![failed("evidence-corrupt")]);
     assert_eq!(recorded(&journal, &task.inputs), 0);
+    assert_eq!(endings(&journal, &id), [Ending::Failed]);
 }
 
 #[test]
@@ -558,7 +671,9 @@ fn evidence_for_other_inputs_is_refused() {
     };
     let worker = bench.worker("local/0", Mode::Foreign(Box::new(foreign.clone())));
     let mut pool = bench.pool(&journal, vec![worker], config);
-    let id = pool.submit(&mut journal, task.clone()).expect("submit");
+    let id = pool
+        .submit(&mut journal, task.clone(), slot())
+        .expect("submit");
     drive(&mut pool, &mut journal, finished(id));
     let job = pool.coordinator().job(&id).expect("job");
     assert_eq!(job.ended, vec![failed("evidence-mismatch")]);
@@ -595,4 +710,271 @@ fn pool_settings_are_checked() {
     };
     let zero = make(vec![bench.worker("local/0", Mode::Real)], zero);
     assert!(matches!(zero, Err(PoolError::Config(_))));
+    let mut never = CONFIG;
+    never.policy.max_waiting = 0;
+    let never = make(vec![bench.worker("local/0", Mode::Real)], never);
+    assert!(matches!(
+        never,
+        Err(PoolError::Scheduler(SchedulerError::InvalidPolicy(_)))
+    ));
+}
+
+/// A task with one passing check of its own, so each is a distinct job.
+fn distinct(bench: &Bench, index: usize) -> Task {
+    bench.group(vec![sh(&format!("check-{index}"), "true")])
+}
+
+fn verified_all(ids: &[JobId]) -> impl Fn(&Pool) -> bool + '_ {
+    move |pool| pool.busy() == 0 && ids.iter().all(|id| verified(pool, id))
+}
+
+#[test]
+fn the_validation_budget_bounds_running_jobs_and_development_capacity_is_not_used() {
+    let bench = Bench::new();
+    let mut journal = bench.journal();
+    let workers = vec![
+        bench.worker("local/0", Mode::Real),
+        bench.worker("local/1", Mode::Real),
+    ];
+    // Two idle workers and spare development capacity, but one validation slot.
+    let mut pool = bench.pool(&journal, workers, slots(1));
+    let a = pool
+        .submit(&mut journal, distinct(&bench, 0), slot())
+        .expect("a");
+    let b = pool
+        .submit(&mut journal, distinct(&bench, 1), slot())
+        .expect("b");
+    let c = pool
+        .submit(&mut journal, distinct(&bench, 2), slot())
+        .expect("c");
+
+    let first = pool.step(&mut journal).expect("step");
+    assert_eq!(first.dispatched.len(), 1, "one slot, one run");
+    assert_eq!(first.dispatched[0].job, a);
+    let kinds: Vec<(JobId, bool)> = first
+        .recorded
+        .iter()
+        .map(|r| (r.job, matches!(r.scheduled, Scheduled::Admitted { .. })))
+        .collect();
+    assert_eq!(kinds, [(a, true), (b, false), (c, false)]);
+    assert!(first.recorded[1..].iter().all(|r| matches!(
+        r.scheduled,
+        Scheduled::Deferred {
+            reason: Deferral::Capacity,
+            ..
+        }
+    )));
+    assert_eq!(pool.scheduler().free(Class::Validation).slots, 0);
+    assert_eq!(
+        pool.scheduler().free(Class::Development),
+        BUDGET,
+        "agent-development capacity is never drawn on"
+    );
+    // A repeated deferral is not journaled again.
+    let again = pool.step(&mut journal).expect("step");
+    assert!(
+        again
+            .recorded
+            .iter()
+            .all(|r| !matches!(r.scheduled, Scheduled::Deferred { .. }))
+    );
+
+    // A job cancelled while it waits leaves the queue at the next step.
+    pool.cancel(&mut journal, c, worker_name("operator"))
+        .expect("cancel");
+    drive(&mut pool, &mut journal, verified_all(&[a, b]));
+    assert_eq!(admitted(&journal), [a, b]);
+    assert_eq!(endings(&journal, &c), [Ending::Cancelled]);
+    assert_eq!(phase(&pool, &c), Phase::Cancelled);
+    assert_eq!(records(&journal).expect("records").len(), 7);
+    assert!(released(&pool));
+}
+
+#[test]
+fn backpressure_and_oversized_demands_are_refused_writing_nothing() {
+    let bench = Bench::new();
+    let mut journal = bench.journal();
+    let mut config = slots(1);
+    config.policy.max_waiting = 1;
+    let mut pool = bench.pool(&journal, vec![bench.worker("local/0", Mode::Real)], config);
+    let a = pool
+        .submit(&mut journal, distinct(&bench, 0), slot())
+        .expect("a");
+
+    let head = journal.head();
+    let refused = pool.submit(&mut journal, distinct(&bench, 1), slot());
+    assert!(matches!(
+        refused,
+        Err(PoolError::Scheduler(SchedulerError::Saturated {
+            waiting: 1,
+            limit: 1
+        }))
+    ));
+    let mut huge = slot();
+    huge.demand.slots = 2;
+    assert!(matches!(
+        pool.submit(&mut journal, distinct(&bench, 2), huge),
+        Err(PoolError::Scheduler(SchedulerError::Unserved { .. }))
+    ));
+    let mut orphan = slot();
+    orphan.needs.insert(JobId([9; 32]));
+    assert!(matches!(
+        pool.submit(&mut journal, distinct(&bench, 3), orphan),
+        Err(PoolError::Scheduler(
+            SchedulerError::UnknownPrerequisite { .. }
+        ))
+    ));
+    assert_eq!(journal.head(), head, "nothing written");
+    assert_eq!(pool.coordinator().jobs().count(), 1);
+
+    // Admitting the waiting job makes room: the same submission is accepted.
+    pool.step(&mut journal).expect("step");
+    let b = pool
+        .submit(&mut journal, distinct(&bench, 1), slot())
+        .expect("b");
+    drive(&mut pool, &mut journal, verified_all(&[a, b]));
+    assert_eq!(admitted(&journal), [a, b]);
+}
+
+#[test]
+fn a_shared_lock_keeps_two_jobs_apart() {
+    let bench = Bench::new();
+    let mut journal = bench.journal();
+    let workers = vec![
+        bench.worker("local/0", Mode::Real),
+        bench.worker("local/1", Mode::Real),
+    ];
+    let mut pool = bench.pool(&journal, workers, CONFIG);
+    let mut locked = slot();
+    locked.locks = BTreeSet::from([Lock::new("refs/heads/main").expect("lock")]);
+    let a = pool
+        .submit(&mut journal, distinct(&bench, 0), locked.clone())
+        .expect("a");
+    let b = pool
+        .submit(&mut journal, distinct(&bench, 1), locked)
+        .expect("b");
+    let first = pool.step(&mut journal).expect("step");
+    assert_eq!(first.dispatched.len(), 1);
+    assert!(matches!(
+        &first.recorded[1].scheduled,
+        Scheduled::Deferred { reason: Deferral::Locked { by, .. }, .. } if by.0 == a.0
+    ));
+    drive(&mut pool, &mut journal, verified_all(&[a, b]));
+    assert_eq!(admitted(&journal), [a, b]);
+}
+
+#[test]
+fn a_failed_prerequisite_blocks_and_cancels_its_dependent() {
+    let bench = Bench::new();
+    let mut journal = bench.journal();
+    let config = Config {
+        max_attempts: 1,
+        ..slots(1)
+    };
+    let mut pool = bench.pool(&journal, vec![bench.worker("local/0", Mode::Real)], config);
+    let failing = pool
+        .submit(
+            &mut journal,
+            bench.group(vec![sh("fails", "exit 3")]),
+            slot(),
+        )
+        .expect("failing");
+    let passing = pool
+        .submit(&mut journal, distinct(&bench, 0), slot())
+        .expect("passing");
+    let needs = |job: JobId| Admission {
+        needs: BTreeSet::from([job]),
+        // Urgent, but it still waits for its prerequisite.
+        priority: Priority(200),
+        ..slot()
+    };
+    let blocked = pool
+        .submit(&mut journal, distinct(&bench, 1), needs(failing))
+        .expect("blocked");
+    let unblocked = pool
+        .submit(&mut journal, distinct(&bench, 2), needs(passing))
+        .expect("unblocked");
+    drive(&mut pool, &mut journal, |p| {
+        p.busy() == 0
+            && phase(p, &failing).is_terminal()
+            && phase(p, &blocked).is_terminal()
+            && verified(p, &unblocked)
+    });
+    assert_eq!(phase(&pool, &failing), Phase::Failed);
+    assert_eq!(phase(&pool, &blocked), Phase::Cancelled);
+    assert_eq!(admitted(&journal), [failing, passing, unblocked]);
+    let all = records(&journal).expect("records");
+    assert!(all.iter().any(|r| r.job == blocked
+        && r.scheduled
+            == Scheduled::Blocked {
+                prerequisite: failing
+            }));
+    assert_eq!(endings(&journal, &failing), [Ending::Failed]);
+    assert!(endings(&journal, &blocked).is_empty(), "never reserved");
+    assert!(released(&pool));
+}
+
+/// SplitMix64: a tiny seeded generator for workloads.
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Runs a seeded workload of five jobs on one slot and returns the order the
+/// jobs were admitted in, as submission indices.
+fn seeded_order(seed: u64) -> (Vec<usize>, Vec<u8>) {
+    let bench = Bench::new();
+    let mut journal = bench.journal();
+    let mut pool = bench.pool(
+        &journal,
+        vec![bench.worker("local/0", Mode::Real)],
+        slots(1),
+    );
+    let mut state = seed;
+    let mut priorities = Vec::new();
+    let mut ids = Vec::new();
+    for index in 0..5 {
+        let priority = u8::try_from(splitmix(&mut state) % 4).expect("small");
+        let workstream = format!("ws-{}", splitmix(&mut state) % 2);
+        let admission = Admission {
+            priority: Priority(priority),
+            ..Admission::slot(Workstream::new(&workstream).expect("workstream"))
+        };
+        let id = pool
+            .submit(&mut journal, distinct(&bench, index), admission)
+            .expect("submit");
+        priorities.push(priority);
+        ids.push(id);
+    }
+    drive(&mut pool, &mut journal, verified_all(&ids));
+    let order = admitted(&journal)
+        .iter()
+        .map(|job| ids.iter().position(|id| id == job).expect("known"))
+        .collect();
+    (order, priorities)
+}
+
+/// The clock stands still, so nothing ages: priority, then submission order.
+fn by_priority(priorities: &[u8]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..priorities.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(priorities[i]), i));
+    order
+}
+
+#[test]
+fn admission_order_is_the_schedulers_and_reproducible_from_a_seed() {
+    let (order, priorities) = seeded_order(2);
+    assert_eq!(order, by_priority(&priorities));
+    assert_ne!(order, (0..5).collect::<Vec<_>>(), "the seed reorders");
+    assert_eq!(
+        seeded_order(2),
+        (order.clone(), priorities.clone()),
+        "same seed"
+    );
+    let (other, other_priorities) = seeded_order(6);
+    assert_eq!(other, by_priority(&other_priorities));
+    assert_ne!(other, order, "another seed, another order");
 }
