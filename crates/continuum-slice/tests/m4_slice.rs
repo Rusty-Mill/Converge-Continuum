@@ -1,0 +1,224 @@
+//! The M4 vertical slice (Mill Board #918), asserted. `examples/m4_slice.rs`
+//! prints the same run. See `docs/m4-slice-v1.md`.
+
+mod slice;
+
+use continuum_affected::{Fallback, Selection};
+use continuum_coordinator::Phase as JobPhase;
+use continuum_group::Combination;
+use continuum_planner::{Block, Contention};
+use continuum_promotion::{Disposition, Phase};
+use continuum_worker::{Ending, Scheduled};
+use slice::*;
+
+#[test]
+fn the_vertical_slice_runs_end_to_end() {
+    let run = run();
+
+    // Exact transaction and group provenance.
+    assert_eq!(run.plan.proposals.len(), 2, "one group per transaction");
+    assert!(run.plan.blocked.is_empty());
+    let paths: Vec<_> = run
+        .plan
+        .contention
+        .iter()
+        .filter_map(|c| match c {
+            Contention::Paths { paths, .. } => Some(paths.clone()),
+            Contention::Related { .. } => None,
+        })
+        .collect();
+    assert_eq!(paths.len(), 1, "the overlapping edit is reported");
+    assert_eq!(paths[0][0].as_bytes(), b"tool/src/lib.rs");
+    for v in [&run.feature, &run.rival, &run.rebased] {
+        assert_eq!(
+            v.inputs.group(),
+            Some(&v.group.id()),
+            "inputs bind the group"
+        );
+        assert_eq!(v.provenance.group, v.group.id());
+        let required: Vec<_> = v
+            .group
+            .checks()
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect();
+        assert!(
+            required.iter().all(|c| v.check_names().contains(c)),
+            "every check a transaction requires runs: {required:?}"
+        );
+    }
+    assert_eq!(run.feature.group.combination(), Combination::Compatible);
+    assert_eq!(
+        run.feature.provenance.applied.len(),
+        2,
+        "builder and tester changes"
+    );
+
+    // Affected checks where analysis bounds the change, the full run where not.
+    assert_eq!(scope(&run.feature.affected), "affected: tool");
+    assert!(matches!(
+        run.rival.affected.selection(),
+        Selection::Full(Fallback::Unknown(_, _))
+    ));
+    assert_eq!(run.feature.check_names().len(), 2);
+    assert_eq!(
+        run.rival.check_names().len(),
+        6,
+        "two templates x three members"
+    );
+
+    // Resource admission: one slot, so one job waited, and every reservation
+    // came back.
+    let deferred = run
+        .admissions
+        .iter()
+        .filter(|r| matches!(r.scheduled, Scheduled::Deferred { .. }))
+        .count();
+    assert_eq!(
+        deferred, 1,
+        "the second job waited for the slot, journaled once"
+    );
+    for job in [run.feature_job, run.rival_job] {
+        let released: Vec<_> = run
+            .admissions
+            .iter()
+            .filter(|r| r.job == job)
+            .filter_map(|r| match r.scheduled {
+                Scheduled::Released(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(released, vec![Ending::Passed]);
+    }
+
+    // Evidence reuse: asked again, the passing run is found, not repeated.
+    assert!(run.reused);
+    assert_eq!(run.feature_runs, 1);
+
+    // Independent manual authorization.
+    assert!(
+        run.self_approval.contains("SelfApproval"),
+        "{}",
+        run.self_approval
+    );
+    assert!(
+        run.unapproved.contains("InsufficientApprovals"),
+        "{}",
+        run.unapproved
+    );
+    assert!(run.foreign.contains("NotReady(Mismatch"), "{}", run.foreign);
+
+    // Conditional promotion with read-back; the rival diverges, nothing resent.
+    assert_eq!(run.feature_phase, Phase::Confirmed);
+    assert_eq!(
+        run.rival_phase,
+        Phase::Diverged {
+            observed: Some(run.feature.candidate.clone())
+        }
+    );
+    assert_eq!(run.remote_head, run.feature.candidate);
+    assert_eq!(
+        run.updates_sent, 1,
+        "the rival saw the moved branch before sending"
+    );
+
+    // The stale rival is blocked on the new base; its rebase conflicts in
+    // meaning with the tester's test, fails validation and is not ready.
+    assert!(
+        run.replan
+            .blocked
+            .iter()
+            .any(|b| b.transaction.as_str() == RIVAL_TX
+                && matches!(b.block, Block::StaleBase { .. }))
+    );
+    assert_eq!(scope(&run.rebased.affected), "affected: tool");
+    assert_eq!(run.rebased_phase, JobPhase::Failed);
+    assert!(
+        run.rebased_gate.contains("NotReady"),
+        "{}",
+        run.rebased_gate
+    );
+
+    // Mill Board: runtime state reported as comments, the feature handed off.
+    let feature = &run.feature_card;
+    assert_eq!(feature.column, "v_and_ving");
+    let kinds: Vec<_> = feature
+        .comments
+        .iter()
+        .map(|(_, k, _)| k.as_str())
+        .collect();
+    assert_eq!(kinds, ["note", "note", "handoff"]);
+    assert!(feature.comments[0].2.contains("verified"));
+    assert!(feature.comments[1].2.contains("integrated by promotion:"));
+    let rival = &run.rival_card;
+    assert_eq!(
+        (rival.column.as_str(), rival.claim.as_deref()),
+        ("building", Some(RIVAL))
+    );
+    let kinds: Vec<_> = rival.comments.iter().map(|(_, k, _)| k.as_str()).collect();
+    assert_eq!(kinds, ["note", "blocker", "blocker"]);
+
+    // Telemetry from the first run.
+    assert!(!run.telemetry.observations.is_empty());
+    assert!(run.telemetry.rejected.is_empty());
+
+    // Event replay rebuilds the same state.
+    let r = &run.replay;
+    assert_eq!(r.jobs_live, r.jobs_replayed);
+    assert_eq!(r.admissions_live, r.admissions_replayed);
+    assert_eq!(r.operations_live, r.operations_replayed);
+    assert_eq!(r.rejected, 0);
+    assert!(r.verified);
+}
+
+#[test]
+fn a_lost_reply_is_recovered_from_the_remote_without_resending() {
+    let mut s = Slice::new(2);
+    let (_, build) = s.publish(&[("tool/src/lib.rs", TOOL_EIGHT)]);
+    let (_, test) = s.publish(&[("tool/tests/tool.rs", TOOL_TEST)]);
+    let v = s.define(FEATURE, &[&build, &test], &["test:tool"]);
+    let plan = s.plan(&[(FEATURE, v)]);
+    let feature = s.validation(&plan.proposals[0], BUILDER);
+    let job = s.submit(&feature, "card-feature");
+    s.settle(&[job]);
+    let evidence = s
+        .evidence()
+        .reusable(&s.journal, &feature.inputs)
+        .expect("store")
+        .expect("passing evidence");
+    let target = s.target(&feature);
+    let grant = s.issue(&target, BUILDER);
+    s.approve(REVIEWER, &grant, &evidence).expect("approve");
+    let (op, permit) = s
+        .prepare(BUILDER, target, grant, &feature, Some(&evidence))
+        .expect("prepare");
+
+    // The update lands; the reply is lost.
+    let mut lossy = s.wire(true);
+    let phase = s
+        .promote(BUILDER, &permit, &mut lossy, &op)
+        .expect("promote");
+    assert!(matches!(phase, Phase::OutcomeUnknown { .. }), "{phase:?}");
+    assert_eq!(lossy.sent, 1);
+
+    // Restart, then recover from the remote alone.
+    s.restart();
+    let mut wire = s.wire(false);
+    let mut objects = continuum_git::GitCli::open(&s.repo.dir()).expect("open");
+    let recovered = s
+        .promotions
+        .recover(&mut s.journal, &mut wire, &mut objects)
+        .expect("recover");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(
+        recovered[0].disposition,
+        Disposition::Settled(Phase::Confirmed)
+    );
+    assert_eq!(wire.sent, 0, "recovery reads, never resends");
+    assert_eq!(s.remote_main(), feature.candidate);
+    s.integrated(&job, &op);
+    assert!(matches!(
+        s.coordinator().job(&job).expect("job").phase,
+        JobPhase::Integrated { .. }
+    ));
+}

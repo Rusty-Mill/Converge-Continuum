@@ -1,0 +1,36 @@
+[package]
+name = "continuum-slice"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The M4 vertical slice (Mill Board #918) composes the existing crates in
+# tests and an example only; the library holds no code.
+[dependencies]
+
+[dev-dependencies]
+continuum-affected = { path = "../continuum-affected" }
+continuum-api = { path = "../continuum-api" }
+continuum-application = { path = "../continuum-application" }
+continuum-authority = { path = "../continuum-authority" }
+continuum-board = { path = "../continuum-board" }
+continuum-closure = { path = "../continuum-closure" }
+continuum-coordinator = { path = "../continuum-coordinator" }
+continuum-deps = { path = "../continuum-deps" }
+continuum-git = { path = "../continuum-git" }
+continuum-group = { path = "../continuum-group" }
+continuum-journal = { path = "../continuum-journal" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-planner = { path = "../continuum-planner" }
+continuum-ports = { path = "../continuum-ports" }
+continuum-promotion = { path = "../continuum-promotion" }
+continuum-store = { path = "../continuum-store" }
+continuum-telemetry = { path = "../continuum-telemetry" }
+continuum-transaction = { path = "../continuum-transaction" }
+continuum-validation = { path = "../continuum-validation" }
+continuum-worker = { path = "../continuum-worker" }
+continuum-worktree = { path = "../continuum-worktree" }
+# The fixture Mill Board (shared from continuum-board's tests) is a real MCP
+# server; same pinned rusty_mill rev as continuum-board.
+rusty_mcp_client_native = { git = "https://github.com/Rusty-Mill/rusty_mill", rev = "86f509b8bb6c1030661521a1a8c5e81fbff58ef8" }
+rusty_mcp_server = { git = "https://github.com/Rusty-Mill/rusty_mill", rev = "86f509b8bb6c1030661521a1a8c5e81fbff58ef8" }
