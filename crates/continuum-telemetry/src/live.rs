@@ -172,7 +172,6 @@ struct Attempt {
 struct JobFlow {
     spec: JobSpec,
     stream: String,
-    submitted: Mark,
     /// The latest accepted event that changed the job's phase: outcome provenance.
     phase_mark: Mark,
     /// When the job last became claimable: submission or a requeueing end.
@@ -218,7 +217,6 @@ impl Flow {
                 JobFlow {
                     spec: spec.clone(),
                     stream: e.stream.as_str().to_owned(),
-                    submitted: mark,
                     phase_mark: mark,
                     ready: Some(mark),
                     attempts: Vec::new(),
