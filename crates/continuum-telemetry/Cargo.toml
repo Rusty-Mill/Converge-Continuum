@@ -1,0 +1,13 @@
+[package]
+name = "continuum-telemetry"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-coordinator = { path = "../continuum-coordinator" }
+continuum-history = { path = "../continuum-history" }
+continuum-journal = { path = "../continuum-journal" }
+# Observation lines and the config digest; both already locked by sibling crates.
+serde_json = "1.0.149"
+sha2 = "0.10.9"
