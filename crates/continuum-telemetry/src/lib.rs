@@ -1,0 +1,73 @@
+//! Development-intelligence telemetry for Converge Continuum. See `docs/telemetry-v1.md`.
+//!
+//! Read-only projections turn the authoritative journal ([`live`]) and pinned
+//! #991 history datasets ([`history`]) into typed [`model::Observation`]s, each
+//! with its source events or record, clock, revision and explicit missingness.
+//! A [`model::Snapshot`] is bounded and records the analyzer and configuration
+//! that produced it. [`findings`] derives advisory, evidence-citing bottleneck
+//! findings that keep observations apart from hypotheses. Nothing here writes
+//! to the journal, reads artifacts or logs, or changes any policy.
+#![forbid(unsafe_code)]
+
+pub mod findings;
+pub mod history;
+pub mod live;
+pub mod model;
+pub mod report;
+
+use continuum_coordinator::CoordinatorError;
+use continuum_journal::JournalError;
+use std::{fmt, io, path::PathBuf};
+
+/// Telemetry failure. Nothing is ever written, so no failure leaves partial state.
+#[derive(Debug)]
+pub enum TelemetryError {
+    Journal(JournalError),
+    /// The coordinator could not re-check the journal's events.
+    Coordinator(CoordinatorError),
+    History(continuum_history::dataset::Error),
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+}
+
+impl From<JournalError> for TelemetryError {
+    fn from(e: JournalError) -> Self {
+        Self::Journal(e)
+    }
+}
+
+impl From<CoordinatorError> for TelemetryError {
+    fn from(e: CoordinatorError) -> Self {
+        Self::Coordinator(e)
+    }
+}
+
+impl From<continuum_history::dataset::Error> for TelemetryError {
+    fn from(e: continuum_history::dataset::Error) -> Self {
+        Self::History(e)
+    }
+}
+
+impl fmt::Display for TelemetryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Journal(e) => write!(f, "telemetry: {e}"),
+            Self::Coordinator(e) => write!(f, "telemetry: {e}"),
+            Self::History(e) => write!(f, "telemetry: {e}"),
+            Self::Io { path, source } => write!(f, "telemetry: {}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for TelemetryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Journal(e) => Some(e),
+            Self::Coordinator(e) => Some(e),
+            Self::History(e) => Some(e),
+            Self::Io { source, .. } => Some(source),
+        }
+    }
+}

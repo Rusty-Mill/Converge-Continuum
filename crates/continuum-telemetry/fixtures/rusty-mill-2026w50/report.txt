@@ -1,0 +1,47 @@
+continuum-telemetry/v1 by continuum-telemetry 0.1.0
+basis history rusty-mill-2026w50 manifest sha256 f9257e7f528a6023279dc4b0d8b5211bae75f6322387ea66245639e62ad6f166
+config sha256 c8101eb5a619f02ca164eca7bb45f5aeaf4883921006b3cb96c32b9e90a7eb76 Config { max_observations: 100000, max_support: 10, min_n: 5, wait_over_work: 2, tail_ratio: 4, share_pct: 20, missing_pct: 10, fairness_ratio: 2 }
+observations 4636 (dropped 0); rejected events 0
+coverage:
+  pull requests, merge queue and CI runs: observed
+  causes of head rewrites and queue ejections: not recorded: the timeline does not say why
+  earlier attempts of re-run CI runs: not recorded: only the latest attempt's timing is captured
+  resource use and cost: not recorded: no job-level runner, CPU, memory or billing data
+  model and agent cost: not recorded: the source has no agent data
+  correctness after merge: not recorded: no post-merge regression signal
+
+metric                             role         unit  n    n/a  missing                p50       p90       min       max
+history.pr_elapsed                 integration  time  208  0    0                      2h47m39s  1d03h32m  29m13s    6d06h34m
+history.review_ready_to_merge      integration  time  208  0    0                      2h44m34s  1d02h16m  29m13s    6d06h34m
+history.integration_latency        integration  time  208  0    0                      9m58s     1h38m07s  4m22s     6d05h28m
+history.final_queue_wait           wait         time  208  0    0                      9m45s     1h01m04s  4m16s     2h26m28s
+history.out_of_queue               wait         time  208  0    0                      0ms       11m18s    0ms       6d04h53m
+history.queue_entries              volume       count 208  0    0                      1         2         1         7
+history.queue_ejections            churn        count 208  0    0                      0         1         0         6
+history.head_rewrites              churn        count 208  0    0                      0         0         0         1
+history.commits_after_review       rework       count 208  0    0                      0         5         0         12
+history.pr_ci_runs                 volume       count 205  0    before_run_window=3    3         7         0         12
+history.queue_anchor_runs          volume       count 205  0    before_run_window=3    1         2         1         3
+history.failed_queue_anchor_runs   rework       count 205  0    before_run_window=3    0         0         0         2
+history.pr_ci_reruns               rework       count 205  0    before_run_window=3    0         0         0         1
+history.ci_queue                   wait         time  966  0    0                      0ms       0ms       0ms       2d01h01m
+history.ci_execution               work         time  957  0    later_attempt=9        9m05s     26m45s    0ms       2h01m53s
+
+findings:
+  [observed] long_tail: history.pr_elapsed: p90 1d03h32m is at least 4x p50 2h47m39s; the slowest values dominate
+    evidence #0 #13 #26 #39 #52 #65 #78 #91 #117 #130 (+11 more)
+  [observed] long_tail: history.review_ready_to_merge: p90 1d02h16m is at least 4x p50 2h44m34s; the slowest values dominate
+    evidence #1 #14 #27 #40 #53 #79 #92 #105 #118 #794 (+11 more)
+  [observed] long_tail: history.integration_latency: p90 1h38m07s is at least 4x p50 9m58s; the slowest values dominate
+    evidence #2 #15 #28 #41 #392 #418 #431 #444 #509 #522 (+11 more)
+  [observed] long_tail: history.final_queue_wait: p90 1h01m04s is at least 4x p50 9m45s; the slowest values dominate
+    evidence #354 #393 #432 #510 #536 #575 #588 #627 #640 #653 (+11 more)
+  [observed] repeat_share: history.queue_ejections: 67 of 208 subjects (32%) had at least one
+    evidence #6 #19 #32 #45 #71 #123 #136 #162 #175 #214 (+57 more)
+  [hypothesis] churn_cause: history.queue_ejections: the source does not record why; mainline movement, rework and failure are all possible and need a cause-recording experiment
+    evidence #6 #19 #32 #45 #71 #123 #136 #162 #175 #214 (+57 more)
+  [observed] repeat_share: history.commits_after_review: 104 of 208 subjects (50%) had at least one
+    evidence #86 #99 #112 #125 #138 #151 #164 #177 #190 #216 (+94 more)
+
+Advisory only: findings cite observations and change no policy. A hypothesis needs a controlled
+experiment before it informs a decision. Compare snapshots only under equivalent policy and inputs.
