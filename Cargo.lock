@@ -348,6 +348,35 @@ name = "continuum-scheduler"
 version = "0.1.0"
 
 [[package]]
+name = "continuum-slice"
+version = "0.1.0"
+dependencies = [
+ "continuum-affected",
+ "continuum-api",
+ "continuum-application",
+ "continuum-authority",
+ "continuum-board",
+ "continuum-closure",
+ "continuum-coordinator",
+ "continuum-deps",
+ "continuum-git",
+ "continuum-group",
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-planner",
+ "continuum-ports",
+ "continuum-promotion",
+ "continuum-store",
+ "continuum-telemetry",
+ "continuum-transaction",
+ "continuum-validation",
+ "continuum-worker",
+ "continuum-worktree",
+ "rusty_mcp_client_native",
+ "rusty_mcp_server",
+]
+
+[[package]]
 name = "continuum-store"
 version = "0.1.0"
 dependencies = [
