@@ -1,0 +1,13 @@
+[package]
+name = "continuum-experiment"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Offline policy trials: the #920 scheduler driven over #919 workloads and the
+# #991/#992 cohort. No new third-party dependency.
+[dependencies]
+continuum-bench = { path = "../continuum-bench" }
+continuum-history = { path = "../continuum-history" }
+continuum-replay = { path = "../continuum-replay" }
+continuum-scheduler = { path = "../continuum-scheduler" }
