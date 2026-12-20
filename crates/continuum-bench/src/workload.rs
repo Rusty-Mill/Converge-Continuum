@@ -94,7 +94,7 @@ impl Empirical {
             .runs
             .iter()
             .filter(|r| r.trigger == Trigger::MergeGroup)
-            .flat_map(|r| metrics::run(r))
+            .flat_map(metrics::run)
             .filter_map(|(m, v)| match (m, v) {
                 (Metric::CiExecution, Measure::Value(s)) => Some(s),
                 _ => None,
