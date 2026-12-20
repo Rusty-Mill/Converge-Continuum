@@ -92,7 +92,10 @@ is never an identical request to reuse or follow; reuse stays with the
 evidence store). The scheduler is tried on a copy first, so a refusal from it
 (`Saturated` backpressure, `Unserved` demand, unknown prerequisite) or from
 the coordinator writes nothing. Resubmitting a job this pool already scheduled
-changes nothing. `Config::policy` is the scheduler `Policy`; the pool draws
+changes nothing. Resubmitting a job that already ended (after a restart) uses
+`Scheduler::restore` with its outcome: verified or integrated passes, failed
+fails, cancelled cancels. So its dependents are satisfied or blocked by it,
+and it never runs again. `Config::policy` is the scheduler `Policy`; the pool draws
 only on `policy.validation` and never on `policy.development`, the agent
 development budget.
 

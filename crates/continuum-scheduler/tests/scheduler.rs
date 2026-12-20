@@ -491,3 +491,56 @@ fn starving_request_is_not_starved_by_alternating_lock_and_capacity_blockers() {
     s.finish(&id(0), Finished::Passed).expect("finish");
     assert_eq!(admitted(&s.decide(10_001)), vec![id(100)]);
 }
+
+#[test]
+fn restored_outcomes_satisfy_or_block_dependents_without_waiting() {
+    let mut s = Scheduler::new(Policy {
+        max_waiting: 2,
+        ..policy()
+    })
+    .expect("policy");
+    let mut passed = req(0, "ws");
+    passed.evidence = Some(key(0));
+    s.restore(
+        passed,
+        Settled::Shared {
+            leader: id(9),
+            passed: true,
+        },
+        0,
+    )
+    .expect("restore");
+    s.restore(req(1, "ws"), Settled::Failed, 0)
+        .expect("restore");
+    assert_eq!(s.status(&id(0)), Some(Status::Settled(Settled::Passed)));
+    assert_eq!(s.waiting(), 0, "restored requests never wait");
+    assert_eq!(s.free(Class::Validation), policy().validation);
+    assert_eq!(
+        s.restore(req(1, "ws"), Settled::Passed, 0),
+        Err(Error::Duplicate(id(1)))
+    );
+
+    let mut after_pass = req(2, "ws");
+    after_pass.needs.insert(id(0));
+    let mut after_fail = req(3, "ws");
+    after_fail.needs.insert(id(1));
+    let mut same_key = req(4, "other");
+    same_key.evidence = Some(key(0));
+    s.submit(after_pass, 0).expect("submit");
+    s.submit(after_fail, 0).expect("submit");
+    assert!(matches!(
+        s.submit(same_key.clone(), 0),
+        Err(Error::Saturated { .. })
+    ));
+    let decisions = s.decide(0);
+    assert_eq!(admitted(&decisions), vec![id(2)]);
+    assert!(decisions.contains(&Decision::Blocked {
+        id: id(3),
+        prerequisite: id(1)
+    }));
+    s.submit(same_key, 0).expect("room again");
+    assert!(s.decide(0).contains(&Decision::Reused {
+        id: id(4),
+        from: id(0)
+    }));
+}
