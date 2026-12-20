@@ -457,3 +457,37 @@ fn starving_request_keeps_its_lock_and_capacity_against_smaller_contenders() {
     s.finish(&id(1), Finished::Passed).expect("pass");
     assert!(admitted(&s.decide(10_002)).contains(&id(10)));
 }
+
+/// Codex P1 on 72175ca: with a development job holding the lock, smaller
+/// validations and fresh development jobs must not keep replenishing the
+/// blockers of a starving validation that needs both the lock and capacity.
+#[test]
+fn starving_request_is_not_starved_by_alternating_lock_and_capacity_blockers() {
+    let mut s = Scheduler::new(Policy {
+        validation: res(2000, 4096, 2),
+        ..policy()
+    })
+    .expect("policy");
+    let dev = |n: u32| {
+        let mut r = req(n, &format!("dev-{n}"));
+        r.class = Class::Development;
+        r.locks.insert(lock("L"));
+        r
+    };
+    s.submit(dev(0), 0).expect("submit");
+    s.decide(0);
+    let mut big = req(100, "big");
+    big.demand = res(2000, 4096, 2);
+    big.locks.insert(lock("L"));
+    s.submit(big, 0).expect("submit");
+
+    // While dev-0 holds L, neither a small validation nor a new development
+    // job with L may start.
+    s.submit(req(1_000, "small"), 10_000).expect("submit");
+    s.submit(dev(1), 10_000).expect("submit");
+    let decisions = s.decide(10_000);
+    assert!(admitted(&decisions).is_empty(), "{decisions:?}");
+    // Once L frees, the starving validation gets both lock and capacity.
+    s.finish(&id(0), Finished::Passed).expect("finish");
+    assert_eq!(admitted(&s.decide(10_001)), vec![id(100)]);
+}
