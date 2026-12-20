@@ -1,0 +1,11 @@
+[package]
+name = "continuum-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-history = { path = "../continuum-history" }
+continuum-replay = { path = "../continuum-replay" }
+# Workload files are JSON lines, like the history and replay records they draw on.
+serde_json = "1.0.149"
