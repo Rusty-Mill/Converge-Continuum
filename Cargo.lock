@@ -83,6 +83,18 @@ dependencies = [
 [[package]]
 name = "continuum-baseline"
 version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "continuum-bench"
+version = "0.1.0"
+dependencies = [
+ "continuum-history",
+ "continuum-replay",
+ "serde_json",
+]
 
 [[package]]
 name = "continuum-board"

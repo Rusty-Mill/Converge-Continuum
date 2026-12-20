@@ -1,0 +1,39 @@
+frozen baseline (continuum-bench/v1)
+M0 cohort (#889/#891), reused unchanged: 20 merged PRs up to 2026-11-08T19:21:24Z
+  manifest sha256 584168c07bf359fea1824b970c6cff503d951b96f0fac0d23f8948783951de04
+  archive sha256 06461904e574b10632fc0327a220fd25f57acf3413600dcc4db5d5bb91906606 (kept where #889 accepted it)
+  reproduced samples (samples.tsv sha256 df167ee344189a7945b1e088d5231b4e5e6e4982af1a3ee3615a3c6a750b020d):
+    pr 1566 70013fd26cb1214d5543379f20d79c6d239df972..d7c843e52a4f1206d7c1595d224a2af78165c7fb paths=3 binary_paths=0 lines_added=345 lines_deleted=8
+      raw sha256 611e5db1e3bb37ff2467e1b60dd1f418ddf8f3d358920238abc0d9ff509e75d7 stdout sha256 df2f522cf10e24b516a808754188444d042dfcbab7e2fc6a9121dde8d1fb6a76
+    pr 1551 53b2f5286913f6db68dc93faea3c1d0938a2c0f9..1a80e13738895d078724862546dc2558f630551d paths=17 binary_paths=4 lines_added=1901 lines_deleted=758
+      raw sha256 0363609023cc530570a580f946fdff4b0be737c6aa26a97661a0321edea1f0dd stdout sha256 c396978fd63151a5cbb3c8fa988e3af29931085683bed833b3d8fd049335c637
+enrichment (#991) rusty-mill-2026w50: 208 PRs, 966 runs; manifest sha256 f9257e7f528a6023279dc4b0d8b5211bae75f6322387ea66245639e62ad6f166
+replay (#992): 211 changes, 1007 trials; manifest sha256 0f39f952332af53602e35860a2d3874241ef19f2a4366d28d1787c28b4e0fd6c
+series frozen-baseline rusty-mill-2026w50
+  cohort history:rusty-mill-2026w50 sha256 f9257e7f528a6023279dc4b0d8b5211bae75f6322387ea66245639e62ad6f166
+  workload none (historical cohort)
+  policy.batching = not recorded by source
+  policy.integration = github merge queue (merge_group runs observed)
+  policy.required_checks = not recorded by source
+  environment.ci_runners = GitHub-hosted; type and load not recorded
+  environment.replay_git = git version 2.43.0
+  environment.repository = Rusty-Mill/rusty_mill base main
+  command continuum-history capture Rusty-Mill/rusty_mill main <window> <cutoff> 3 rusty-mill-2026w50
+  command continuum-replay run <history> <clone> <out> 6 2
+  metric                          unit  n     n/a  missing                    p50     p90     min     max  provenance
+  ci_execution                    s     957   0    later_attempt=9            545    1605       0    7313  observed
+  ci_queue                        s     966   0    0                            0       0       0  176465  observed
+  commits_after_review            count 208   0    0                            0       5       0      12  observed
+  failed_queue_anchor_runs        count 205   0    before_run_window=3          0       0       0       2  observed
+  final_queue_wait                s     208   0    0                          585    3664     256    8788  observed
+  head_rewrites                   count 208   0    0                            0       0       0       1  observed
+  integration_latency             s     208   0    0                          598    5887     262  538093  observed
+  out_of_queue                    s     208   0    0                            0     678       0  535991  observed
+  pr_ci_reruns                    count 205   0    before_run_window=3          0       0       0       1  observed
+  pr_ci_runs                      count 205   0    before_run_window=3          3       7       0      12  observed
+  pr_elapsed                      s     208   0    0                        10059   99124    1753  542074  observed
+  queue_anchor_runs               count 205   0    before_run_window=3          1       2       1       3  observed
+  queue_ejections                 count 208   0    0                            0       1       0       6  observed
+  queue_entries                   count 208   0    0                            1       2       1       7  observed
+  resolution_paths_last_premerge  count 208   0    0                            0       2       0       5  estimated (continuum-replay exact-path, last pre-merge revision)
+  review_ready_to_merge           s     208   0    0                         9874   94616    1753  542074  observed
