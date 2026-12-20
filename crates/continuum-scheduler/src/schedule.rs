@@ -481,6 +481,9 @@ struct Pass {
     free: BTreeMap<Class, Resources>,
     /// Capacity held back for a starving request, per class (at most one).
     held: BTreeMap<Class, (RequestId, Resources)>,
+    /// Locks held back for a starving request, so lower-ranked requests
+    /// cannot take them while it waits for capacity.
+    held_locks: BTreeMap<Lock, RequestId>,
     slots: BTreeMap<(Class, Workstream), u32>,
     locks: BTreeMap<Lock, RequestId>,
     /// Evidence keys being produced, by the request producing them.
@@ -519,6 +522,7 @@ impl Pass {
             workstream_slots: scheduler.policy.workstream_slots,
             free,
             held: BTreeMap::new(),
+            held_locks: BTreeMap::new(),
             slots,
             locks,
             producing,
@@ -540,7 +544,13 @@ impl Pass {
             .iter()
             .find_map(|l| self.locks.get(l).map(|by| (l.clone(), *by)))
         {
+            // A starving request waits for the lock with its capacity held, so
+            // it fits when the lock frees.
+            self.hold(request, rank);
             return deferred(Deferral::Locked { lock, by });
+        }
+        if let Some(holder) = request.locks.iter().find_map(|l| self.held_locks.get(l)) {
+            return deferred(Deferral::HeldFor(*holder));
         }
         let key = (request.class, request.workstream.clone());
         let held = self.slots.get(&key).copied().unwrap_or(0);
@@ -581,11 +591,23 @@ impl Pass {
         }
         match holding {
             Some((holder, _)) if request.demand.fits(&free) => deferred(Deferral::HeldFor(holder)),
-            None if rank.starving => {
-                self.held.insert(request.class, (id, request.demand));
+            _ => {
+                self.hold(request, rank);
                 deferred(Deferral::Capacity)
             }
-            _ => deferred(Deferral::Capacity),
+        }
+    }
+
+    /// Holds a starving request's demand and locks back from lower-ranked
+    /// requests in this pass: at most one hold per class.
+    fn hold(&mut self, request: &Request, rank: Rank) {
+        if !rank.starving || self.held.contains_key(&request.class) {
+            return;
+        }
+        self.held
+            .insert(request.class, (request.id, request.demand));
+        for lock in &request.locks {
+            self.held_locks.entry(lock.clone()).or_insert(request.id);
         }
     }
 }

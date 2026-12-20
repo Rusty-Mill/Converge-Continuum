@@ -408,3 +408,52 @@ fn same_calls_give_same_decisions() {
     };
     assert_eq!(run(), run());
 }
+
+#[test]
+fn starving_request_keeps_its_lock_and_capacity_against_smaller_contenders() {
+    let mut s = scheduler();
+    // Two running jobs hold half the slots; one of them holds the lock.
+    let mut holder = req(0, "a");
+    holder.locks.insert(lock("branch:main"));
+    s.submit(holder, 0).expect("submit");
+    s.submit(req(1, "b"), 0).expect("submit");
+    s.decide(0);
+    let mut big = req(10, "big");
+    // Short only on CPU once the lock frees, so slots stay available.
+    big.demand = res(4000, 1024, 2);
+    big.locks.insert(lock("branch:main"));
+    s.submit(big, 0).expect("submit");
+
+    // While the lock is taken, the starving request holds capacity: a small
+    // request that would fit only by eating into it waits.
+    s.submit(req(11, "c"), 10_000).expect("submit");
+    let decisions = s.decide(10_000);
+    assert!(decisions.iter().any(|d| matches!(
+        d,
+        Decision::Deferred { id: i, reason: Deferral::Locked { .. }, .. } if *i == id(10)
+    )));
+    assert!(decisions.iter().any(|d| matches!(
+        d,
+        Decision::Deferred { id: i, reason: Deferral::HeldFor(h), .. } if *i == id(11) && *h == id(10)
+    )));
+
+    // The lock frees but capacity is still short: a small same-lock request
+    // that fits must not take the lock from it.
+    s.finish(&id(0), Finished::Passed).expect("pass");
+    let mut small = req(12, "d");
+    small.priority = Priority(200);
+    small.demand = res(0, 0, 1);
+    small.locks.insert(lock("branch:main"));
+    s.submit(small, 10_001).expect("submit");
+    let mut filler = req(13, "e");
+    filler.demand = res(0, 0, 1);
+    s.submit(filler, 10_001).expect("submit");
+    s.submit(req(14, "f"), 10_001).expect("submit");
+    let decisions = s.decide(10_001);
+    assert!(decisions.iter().any(|d| matches!(
+        d,
+        Decision::Deferred { id: i, reason: Deferral::HeldFor(h), .. } if *i == id(12) && *h == id(10)
+    )));
+    s.finish(&id(1), Finished::Passed).expect("pass");
+    assert!(admitted(&s.decide(10_002)).contains(&id(10)));
+}

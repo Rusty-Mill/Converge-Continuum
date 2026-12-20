@@ -68,7 +68,8 @@ through them. Admission is not permission.
    in order. Each, in turn:
    - follows (`Coalesced { leader }`) a running or just-admitted request with
      the identical key;
-   - is `Deferred { Locked { lock, by } }` if a running request holds a lock;
+   - is `Deferred { Locked { lock, by } }` if a running request holds a lock,
+     or `Deferred { HeldFor(starving) }` if a starving request holds it back;
    - is `Deferred { WorkstreamShare }` if its workstream already holds some
      slots of the class, another workstream has ready work in the class, and
      taking it would exceed `workstream_slots`;
@@ -94,9 +95,11 @@ is the recorded rationale; the caller journals the decisions it acts on.
 
 - **Aging.** Each `aging_step_ms` waited adds one priority step, so low
   priority work overtakes newer urgent work eventually.
-- **Starvation hold.** The highest-ranked starving request that does not fit
-  holds its demand back from lower-ranked requests in its class (at most one
-  hold per class per pass). Capacity drains as running work finishes, and it
+- **Starvation hold.** The highest-ranked starving request that cannot start,
+  whether short of capacity or waiting on a running request's lock, holds its
+  demand and its locks back from lower-ranked requests (at most one hold per
+  class per pass). So a smaller request cannot take the lock or the capacity
+  it is waiting for. Capacity drains as running work finishes, and it
   is admitted once it fits. A large low-priority request is therefore not
   starved by a stream of small urgent ones.
 - **Workstream share.** While another workstream has ready work, one
