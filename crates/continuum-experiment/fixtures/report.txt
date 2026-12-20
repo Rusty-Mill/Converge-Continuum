@@ -1,0 +1,268 @@
+policy experiment (continuum-experiment/v1), Mill Board #922
+baseline policy: continuum-scheduler v1, 2 validation slots, aging step 600000 ms, starvation 7200000 ms, exclusive lock per footprint key
+arms:
+  baseline         priority equal (0); overlap exclusive lock per footprint key
+  cost-oracle      priority 3 - quartile of exact gate cost among observed gate costs; overlap exclusive lock per footprint key
+  footprint-first  priority 3 - quartile of footprint among observed footprints; overlap exclusive lock per footprint key
+  speculative      priority equal (0); overlap none; abort and requeue stale runs
+history cut points: gate cost s [461, 534, 696], footprint paths [3, 5, 9]
+synthetic workloads: #919 matched pairs, 48 changes, 2 shared paths
+  design seeds [92101, 92102] (reported, no verdict)
+  holdout seed 92201 workload sha256 914b4ce9dd40a2efd24948d9de0890b9915a8549f283d1b2f12f201b1b9b4212
+  holdout seed 92202 workload sha256 d8d4c77951c0c8651ae97d0eb427cd7c49d0bce00ca2d2baeaace2ca5b023216
+  holdout seed 92203 workload sha256 c8f5e3ce83742787923fbb527ccffbfc4aa18cf6587a9c8095ba2fa079bbcd90
+  holdout seed 92204 workload sha256 8e662cb172711baf83a76f6eb8f39eaa96aaf81ffe96fd6851aae52df5963206
+  holdout seed 92205 workload sha256 18405889df7788306cee9cb4005c41f3cbde26c8fdcc05460ba8a306b1ac5f1d
+  holdout seed 92206 workload sha256 19a534f65e8386a28a88235b8ef5d312c1f4c688f98a8c993c50b9534fa3cd78
+  holdout seed 92207 workload sha256 60f1a6fecc0ed0874f0d7270cb8f4492cce16e8a975495b6bf52713cfdfde3b5
+  holdout seed 92208 workload sha256 2934cbf58820d4b66c9f58d25bb742b992eb2fd7eafa4cb1d2ff3e1d2d957f7b
+historical workload: 208 merged PRs as jobs, 18 overlapping pairs from the replay; excluded {}
+arrival compressions [1, 4]
+guardrails (each paired workload, treatment vs baseline): correctness = no violation; p90 latency <= 110% + 60 s; max wait <= 125% + 60 s; waste <= 5% of passing run time
+rollback: any trip disables the treatment in that condition and overall; win = p50 latency >= 1% lower; candidate = no trip and wins on >= 75% of workloads
+
+== disjoint x1 (holdout)
+  arm                p50 s   p90 s  maxwait   waste   wins trips  verdict
+  baseline             579    1948     2452    0.0%      -     -  reference
+  cost-oracle          575    1832     1953    0.0%    4/8     0  no effect (keep baseline)
+  footprint-first      575    1848     2113    0.0%    2/8     1  disabled (rollback)
+  speculative          579    1948     2452    0.0%    0/8     0  no effect (keep baseline)
+  trip footprint-first seed 92201: max wait baseline 736 trial 1038
+
+== disjoint x4 (holdout)
+  arm                p50 s   p90 s  maxwait   waste   wins trips  verdict
+  baseline            1115    3533     5321    0.0%      -     -  reference
+  cost-oracle          981    3675     5321    0.0%    6/8     0  candidate (needs a live-trial permission)
+  footprint-first     1075    3443     5321    0.0%    4/8     1  disabled (rollback)
+  speculative         1115    3533     5321    0.0%    0/8     0  no effect (keep baseline)
+  trip footprint-first seed 92202: p90 latency baseline 2314 trial 2680
+
+== overlapping x1 (holdout)
+  arm                p50 s   p90 s  maxwait   waste   wins trips  verdict
+  baseline            1263    4121     6568    0.0%      -     -  reference
+  cost-oracle         1080    3774     6568    0.0%    5/8     0  no effect (keep baseline)
+  footprint-first     1242    4030     6656    0.0%    3/8     2  disabled (rollback)
+  speculative          784    3280    24207   56.1%    8/8    16  disabled (rollback)
+  trip footprint-first seed 92201: p90 latency baseline 2869 trial 3234
+  trip footprint-first seed 92201: max wait baseline 2803 trial 3691
+  trip speculative seed 92201: p90 latency baseline 2869 trial 3280
+  trip speculative seed 92201: waste baseline limit 5% trial 33.7%
+  trip speculative seed 92202: p90 latency baseline 3833 trial 4393
+  trip speculative seed 92202: max wait baseline 3819 trial 6379
+  trip speculative seed 92202: waste baseline limit 5% trial 57.7%
+  trip speculative seed 92203: max wait baseline 6568 trial 10218
+  trip speculative seed 92203: waste baseline limit 5% trial 58.7%
+  trip speculative seed 92204: waste baseline limit 5% trial 47.0%
+  trip speculative seed 92205: max wait baseline 4057 trial 7289
+  trip speculative seed 92205: waste baseline limit 5% trial 48.7%
+  trip speculative seed 92206: max wait baseline 2902 trial 6189
+  trip speculative seed 92206: waste baseline limit 5% trial 52.6%
+  trip speculative seed 92207: max wait baseline 5979 trial 12715
+  trip speculative seed 92207: waste baseline limit 5% trial 64.8%
+  trip speculative seed 92208: max wait baseline 6274 trial 24207
+  trip speculative seed 92208: waste baseline limit 5% trial 83.1%
+
+== overlapping x4 (holdout)
+  arm                p50 s   p90 s  maxwait   waste   wins trips  verdict
+  baseline            4874   11319    14783    0.0%      -     -  reference
+  cost-oracle         3842   11387    14783    0.0%    6/8     0  candidate (needs a live-trial permission)
+  footprint-first     4616   11319    14783    0.0%    3/8     0  no effect (keep baseline)
+  speculative         3258    9086    27292   77.2%    8/8    13  disabled (rollback)
+  trip speculative seed 92201: p90 latency baseline 3794 trial 4846
+  trip speculative seed 92201: max wait baseline 3931 trial 8233
+  trip speculative seed 92201: waste baseline limit 5% trial 60.8%
+  trip speculative seed 92202: max wait baseline 11498 trial 18421
+  trip speculative seed 92202: waste baseline limit 5% trial 77.2%
+  trip speculative seed 92203: waste baseline limit 5% trial 70.4%
+  trip speculative seed 92204: waste baseline limit 5% trial 89.8%
+  trip speculative seed 92205: waste baseline limit 5% trial 68.6%
+  trip speculative seed 92206: max wait baseline 10563 trial 27292
+  trip speculative seed 92206: waste baseline limit 5% trial 86.6%
+  trip speculative seed 92207: max wait baseline 7879 trial 11988
+  trip speculative seed 92207: waste baseline limit 5% trial 84.2%
+  trip speculative seed 92208: waste baseline limit 5% trial 77.1%
+
+== historical x1 (holdout)
+  arm                p50 s   p90 s  maxwait   waste   wins trips  verdict
+  baseline             554    6200     9876    0.0%      -     -  reference
+  cost-oracle          554    6038     9889    0.0%    0/1     0  no effect (keep baseline)
+  footprint-first      554    6580    10483    0.0%    0/1     0  no effect (keep baseline)
+  speculative          555    9331    12721    4.8%    0/1     2  disabled (rollback)
+  trip speculative cohort x1: p90 latency baseline 6200 trial 9331
+  trip speculative cohort x1: max wait baseline 9876 trial 12721
+
+== historical x4 (holdout)
+  arm                p50 s   p90 s  maxwait   waste   wins trips  verdict
+  baseline            6521   31671    34928    0.0%      -     -  reference
+  cost-oracle         6521   31671    34928    0.0%    0/1     0  no effect (keep baseline)
+  footprint-first     6261   30767    34024    0.0%    1/1     0  candidate (needs a live-trial permission)
+  speculative         6555   31798    35055    6.5%    0/1     1  disabled (rollback)
+  trip speculative cohort x4: waste baseline limit 5% trial 6.5%
+
+== overall verdicts (holdout)
+  cost-oracle      candidate (needs a live-trial permission); oracle: knows each run's cost in advance; bounds what a cost predictor could give, not deployable
+  footprint-first  disabled (rollback)
+  speculative      disabled (rollback)
+  baseline         retained: the deterministic #920 policy stays the default; nothing here changes production scheduling
+
+== design seeds (not used for verdicts): pooled p50 latency s
+  disjoint x1: baseline 580, cost-oracle 579, footprint-first 580, speculative 580
+  disjoint x4: baseline 1771, cost-oracle 1586, footprint-first 1791, speculative 1771
+  overlapping x1: baseline 1054, cost-oracle 994, footprint-first 1040, speculative 818
+  overlapping x4: baseline 12118, cost-oracle 10854, footprint-first 12118, speculative 8236
+
+== simulated baseline beside the frozen baseline (#919)
+comparison baseline historical x1 (trial) vs frozen-baseline rusty-mill-2026w50 (baseline)
+  metric                          unit   base50 trial50   delta50  provenance
+  ci_execution                    s         545  absent         -  observed
+  ci_queue                        s           0  absent         -  observed
+  commits_after_review            count       0  absent         -  observed
+  failed_queue_anchor_runs        count       0  absent         -  observed
+  final_queue_wait                s         585  absent         -  observed
+  head_rewrites                   count       0  absent         -  observed
+  integration_latency             s         598  absent         -  observed
+  out_of_queue                    s           0  absent         -  observed
+  pr_ci_reruns                    count       0  absent         -  observed
+  pr_ci_runs                      count       3  absent         -  observed
+  pr_elapsed                      s       10059  absent         -  observed
+  queue_anchor_runs               count       1  absent         -  observed
+  queue_ejections                 count       0  absent         -  observed
+  queue_entries                   count       1  absent         -  observed
+  resolution_paths_last_premerge  count       0  absent         -  estimated (continuum-replay exact-path, last pre-merge revision)
+  review_ready_to_merge           s        9874  absent         -  observed
+  sim_latency                     s      absent     554         -  estimated (continuum-experiment discrete-event run of continuum-scheduler, no contention model)
+  sim_runs                        count  absent       1         -  estimated (continuum-experiment discrete-event run of continuum-scheduler, no contention model)
+  sim_wait                        s      absent       0         -  estimated (continuum-experiment discrete-event run of continuum-scheduler, no contention model)
+  sim_wasted_per_workload         s      absent       0         -  estimated (continuum-experiment discrete-event run of continuum-scheduler, no contention model)
+differing conditions:
+  treatment policy.aging_step_ms: unset -> 600000
+  treatment policy.batching: not recorded by source -> unset
+  treatment policy.integration: github merge queue (merge_group runs observed) -> unset
+  treatment policy.overlap: unset -> exclusive lock per footprint key
+  treatment policy.priority: unset -> equal (0)
+  treatment policy.required_checks: not recorded by source -> unset
+  treatment policy.scheduler: unset -> continuum-scheduler v1 (#920)
+  treatment policy.starvation_ms: unset -> 7200000
+  treatment policy.validation_slots: unset -> 2
+  confounder environment.arrivals: unset -> observed gaps
+  confounder environment.ci_runners: GitHub-hosted; type and load not recorded -> unset
+  confounder environment.gate_cost: unset -> observed first-attempt merge_group ci_execution
+  confounder environment.replay_git: git version 2.43.0 -> unset
+  confounder environment.repository: Rusty-Mill/rusty_mill base main -> unset
+  confounder environment.simulator: unset -> continuum-experiment discrete-event run of continuum-scheduler, no contention model
+  confounder commands: continuum-history capture Rusty-Mill/rusty_mill main <window> <cutoff> 3 rusty-mill-2026w50 ; continuum-replay run <history> <clone> <out> 6 2 -> cargo run --locked -q -p continuum-experiment -- report
+declared confounders:
+  - calendar: the enrichment covers one week (2026-12-07..14); M0 covers its own cutoff window
+  - survivorship: both cohorts are merged PRs only; abandoned work is invisible
+  - M0 sampling: the latest 20 merged PRs, not chosen for representativeness
+  - policy drift: required checks and CI configuration were not captured per PR
+  - runner variance: hosted-runner type, load, cache and cost are not recorded
+  - event boundaries: PR elapsed time includes development and review; it is not integration latency
+  - rework causes: head rewrites and queue ejections are observed, their causes are not
+  - counterfactual replay: trials at revisions before a head was committed use content not yet written
+  - synthetic workloads: generated changes resample observed sizes and costs; their paths are not real files
+Descriptive only: deltas are differences of nearest-rank p50s, not speedup, cost or causal claims.
+
+== treatments vs baseline series, disjoint x1 (pooled holdout)
+  cost-oracle      sim_latency              base50    579 trial50    575 delta50     -4
+  cost-oracle      sim_runs                 base50      1 trial50      1 delta50     +0
+  cost-oracle      sim_wait                 base50      0 trial50      0 delta50     +0
+  cost-oracle      sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  cost-oracle      differing: policy.priority
+  footprint-first  sim_latency              base50    579 trial50    575 delta50     -4
+  footprint-first  sim_runs                 base50      1 trial50      1 delta50     +0
+  footprint-first  sim_wait                 base50      0 trial50      0 delta50     +0
+  footprint-first  sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  footprint-first  differing: policy.priority
+  speculative      sim_latency              base50    579 trial50    579 delta50     +0
+  speculative      sim_runs                 base50      1 trial50      1 delta50     +0
+  speculative      sim_wait                 base50      0 trial50      0 delta50     +0
+  speculative      sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  speculative      differing: policy.overlap
+
+== treatments vs baseline series, disjoint x4 (pooled holdout)
+  cost-oracle      sim_latency              base50   1115 trial50    981 delta50   -134
+  cost-oracle      sim_runs                 base50      1 trial50      1 delta50     +0
+  cost-oracle      sim_wait                 base50    367 trial50    279 delta50    -88
+  cost-oracle      sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  cost-oracle      differing: policy.priority
+  footprint-first  sim_latency              base50   1115 trial50   1075 delta50    -40
+  footprint-first  sim_runs                 base50      1 trial50      1 delta50     +0
+  footprint-first  sim_wait                 base50    367 trial50    329 delta50    -38
+  footprint-first  sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  footprint-first  differing: policy.priority
+  speculative      sim_latency              base50   1115 trial50   1115 delta50     +0
+  speculative      sim_runs                 base50      1 trial50      1 delta50     +0
+  speculative      sim_wait                 base50    367 trial50    367 delta50     +0
+  speculative      sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  speculative      differing: policy.overlap
+
+== treatments vs baseline series, overlapping x1 (pooled holdout)
+  cost-oracle      sim_latency              base50   1263 trial50   1080 delta50   -183
+  cost-oracle      sim_runs                 base50      1 trial50      1 delta50     +0
+  cost-oracle      sim_wait                 base50    457 trial50    404 delta50    -53
+  cost-oracle      sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  cost-oracle      differing: policy.priority
+  footprint-first  sim_latency              base50   1263 trial50   1242 delta50    -21
+  footprint-first  sim_runs                 base50      1 trial50      1 delta50     +0
+  footprint-first  sim_wait                 base50    457 trial50    407 delta50    -50
+  footprint-first  sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  footprint-first  differing: policy.priority
+  speculative      sim_latency              base50   1263 trial50    784 delta50   -479
+  speculative      sim_runs                 base50      1 trial50      1 delta50     +0
+  speculative      sim_wait                 base50    457 trial50    206 delta50   -251
+  speculative      sim_wasted_per_workload  base50      0 trial50  19783 delta50 +19783
+  speculative      differing: policy.overlap
+
+== treatments vs baseline series, overlapping x4 (pooled holdout)
+  cost-oracle      sim_latency              base50   4874 trial50   3842 delta50  -1032
+  cost-oracle      sim_runs                 base50      1 trial50      1 delta50     +0
+  cost-oracle      sim_wait                 base50   3883 trial50   2805 delta50  -1078
+  cost-oracle      sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  cost-oracle      differing: policy.priority
+  footprint-first  sim_latency              base50   4874 trial50   4616 delta50   -258
+  footprint-first  sim_runs                 base50      1 trial50      1 delta50     +0
+  footprint-first  sim_wait                 base50   3883 trial50   3427 delta50   -456
+  footprint-first  sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  footprint-first  differing: policy.priority
+  speculative      sim_latency              base50   4874 trial50   3258 delta50  -1616
+  speculative      sim_runs                 base50      1 trial50      1 delta50     +0
+  speculative      sim_wait                 base50   3883 trial50   2476 delta50  -1407
+  speculative      sim_wasted_per_workload  base50      0 trial50  29584 delta50 +29584
+  speculative      differing: policy.overlap
+
+== treatments vs baseline series, historical x1 (pooled holdout)
+  cost-oracle      sim_latency              base50    554 trial50    554 delta50     +0
+  cost-oracle      sim_runs                 base50      1 trial50      1 delta50     +0
+  cost-oracle      sim_wait                 base50      0 trial50      0 delta50     +0
+  cost-oracle      sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  cost-oracle      differing: policy.priority
+  footprint-first  sim_latency              base50    554 trial50    554 delta50     +0
+  footprint-first  sim_runs                 base50      1 trial50      1 delta50     +0
+  footprint-first  sim_wait                 base50      0 trial50      0 delta50     +0
+  footprint-first  sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  footprint-first  differing: policy.priority
+  speculative      sim_latency              base50    554 trial50    555 delta50     +1
+  speculative      sim_runs                 base50      1 trial50      1 delta50     +0
+  speculative      sim_wait                 base50      0 trial50      0 delta50     +0
+  speculative      sim_wasted_per_workload  base50      0 trial50   7921 delta50  +7921
+  speculative      differing: policy.overlap
+
+== treatments vs baseline series, historical x4 (pooled holdout)
+  cost-oracle      sim_latency              base50   6521 trial50   6521 delta50     +0
+  cost-oracle      sim_runs                 base50      1 trial50      1 delta50     +0
+  cost-oracle      sim_wait                 base50   5117 trial50   5171 delta50    +54
+  cost-oracle      sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  cost-oracle      differing: policy.priority
+  footprint-first  sim_latency              base50   6521 trial50   6261 delta50   -260
+  footprint-first  sim_runs                 base50      1 trial50      1 delta50     +0
+  footprint-first  sim_wait                 base50   5117 trial50   4410 delta50   -707
+  footprint-first  sim_wasted_per_workload  base50      0 trial50      0 delta50     +0
+  footprint-first  differing: policy.priority
+  speculative      sim_latency              base50   6521 trial50   6555 delta50    +34
+  speculative      sim_runs                 base50      1 trial50      1 delta50     +0
+  speculative      sim_wait                 base50   5117 trial50   5244 delta50   +127
+  speculative      sim_wasted_per_workload  base50      0 trial50  10746 delta50 +10746
+  speculative      differing: policy.overlap
+
+Descriptive only: a simulation of the scheduler over resampled and historical arrivals, not a measurement of a live system.
