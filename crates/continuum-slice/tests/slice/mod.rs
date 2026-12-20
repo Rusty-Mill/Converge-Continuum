@@ -283,8 +283,45 @@ pub struct Validation {
     pub closure: Closure,
     /// The candidate commit: the group's tree on the base.
     pub candidate: GitObjectId,
-    pub affected: continuum_affected::Plan,
+    /// The affected-scope plan the checks came from; `None` when the caller
+    /// stated the requirements itself.
+    pub affected: Option<continuum_affected::Plan>,
     pub inputs: Inputs,
+}
+
+/// A proposal's group materialized on the base: everything validation inputs
+/// bind to except the requirements.
+pub struct Materialized {
+    pub group: Group,
+    pub provenance: Provenance,
+    pub closure: Closure,
+    pub candidate: GitObjectId,
+    tree: continuum_worktree::Candidate,
+    application: continuum_application::Application,
+    modifications: Vec<continuum_kernel::Modification>,
+}
+
+/// How the pool is built: validation slots, attempts, the lease allowance and
+/// how each local worker is wrapped (fault injection; [`Setup::local`] wraps
+/// nothing).
+#[derive(Clone, Copy)]
+pub struct Setup {
+    pub slots: u32,
+    pub max_attempts: u8,
+    pub allowance: Duration,
+    pub wrap: fn(LocalWorker) -> Arc<dyn Worker>,
+}
+
+impl Setup {
+    /// The M4 slice's pool: `slots` slots, one attempt, a five-minute allowance.
+    pub fn local(slots: u32) -> Self {
+        Self {
+            slots,
+            max_attempts: 1,
+            allowance: Duration::from_secs(300),
+            wrap: |w| Arc::new(w),
+        }
+    }
 }
 
 impl Validation {
@@ -318,11 +355,18 @@ pub struct Slice {
     pub lock: Vec<u8>,
     pub main: String,
     templates: Vec<Template>,
+    setup: Setup,
+    workers: Vec<Arc<dyn Worker>>,
 }
 
 impl Slice {
     /// `slots` validation slots shared by two local workers.
     pub fn new(slots: u32) -> Self {
+        Self::with(Setup::local(slots))
+    }
+
+    /// An instance whose pool is built as `setup` says.
+    pub fn with(setup: Setup) -> Self {
         let repo = Repo::new();
         let files = base_files(&repo.root);
         let entries: Vec<_> = files.iter().map(|(p, b)| put("100644", p, b)).collect();
@@ -361,7 +405,11 @@ impl Slice {
             .expect("transactions")
             .0;
         let journal = Journal::open(repo.root.join("journal")).expect("journal").0;
-        let pool = new_pool(&repo, &journal, slots);
+        let workers: Vec<Arc<dyn Worker>> = ["worker-1", "worker-2"]
+            .into_iter()
+            .map(|n| (setup.wrap)(LocalWorker::new(name(n), &repo.dir(), capabilities())))
+            .collect();
+        let pool = new_pool(&repo, &journal, &setup, &workers);
         let authority = Authority::load(&journal, Box::new(AuthorityTime)).expect("authority");
         let promotions = Promotions::load(&journal, retries()).expect("promotions");
 
@@ -391,6 +439,8 @@ impl Slice {
             lock,
             main,
             templates,
+            setup,
+            workers,
         };
         slice.install_policy();
         slice
@@ -451,6 +501,18 @@ impl Slice {
     /// Define (or redefine) a transaction of `changes` against the current
     /// base, requiring `checks`.
     pub fn define(&self, id: &str, changes: &[&PublishedChange], checks: &[&str]) -> Version {
+        self.define_delivered(id, changes, checks, 1)
+    }
+
+    /// [`Slice::define`], with the identical request delivered `times` times;
+    /// every delivery must answer the same version.
+    pub fn define_delivered(
+        &self,
+        id: &str,
+        changes: &[&PublishedChange],
+        checks: &[&str],
+        times: usize,
+    ) -> Version {
         let target = continuum_transaction::Target {
             repository: repository(),
             branch: planner_branch(),
@@ -469,10 +531,20 @@ impl Slice {
             Err(_) => ExpectedVersion::Absent,
         };
         let key = IdempotencyKey::new(format!("{id}-{}", manifest.digest())).expect("key");
-        self.txs
-            .define(&converge(), &key, &tx, &manifest, expected)
-            .expect("define")
-            .version
+        let versions: BTreeSet<Version> = (0..times.max(1))
+            .map(|_| {
+                self.txs
+                    .define(&converge(), &key, &tx, &manifest, expected)
+                    .expect("define")
+                    .version
+            })
+            .collect();
+        assert_eq!(
+            versions.len(),
+            1,
+            "a repeated definition answers one version"
+        );
+        versions.into_iter().next().expect("one version")
     }
 
     /// Plan the given transaction versions on the branch as it stands.
@@ -497,6 +569,40 @@ impl Slice {
     /// Materialize `proposal`'s group, plan its affected checks from real
     /// Cargo metadata and bind the validation inputs to that exact candidate.
     pub fn validation(&self, proposal: &Proposal, actor: &str) -> Validation {
+        let m = self.materialize(proposal, actor);
+        let evidence = continuum_deps::attribute(
+            self.observe(&self.base()),
+            self.observe(&m.candidate),
+            &m.modifications,
+        );
+        let affected = continuum_affected::plan(&evidence);
+        let requirements = Requirements {
+            toolchain: toolchain(),
+            tools: Vec::new(),
+            environment: self.environment(),
+            policy: CheckPolicy::new("slice", "1").expect("policy"),
+            scope: affected.scope(),
+            checks: continuum_affected::checks(&affected, &self.templates).expect("checks"),
+            max_log_bytes: 1 << 20,
+        };
+        self.bind(m, requirements, Some(affected))
+    }
+
+    /// Materialize `proposal`'s group and bind the inputs to `requirements`,
+    /// stated by the caller instead of planned from Cargo metadata.
+    pub fn validation_with(
+        &self,
+        proposal: &Proposal,
+        actor: &str,
+        requirements: Requirements,
+    ) -> Validation {
+        let m = self.materialize(proposal, actor);
+        self.bind(m, requirements, None)
+    }
+
+    /// The group's exact candidate on the base, as a commit, and the
+    /// application that produced it.
+    pub fn materialize(&self, proposal: &Proposal, actor: &str) -> Materialized {
         let group = proposal.group.clone();
         let materialized = continuum_group::materialize(
             &converge(),
@@ -508,7 +614,7 @@ impl Slice {
         )
         .expect("materialize");
         let provenance = materialized.provenance().clone();
-        let candidate = materialized.candidate().clone();
+        let tree = materialized.candidate().clone();
         materialized.remove().expect("remove");
         let closure = continuum_group::resolve(
             &converge(),
@@ -521,7 +627,7 @@ impl Slice {
         let commit = self.repo.git(
             &[
                 "commit-tree",
-                &continuum_git::hex(&candidate.tree),
+                &continuum_git::hex(&tree.tree),
                 "-p",
                 &self.main,
                 "-m",
@@ -529,47 +635,49 @@ impl Slice {
             ],
             b"",
         );
-        let commit = self.repo.oid(&commit);
+        let candidate = self.repo.oid(&commit);
         let modifications: Vec<_> = closure
             .members()
             .iter()
             .flat_map(|c| c.manifest().modifications().to_vec())
             .collect();
-        let evidence = continuum_deps::attribute(
-            self.observe(&self.base()),
-            self.observe(&commit),
-            &modifications,
-        );
-        let affected = continuum_affected::plan(&evidence);
-        let strategy = Strategy::new("exact-path", &candidate.git_version).expect("strategy");
+        let strategy = Strategy::new("exact-path", &tree.git_version).expect("strategy");
         let application = Attempt::begin(&closure, strategy, who(actor))
             .finish(
-                &candidate.base_revision,
+                &tree.base_revision,
                 Applied::Applied {
-                    tree: candidate.tree.clone(),
+                    tree: tree.tree.clone(),
                     evidence: Vec::new(),
                 },
             )
             .expect("applied");
-        let requirements = Requirements {
-            toolchain: toolchain(),
-            tools: Vec::new(),
-            environment: self.environment(),
-            policy: CheckPolicy::new("slice", "1").expect("policy"),
-            scope: affected.scope(),
-            checks: continuum_affected::checks(&affected, &self.templates).expect("checks"),
-            max_log_bytes: 1 << 20,
-        };
-        let lock = Lock::of("Cargo.lock", &self.lock).expect("lock");
-        let inputs = Inputs::bind(&application, &candidate, lock, requirements)
-            .expect("bind")
-            .in_group(&provenance)
-            .expect("group");
-        Validation {
+        Materialized {
             group,
             provenance,
             closure,
-            candidate: commit,
+            candidate,
+            tree,
+            application,
+            modifications,
+        }
+    }
+
+    fn bind(
+        &self,
+        m: Materialized,
+        requirements: Requirements,
+        affected: Option<continuum_affected::Plan>,
+    ) -> Validation {
+        let lock = Lock::of("Cargo.lock", &self.lock).expect("lock");
+        let inputs = Inputs::bind(&m.application, &m.tree, lock, requirements)
+            .expect("bind")
+            .in_group(&m.provenance)
+            .expect("group");
+        Validation {
+            group: m.group,
+            provenance: m.provenance,
+            closure: m.closure,
+            candidate: m.candidate,
             affected,
             inputs,
         }
@@ -595,7 +703,7 @@ impl Slice {
         snapshot
     }
 
-    fn environment(&self) -> Vec<(String, String)> {
+    pub fn environment(&self) -> Vec<(String, String)> {
         let mut environment = vec![
             (
                 "CARGO_TARGET_DIR".to_owned(),
@@ -825,11 +933,7 @@ impl Slice {
         self.journal = Journal::open(self.repo.root.join("journal"))
             .expect("reopen")
             .0;
-        self.pool = new_pool(
-            &self.repo,
-            &self.journal,
-            self.pool.scheduler().policy().validation.slots,
-        );
+        self.pool = new_pool(&self.repo, &self.journal, &self.setup, &self.workers);
         self.authority =
             Authority::load(&self.journal, Box::new(AuthorityTime)).expect("authority");
         self.promotions = Promotions::load(&self.journal, retries()).expect("promotions");
@@ -862,26 +966,25 @@ fn toolchain() -> Toolchain {
     Toolchain::new(probe, version.trim()).expect("toolchain")
 }
 
-fn new_pool(repo: &Repo, journal: &Journal, slots: u32) -> Pool {
-    let coordinator = Coordinator::load(journal, Box::new(SystemClock)).expect("coordinator");
-    let caps = Capabilities {
+fn capabilities() -> Capabilities {
+    Capabilities {
         max_checks: 64,
         max_process: MINUTES,
         max_log_bytes: 1 << 20,
-    };
-    let workers: Vec<Arc<dyn Worker>> = ["worker-1", "worker-2"]
-        .into_iter()
-        .map(|n| Arc::new(LocalWorker::new(name(n), &repo.dir(), caps)) as Arc<dyn Worker>)
-        .collect();
+    }
+}
+
+fn new_pool(repo: &Repo, journal: &Journal, setup: &Setup, workers: &[Arc<dyn Worker>]) -> Pool {
+    let coordinator = Coordinator::load(journal, Box::new(SystemClock)).expect("coordinator");
     let budget = Resources {
         cpu_millis: u64::MAX,
         memory_mib: u64::MAX,
         disk_mib: u64::MAX,
-        slots,
+        slots: setup.slots,
     };
     let config = Config {
-        max_attempts: 1,
-        allowance: Duration::from_secs(300),
+        max_attempts: setup.max_attempts,
+        allowance: setup.allowance,
         policy: Admit {
             validation: budget,
             development: Resources::ZERO,
@@ -894,7 +997,7 @@ fn new_pool(repo: &Repo, journal: &Journal, slots: u32) -> Pool {
     Pool::new(
         journal,
         coordinator,
-        workers,
+        workers.to_vec(),
         &repo.root.join("pool"),
         config,
     )
@@ -1231,8 +1334,12 @@ pub fn run() -> Run {
     }
 }
 
-/// The selected members of an affected plan, or `full (<why>)`.
-pub fn scope(plan: &continuum_affected::Plan) -> String {
+/// The selected members of an affected plan, `full (<why>)`, or `stated` when
+/// the caller gave the requirements.
+pub fn scope(plan: &Option<continuum_affected::Plan>) -> String {
+    let Some(plan) = plan else {
+        return "stated".into();
+    };
     match plan.selection() {
         Selection::Full(Fallback::Unknown(_, path)) => format!(
             "full ({} is owned by no member)",

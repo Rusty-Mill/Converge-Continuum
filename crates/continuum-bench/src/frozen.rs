@@ -11,6 +11,7 @@
 //!   source of the estimated (counterfactual) rework metric.
 
 use crate::compare::{Conditions, Distribution, MetricId, Pin, Provenance, Series, Unit};
+use crate::workload::{Matched, Shape};
 use continuum_history::dataset::{self as history, Dataset};
 use continuum_history::metrics::Unit as HistoryUnit;
 use continuum_history::report;
@@ -333,6 +334,22 @@ impl Frozen {
             conditions: self.conditions(),
             metrics,
         }
+    }
+
+    /// The baseline set beside trials of one shape of `workload`:
+    /// [`Frozen::series`], pinned to that workload, because the workload
+    /// resamples exactly these observed distributions. `None` when the
+    /// workload was drawn from another source, so a foreign workload never
+    /// borrows this baseline. The pin is a pairing key, not a claim that the
+    /// historical cohort ran the workload.
+    pub fn series_for(&self, workload: &Matched, shape: Shape) -> Option<Series> {
+        if workload.source != self.cohort().to_string() {
+            return None;
+        }
+        let mut series = self.series();
+        series.conditions.workload = Some(workload.pin(shape));
+        series.label = format!("{} (source of {})", series.label, workload.pin(shape).id);
+        Some(series)
     }
 
     /// Paths a single change shares with the mainline at its last pre-merge

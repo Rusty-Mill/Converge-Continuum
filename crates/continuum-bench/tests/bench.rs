@@ -4,7 +4,7 @@ use continuum_bench::compare::{
     self, Distribution, Incomparable, MetricId, Pin, Provenance, Role, Series, Unit,
 };
 use continuum_bench::frozen::{self, Frozen, Paths};
-use continuum_bench::workload::{self, Empirical, Spec};
+use continuum_bench::workload::{self, Empirical, Shape, Spec};
 use std::collections::BTreeMap;
 use std::fs;
 use std::num::NonZeroU32;
@@ -62,6 +62,40 @@ fn pinned_workload_reproduces_byte_for_byte() {
     assert_eq!(matched.to_jsonl(), fixture("workload-919-24-2.jsonl"));
     assert_eq!(matched.disjoint.overlapping_pairs(), 0);
     assert!(matched.overlapping.overlapping_pairs() > 0);
+}
+
+#[test]
+fn a_workload_trial_compares_only_with_the_baseline_pinned_to_it() {
+    let f = frozen();
+    let empirical = Empirical::from_frozen(&f).expect("observed distributions");
+    let matched = workload::generate(&pinned_spec(), &empirical);
+    let mut trial = f.series();
+    trial.label = "trial".into();
+    trial.conditions.workload = Some(matched.pin(Shape::Overlapping));
+    assert!(
+        matches!(
+            compare::compare(&f.series(), &trial),
+            Err(Incomparable::Workload { .. })
+        ),
+        "the historical series ran no workload"
+    );
+    let base = f
+        .series_for(&matched, Shape::Overlapping)
+        .expect("drawn from this baseline");
+    assert_eq!(base.metrics, f.series().metrics, "values unchanged");
+    compare::compare(&base, &trial).expect("same cohort and workload");
+    let other = f
+        .series_for(&matched, Shape::Disjoint)
+        .expect("drawn from this baseline");
+    assert!(matches!(
+        compare::compare(&other, &trial),
+        Err(Incomparable::Workload { .. })
+    ));
+    let foreign = workload::generate(
+        &pinned_spec(),
+        &Empirical::new("elsewhere".into(), vec![1], vec![1], vec![1]).expect("empirical"),
+    );
+    assert!(f.series_for(&foreign, Shape::Overlapping).is_none());
 }
 
 #[test]

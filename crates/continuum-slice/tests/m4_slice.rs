@@ -57,8 +57,8 @@ fn the_vertical_slice_runs_end_to_end() {
     // Affected checks where analysis bounds the change, the full run where not.
     assert_eq!(scope(&run.feature.affected), "affected: tool");
     assert!(matches!(
-        run.rival.affected.selection(),
-        Selection::Full(Fallback::Unknown(_, _))
+        run.rival.affected.as_ref().map(|a| a.selection()),
+        Some(Selection::Full(Fallback::Unknown(_, _)))
     ));
     assert_eq!(run.feature.check_names().len(), 2);
     assert_eq!(

@@ -14,6 +14,7 @@
 //!   bound, see `docs/history-ingest-v1.md`);
 //! - arrival gap: seconds between consecutive PR creations in the cohort.
 
+use crate::compare::Pin;
 use crate::frozen::Frozen;
 use crate::rng::SplitMix64;
 use continuum_history::dataset::sha256;
@@ -280,6 +281,29 @@ impl Matched {
     pub fn digest(&self) -> String {
         sha256(self.to_jsonl().as_bytes())
     }
+
+    /// One workload of the pair, by shape.
+    pub fn get(&self, shape: Shape) -> &Workload {
+        match shape {
+            Shape::Disjoint => &self.disjoint,
+            Shape::Overlapping => &self.overlapping,
+        }
+    }
+
+    /// The pin of a trial that ran `shape`: the pair's digest, with the spec
+    /// and shape in the id, so the two shapes never compare with each other.
+    pub fn pin(&self, shape: Shape) -> Pin {
+        Pin {
+            id: format!(
+                "workload:{}-{}-{}/{}",
+                self.spec.seed,
+                self.spec.changes,
+                self.spec.shared_paths,
+                shape.name()
+            ),
+            sha256: self.digest(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +387,19 @@ mod tests {
             .collect();
         assert!(gaps.iter().all(|g| [10, 100].contains(g)));
         assert_eq!(m.disjoint.changes[0].arrival_s, 0);
+    }
+
+    #[test]
+    fn pins_name_the_shape_and_share_the_digest() {
+        let m = generate(&spec(7), &empirical());
+        let (d, o) = (m.pin(Shape::Disjoint), m.pin(Shape::Overlapping));
+        assert_eq!(d.id, "workload:7-12-2/disjoint");
+        assert_eq!(o.id, "workload:7-12-2/overlapping");
+        assert_eq!(
+            (d.sha256.as_str(), o.sha256.as_str()),
+            (m.digest().as_str(), m.digest().as_str())
+        );
+        assert_eq!(m.get(Shape::Overlapping), &m.overlapping);
     }
 
     #[test]
