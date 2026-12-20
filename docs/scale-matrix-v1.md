@@ -91,8 +91,9 @@ three attempts per job:
 From Git, the journal and the admission log, not from the driver's own state:
 
 - every change integrated, one integrated job per change;
-- no inputs validated twice (one passing run per job) and no validation failed
-  for good;
+- no inputs validated twice (one passing run per job); a validation that fails
+  for good aborts the trial (equal inputs are one job, so it would only fail
+  again);
 - the remote branch gained exactly one first-parent commit per integration
   (plus the external one), and one update was sent per integration;
 - each path on the final head holds the content of the change integrated last
@@ -150,7 +151,13 @@ order of magnitude on this host, not a cost model. Differences between fault
 rows of one run are within run-to-run spread: an earlier run of the same
 `500` command (before a behaviour-neutral refactor of the driver) gave
 latency p50 6974 s for `disjoint none` (6490 here) and 5570 s for
-`disjoint repeated-delivery` (3768 here). Latency, queue and execution are workload
+`disjoint repeated-delivery` (3768 here).
+
+These runs used a 0.5 s lease allowance, a 1 s probe timeout and check timeouts
+of twice the cost plus 1 s. The code now uses 2 s, 5 s and twice the cost plus
+5 s, so the slower Windows runners don't expire healthy attempts. Only the lease
+lengths change: restart and lost-lease rows wait longer for an expired lease,
+and nothing else moves. Latency, queue and execution are workload
 seconds; "host ms" is wall time per validation (prepare) and per integration
 (promote).
 

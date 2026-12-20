@@ -526,9 +526,15 @@ impl Slice {
         )
         .expect("manifest");
         let tx = TransactionId::new(id).expect("transaction");
-        let expected = match self.txs.latest(&converge(), &repository(), &tx) {
-            Ok(r) => ExpectedVersion::Exactly(r.version),
-            Err(_) => ExpectedVersion::Absent,
+        let latest = self.txs.latest(&converge(), &repository(), &tx).ok();
+        // The same manifest again (a retry on an unchanged head) is the
+        // version already defined, not a new request under a used key.
+        if let Some(r) = latest.as_ref().filter(|r| r.digest == manifest.digest()) {
+            return r.version;
+        }
+        let expected = match &latest {
+            Some(r) => ExpectedVersion::Exactly(r.version),
+            None => ExpectedVersion::Absent,
         };
         let key = IdempotencyKey::new(format!("{id}-{}", manifest.digest())).expect("key");
         let versions: BTreeSet<Version> = (0..times.max(1))

@@ -155,7 +155,7 @@ impl Worker for Unresponsive {
 fn setup(fault: Fault) -> Setup {
     let mut setup = Setup::local(SLOTS);
     setup.max_attempts = ATTEMPTS;
-    setup.allowance = Duration::from_millis(500);
+    setup.allowance = Duration::from_secs(2);
     if fault == Fault::LostLease {
         setup.wrap = |w| {
             if w.name().as_str() == "worker-1" {
@@ -442,14 +442,21 @@ impl<'a> Driver<'a> {
                 .expect("job")
                 .phase
                 .clone();
-            let again = match phase {
-                JobPhase::Failed | JobPhase::Cancelled => {
-                    self.checks.failed_jobs += 1;
-                    true
-                }
-                JobPhase::Verified { .. } => !item_on_head(&self.s, item),
-                _ => false,
-            };
+            // Equal inputs are one job, so a job that failed for good would
+            // fail again: every check here passes on a correct candidate, so
+            // that is a broken run, not a retry.
+            assert!(
+                !matches!(phase, JobPhase::Failed | JobPhase::Cancelled),
+                "{} validation ended {phase:?}: {:?}",
+                item.tx,
+                records(&self.s.journal)
+                    .expect("records")
+                    .into_iter()
+                    .filter(|r| r.job == *job)
+                    .map(|r| r.scheduled)
+                    .collect::<Vec<_>>()
+            );
+            let again = matches!(phase, JobPhase::Verified { .. }) && !item_on_head(&self.s, item);
             if again {
                 let s = &mut self.s;
                 timed(&mut self.spent.prepare, || {
@@ -573,7 +580,6 @@ fn timed<T>(slot: &mut Duration, f: impl FnOnce() -> T) -> T {
 
 #[derive(Default)]
 struct Checks {
-    failed_jobs: usize,
     replay_before: Option<Vec<(JobId, JobPhase)>>,
     replay_after: Option<Vec<(JobId, JobPhase)>>,
 }
@@ -599,11 +605,11 @@ fn requirements(s: &Slice, item: &Item, trial: Trial) -> Requirements {
         cost.as_secs(),
         cost.subsec_micros()
     );
-    let timeout = cost * 2 + Duration::from_secs(1);
+    let timeout = cost * 2 + Duration::from_secs(5);
     let probe = Check::new(
         "probe",
         &["sh", "-c", "echo tool 1.0"],
-        Duration::from_secs(1),
+        Duration::from_secs(5),
     )
     .expect("probe");
     Requirements {
