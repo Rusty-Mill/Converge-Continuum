@@ -1,0 +1,17 @@
+10	0	changes/2026-11-06-rusty-mux-gui-detached-blocks.md
+10	0	crates/apps/rusty_mux/crates/gui/src/headers.rs
+246	19	crates/apps/rusty_mux/crates/gui/src/session.rs
+68	13	crates/apps/rusty_mux/crates/gui/src/source.rs
+143	2	crates/apps/rusty_mux/crates/gui/tests/attach.rs
+114	4	crates/libs/ui/rusty_term/src/gui/blocks.rs
+1	1	crates/libs/ui/rusty_term/src/gui/mod.rs
+880	0	crates/libs/ui/rusty_term/src/gui/popover.rs
+17	1	crates/libs/ui/rusty_term/src/gui/ribbon.rs
+24	0	crates/libs/ui/rusty_term/src/gui/source.rs
+112	2	crates/libs/ui/rusty_term/src/gui/strip.rs
+0	595	crates/libs/ui/rusty_term/src/gui/switcher.rs
+276	121	crates/libs/ui/rusty_term/src/gui/window.rs
+-	-	docs/projects/term/gui-design/assets/arc2-s4b/cpu-dark-empty.png
+-	-	docs/projects/term/gui-design/assets/arc2-s4b/cpu-dark-open.png
+-	-	docs/projects/term/gui-design/assets/arc2-s4b/gpu-light-empty-open.png
+-	-	docs/projects/term/gui-design/assets/arc2-s4b/gpu-light-open.png

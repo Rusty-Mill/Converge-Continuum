@@ -3,3 +3,7 @@ name = "continuum-baseline"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dev-dependencies]
+# Hashes the pinned M0 sample captures; already locked by the workspace.
+sha2 = "0.10.9"
