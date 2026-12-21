@@ -16,6 +16,7 @@ use crate::slice::{REVIEWER, Setup, Slice, Validation, support};
 use continuum_bench::compare::{Conditions, Distribution, MetricId, Pin, Provenance, Series, Unit};
 use continuum_bench::frozen::{Frozen, Paths};
 use continuum_bench::workload::{self, Change as Planned, Empirical, Matched, Shape, Spec};
+use continuum_coordinator::Lease;
 use continuum_coordinator::{Coordinator, JobId, Name, Outcome, Phase as JobPhase, SystemClock};
 use continuum_kernel::{GitObjectId, PublishedChange};
 use continuum_planner::Block;
@@ -25,7 +26,8 @@ use continuum_promotion::{
 };
 use continuum_validation::{Check, Policy as CheckPolicy, Requirements, Scope, Toolchain};
 use continuum_worker::{
-    Assignment, Capabilities, Ending, LocalWorker, Record, Scheduled, Worker, WorkerError, records,
+    Assignment, Capabilities, Ending, LocalWorker, Progress, Record, Scheduled, Settled, Worker,
+    WorkerError, records,
 };
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -172,13 +174,16 @@ fn setup(fault: Fault) -> Setup {
 }
 
 /// The real remote, with a switchable partition. While it is down reads fail
-/// and updates are not delivered; `land_then_drop` delivers the next update
-/// and loses its reply.
+/// and updates are not delivered. When armed, the next update is delivered,
+/// its reply is lost, and the remote goes down for `partition_on_send` from
+/// that moment.
 struct Link {
     inner: GitRemote,
     sent: usize,
     down_until: Option<Instant>,
-    land_then_drop: bool,
+    partition_on_send: Option<Duration>,
+    /// Reads refused while down.
+    unreadable: usize,
 }
 
 impl Link {
@@ -196,6 +201,7 @@ impl Remote for Link {
         branch: &continuum_authority::Branch,
     ) -> Result<Option<GitObjectId>, RemoteError> {
         if self.down() {
+            self.unreadable += 1;
             return Err(RemoteError("partitioned".into()));
         }
         self.inner.read(branch)
@@ -206,9 +212,10 @@ impl Remote for Link {
         expected: &GitObjectId,
         new: &GitObjectId,
     ) -> Cas {
-        if std::mem::take(&mut self.land_then_drop) {
+        if let Some(down) = self.partition_on_send.take() {
             self.sent += 1;
             let _ = self.inner.compare_and_swap(branch, expected, new);
+            self.down_until = Some(Instant::now() + down);
             return Cas::Unknown("partitioned after send".into());
         }
         if self.down() {
@@ -333,7 +340,7 @@ pub fn run(bench: &Bench, trial: Trial) -> TrialRun {
         std::thread::sleep(Duration::from_millis(2));
     }
     let makespan = d.t0.elapsed();
-    d.s.settle(&[]);
+    d.drain();
     d.finish(makespan, started)
 }
 
@@ -380,7 +387,8 @@ impl<'a> Driver<'a> {
             inner: s.wire(false).inner,
             sent: 0,
             down_until: None,
-            land_then_drop: false,
+            partition_on_send: None,
+            unreadable: 0,
         };
         Self {
             bench,
@@ -420,10 +428,23 @@ impl<'a> Driver<'a> {
         let steps = if self.repeat { 2 } else { 1 };
         for _ in 0..steps {
             let s = &mut self.s;
-            timed(&mut self.spent.pool, || {
+            let progress = timed(&mut self.spent.pool, || {
                 s.pool.step(&mut s.journal).expect("step")
             });
+            self.checks.observe(progress);
         }
+    }
+
+    /// Step until no worker thread is left, still recording what each step
+    /// did: a late result can settle after the last integration.
+    fn drain(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while self.s.pool.busy() > 0 {
+            assert!(Instant::now() < deadline, "workers did not finish");
+            self.step_pool();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.step_pool();
     }
 
     /// A verified validation whose base moved, or a failed one, goes round
@@ -506,10 +527,9 @@ impl<'a> Driver<'a> {
             self.trial,
             median_cost(&self.bench.matched.get(self.trial.shape).changes) * 2,
         );
-        self.link.land_then_drop = true;
-        self.link.down_until = Some(Instant::now() + down);
+        self.link.partition_on_send = Some(down);
         self.notes.push(format!(
-            "partition: update {} landed, reply lost, remote down {} ms",
+            "partition: update {} lands, its reply is lost, remote down {} ms from the send",
             self.promotions,
             down.as_millis()
         ));
@@ -528,7 +548,17 @@ impl<'a> Driver<'a> {
                 .push("stale-ref: external commit pushed to the remote".into());
         }
         if self.trial.fault == Fault::Restart && landed >= 2 && !self.restarted {
-            self.restart();
+            let executing: Vec<JobId> = self
+                .s
+                .coordinator()
+                .jobs()
+                .filter(|j| matches!(j.phase, JobPhase::Executing(_)))
+                .map(|j| j.id)
+                .collect();
+            if !executing.is_empty() {
+                self.checks.interrupted = executing;
+                self.restart();
+            }
         }
     }
 
@@ -551,7 +581,8 @@ impl<'a> Driver<'a> {
             }
         }
         self.notes.push(format!(
-            "restart: {in_flight} validations in flight resubmitted"
+            "restart: {} attempts executing, {in_flight} validations resubmitted",
+            self.checks.interrupted.len()
         ));
     }
 
@@ -582,6 +613,43 @@ fn timed<T>(slot: &mut Duration, f: impl FnOnce() -> T) -> T {
 struct Checks {
     replay_before: Option<Vec<(JobId, JobPhase)>>,
     replay_after: Option<Vec<(JobId, JobPhase)>>,
+    /// Jobs executing when the process restarted.
+    interrupted: Vec<JobId>,
+    /// Every lease handed out, every expiry and every discarded result, in
+    /// step order.
+    dispatched: Vec<Lease>,
+    expired: Vec<JobId>,
+    discarded: Vec<Lease>,
+}
+
+impl Checks {
+    fn observe(&mut self, p: Progress) {
+        self.dispatched.extend(p.dispatched);
+        self.expired.extend(p.expired);
+        self.discarded
+            .extend(p.settled.into_iter().filter_map(|s| match s {
+                Settled::Discarded { lease } => Some(lease),
+                _ => None,
+            }));
+    }
+
+    /// The injected lost lease: `worker-1`'s first lease expired, its job
+    /// got a later attempt, and that first attempt's late result was
+    /// discarded.
+    fn lost_lease(&self) -> Option<(Lease, u8)> {
+        let held = self
+            .dispatched
+            .iter()
+            .find(|l| l.worker.as_str() == "worker-1")?;
+        let retried = self
+            .dispatched
+            .iter()
+            .filter(|l| l.job == held.job && l.attempt > held.attempt)
+            .map(|l| l.attempt)
+            .max()?;
+        let ok = self.expired.contains(&held.job) && self.discarded.contains(held);
+        ok.then(|| (held.clone(), retried))
+    }
 }
 
 fn scaled(trial: Trial, workload_s: i64) -> Duration {
@@ -902,6 +970,10 @@ fn push_external(s: &Slice) -> GitObjectId {
     s.repo.oid(&commit)
 }
 
+fn coordinator_phase(s: &Slice, job: &JobId) -> JobPhase {
+    s.coordinator().job(job).expect("job").phase.clone()
+}
+
 fn jobs_of(c: &Coordinator) -> Vec<(JobId, JobPhase)> {
     c.jobs().map(|j| (j.id, j.phase.clone())).collect()
 }
@@ -1048,6 +1120,39 @@ fn finish(d: Driver, makespan: Duration, started: Instant) -> TrialRun {
         "one integrated job per change".to_owned(),
         integrated_jobs == items.len(),
     ));
+    correctness.push((
+        "no inputs validated twice (one passing run per job)".to_owned(),
+        passes.values().all(|n| *n == 1),
+    ));
+    match trial.fault {
+        Fault::Restart => correctness.push((
+            "the restart interrupted executing attempts, and each was run again after it expired and verified".to_owned(),
+            !checks.interrupted.is_empty()
+                && checks.interrupted.iter().all(|j| {
+                    checks.expired.contains(j)
+                        && matches!(
+                            coordinator_phase(&s, j),
+                            JobPhase::Verified { .. } | JobPhase::Integrated { .. }
+                        )
+                }),
+        )),
+        Fault::LostLease => correctness.push((
+            "worker-1's lease expired, its job ran again and the late result was discarded".to_owned(),
+            checks.lost_lease().is_some_and(|(held, _)| {
+                matches!(
+                    coordinator_phase(&s, &held.job),
+                    JobPhase::Verified { .. } | JobPhase::Integrated { .. }
+                )
+            }),
+        )),
+        Fault::Partition => correctness.push((
+            "recovery met the unreadable remote after the send, then confirmed without resending".to_owned(),
+            link.unreadable > 0
+                && link.sent == items.len()
+                && notes.iter().any(|n| n.starts_with("recovered")),
+        )),
+        _ => {}
+    }
     if let (Some(before), Some(after)) = (&checks.replay_before, &checks.replay_after) {
         correctness.push(("restart rebuilt the same jobs".to_owned(), before == after));
     }

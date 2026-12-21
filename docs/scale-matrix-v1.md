@@ -80,10 +80,10 @@ three attempts per job:
 | Fault | Injected | Expected |
 | --- | --- | --- |
 | `none` | nothing | reference row |
-| `restart` | after the second integration: journal reopened, pool and projections rebuilt, tasks resubmitted | same job ids; in-flight attempts wait out their lease and run again; jobs rebuilt equal the live ones |
+| `restart` | after the second integration, once an attempt is executing: journal reopened, pool and projections rebuilt, tasks resubmitted | same job ids; in-flight attempts wait out their lease and run again; jobs rebuilt equal the live ones |
 | `lost-lease` | `worker-1` holds its first assignment past the lease, then returns late | lease expires, the job is aborted and runs on a worker again, the late result is discarded |
 | `stale-ref` | after the first integration an external commit is pushed to the remote | the next promotion diverges, Converge follows the remote and revalidates; the external commit stays |
-| `partition` | at the second promotion the update lands, the reply is lost and the remote is unreadable for twice the median gate cost | recovery reads the remote back after it heals: `Confirmed`, nothing resent |
+| `partition` | at the second promotion the update lands, the reply is lost, and from that send the remote is unreadable for twice the median gate cost | recovery reads the remote back after it heals: `Confirmed`, nothing resent |
 | `repeated-delivery` | every commit, definition, submission, pool step, promotion and integration record delivered twice | same change, version and job; a confirmed operation refuses a second send; the second integration record is a `Duplicate` |
 
 ## Correctness, checked on every trial
@@ -99,7 +99,15 @@ From Git, the journal and the admission log, not from the driver's own state:
 - each path on the final head holds the content of the change integrated last
   that wrote it;
 - `stale-ref`: the external commit is an ancestor of the final head;
-- `restart`: the jobs rebuilt from the journal equal the live ones;
+- `restart`: it happens only once an attempt is executing (after the second
+  integration); every interrupted job's lease expired and the job verified; the
+  jobs rebuilt from the journal equal the live ones;
+- `lost-lease`: `worker-1`'s first lease (from the pool's dispatch record)
+  expired, its job got a later attempt and verified, and that first lease's
+  result was settled as discarded (the driver keeps every step's progress,
+  draining the pool after the last integration);
+- `partition`: the outage starts at the send, recovery met the unreadable
+  remote at least once, and it confirmed with no second send;
 - after the run: a replay equals the live jobs, no promotion is left
   unfinished, no event is rejected and the journal verifies.
 
