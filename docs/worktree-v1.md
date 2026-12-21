@@ -118,6 +118,10 @@ adapter: `continuum-closure` refuses to resolve it (`MissingRequired`).
   directory is gone, `git worktree prune` clears it.
 - The lock only excludes this crate. A `git worktree add` or `remove` run by
   anything else at the same moment can still make a call fail with `Command`.
+- The calling process holds the lock, not its `git` child. If the caller dies
+  mid-command, the lock is released while that child may still be changing the
+  registrations, so a crash can still expose another caller to the race. This
+  is not tested.
 - Application is exact, path-level application. Textual merging of a path that
   both the change and the newer mainline touched is not attempted; it is a
   `Conflict`.

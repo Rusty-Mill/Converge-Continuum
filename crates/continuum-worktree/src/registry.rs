@@ -11,7 +11,11 @@ const LOCK_FILE: &str = "continuum-worktree.lock";
 
 /// Runs `git worktree` commands on one repository under an exclusive lock on a
 /// file in its common Git directory, so they exclude each other across threads
-/// and processes. The operating system releases the lock if its holder dies.
+/// and processes.
+///
+/// This process holds the lock, not the `git` child. If it dies mid-command the
+/// operating system releases the lock while that child may still be running, so
+/// exclusion is not guaranteed across a crash.
 #[derive(Debug)]
 pub(crate) struct Registry {
     repo: PathBuf,

@@ -121,7 +121,7 @@ pub struct Pool {
     /// The last deferral journaled per job, so a repeat is not journaled again.
     deferred: BTreeMap<JobId, Deferral>,
     scratch: PathBuf,
-    /// Workspaces of ended attempts that something still had open.
+    /// Workspaces of ended attempts whose deletion is deferred.
     leftovers: Vec<PathBuf>,
     config: Config,
 }
@@ -183,8 +183,10 @@ impl Pool {
         &self.scheduler
     }
 
-    /// Workspaces of ended attempts that could not be deleted yet because
-    /// something still has them open. Each step tries again.
+    /// Workspaces of ended attempts whose deletion is deferred: each step tries
+    /// again. Usually something still has them open, but Windows reports a
+    /// permission problem the same way, so one that never leaves this list may
+    /// need a person.
     pub fn leftovers(&self) -> &[PathBuf] {
         &self.leftovers
     }
@@ -708,7 +710,8 @@ fn io_error(op: &'static str, path: &Path, source: io::Error) -> PoolError {
     }
 }
 
-/// Delete `path`. False if something still has it open; gone already is fine.
+/// Delete `path`. False if that must be deferred ([`in_use`]); gone already is
+/// fine.
 fn remove_workspace(path: &Path) -> Result<bool, PoolError> {
     match std::fs::remove_dir_all(path) {
         Ok(()) => Ok(true),
@@ -718,11 +721,12 @@ fn remove_workspace(path: &Path) -> Result<bool, PoolError> {
     }
 }
 
-/// Whether a directory could not be deleted because a process is still using
-/// it: a run being killed, or one a crashed pool left behind. Unix only fails
+/// Whether a failed deletion looks like a process still using the directory, so
+/// is worth deferring: a run being killed, or one a crashed pool left behind. Unix only fails
 /// when files appear during the deletion; Windows refuses to delete an open
 /// file or a process's current directory (sharing violation) and reports one
-/// already being deleted, or a running program, as access denied.
+/// already being deleted, or a running program, as access denied, which can also
+/// be a permanent permission problem.
 fn in_use(error: &io::Error) -> bool {
     const ACCESS_DENIED: i32 = 5;
     const SHARING_VIOLATION: i32 = 32;
