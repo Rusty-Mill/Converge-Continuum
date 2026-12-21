@@ -99,11 +99,12 @@ From Git, the journal and the admission log, not from the driver's own state:
 - each path on the final head holds the content of the change integrated last
   that wrote it;
 - the result equals the frozen workload (#1907): read from Git alone, the
-  branch is a serial replay of the workload's changes. Every first-parent
-  commit after the root (except the external one) writes exactly the paths one
-  change was generated with, all holding that change's content, and removes
-  nothing; every change appears exactly once. The order is free, because the
-  policy integrates whichever verified change arrived first;
+  branch is a serial replay of the workload's changes. Leaving out the root
+  and the external commit, the k-th first-parent commit writes exactly the
+  paths of the k-th change to land, each holding exactly the bytes of the
+  revision admitted for it, and nothing else; every change lands once. The
+  admitted revision is the one the promoted validation was submitted with, so
+  a wrong revision is refused even when a later change overwrites it;
 - `stale-ref`: the external commit is an ancestor of the final head;
 - `restart`: it happens only once an attempt is executing (after the second
   integration); every interrupted job's lease expired and the job verified; the

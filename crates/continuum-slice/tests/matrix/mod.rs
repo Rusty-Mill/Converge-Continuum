@@ -29,7 +29,7 @@ use continuum_worker::{
     Assignment, Capabilities, Ending, LocalWorker, Progress, Record, Scheduled, Settled, Worker,
     WorkerError, records,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
@@ -234,6 +234,7 @@ impl Remote for Link {
 #[derive(Clone)]
 struct Promoting {
     validation: Validation,
+    rev: u32,
     job: JobId,
     op: OperationId,
     permit: continuum_authority::Permit,
@@ -245,6 +246,8 @@ enum Stage {
     Pending,
     Validating {
         validation: Box<Validation>,
+        /// The agent's revision this validation's candidate was built from.
+        rev: u32,
         job: JobId,
         submitted: u64,
     },
@@ -262,6 +265,8 @@ struct Item {
     stage: Stage,
     arrived: Option<Instant>,
     integrated: Option<Instant>,
+    /// The revision admitted with the validation that was promoted.
+    admitted_rev: Option<u32>,
     /// Distinct jobs submitted (each is one validation of distinct inputs).
     jobs: Vec<JobId>,
     rebases: u32,
@@ -275,8 +280,13 @@ impl Item {
     }
 
     fn content(&self) -> String {
-        format!("change {} rev {}\n", self.planned.index, self.rev)
+        content(self.planned.index, self.rev)
     }
+}
+
+/// The bytes change `index` writes to each of its paths at revision `rev`.
+pub fn content(index: u32, rev: u32) -> String {
+    format!("change {index} rev {rev}\n")
 }
 
 /// The paths a workload change writes; a change with no path gets one marker
@@ -377,6 +387,7 @@ impl<'a> Driver<'a> {
                 stage: Stage::Pending,
                 arrived: None,
                 integrated: None,
+                admitted_rev: None,
                 jobs: Vec::new(),
                 rebases: 0,
                 landed: None,
@@ -764,6 +775,7 @@ fn revalidate(s: &mut Slice, item: &mut Item, trial: Trial, repeat: bool) {
     }
     item.stage = Stage::Validating {
         validation: Box::new(validation),
+        rev: item.rev,
         job,
         submitted,
     };
@@ -799,6 +811,7 @@ fn next_ready(s: &Slice, items: &[Item]) -> Option<usize> {
 fn start_promotion(s: &mut Slice, item: &mut Item) {
     let Stage::Validating {
         validation,
+        rev,
         job,
         submitted,
     } = item.stage.clone()
@@ -819,6 +832,7 @@ fn start_promotion(s: &mut Slice, item: &mut Item) {
     item.landed = Some(landed_times(s, &job, submitted));
     item.stage = Stage::Promoting(Box::new(Promoting {
         validation: *validation,
+        rev,
         job,
         op,
         permit,
@@ -860,7 +874,11 @@ fn settle_promotion(
         return;
     };
     let Promoting {
-        job, op, permit, ..
+        rev,
+        job,
+        op,
+        permit,
+        ..
     } = *p;
     let phase = s.promotions.get(&op).expect("operation").phase.clone();
     let phase = match phase {
@@ -907,6 +925,7 @@ fn settle_promotion(
                 assert_eq!(integrate(s, &job, &op), Outcome::Duplicate, "recorded once");
             }
             item.integrated = Some(Instant::now());
+            item.admitted_rev = Some(rev);
             item.stage = Stage::Integrated;
         }
         Phase::Diverged { observed } => {
@@ -1087,9 +1106,14 @@ fn finish(d: Driver, makespan: Duration, started: Instant) -> TrialRun {
         contents_ok,
     ));
     correctness.push((
-        "main replays the frozen workload: one commit per change, writing exactly its paths and content".to_owned(),
-        integrated_steps(&s, &head_hex, external.as_ref())
-            .is_some_and(|steps| replays_workload(planned, &steps)),
+        REPLAY_CHECK.to_owned(),
+        replays_workload(
+            &s.repo,
+            &head_hex,
+            planned,
+            &admitted(&items),
+            external.as_ref().map(continuum_git::hex).as_deref(),
+        ),
     ));
     if let Some(ext) = &external {
         let ok = support::run(
@@ -1200,88 +1224,97 @@ fn finish(d: Driver, makespan: Duration, started: Instant) -> TrialRun {
     }
 }
 
-/// What each commit on `head`'s first-parent chain wrote, read from Git
-/// alone and in order; the root and `external` are skipped. `None` when a
-/// commit is not exactly one workload change (see [`replayed`]).
-fn integrated_steps(
-    s: &Slice,
+/// The check [`replays_workload`] makes, as reported.
+const REPLAY_CHECK: &str = "main replays the frozen workload: one commit per change in landing order, writing exactly its paths and its admitted revision's bytes";
+
+/// Each integrated change and the revision admitted for it, in landing order.
+fn admitted(items: &[Item]) -> Vec<(u32, u32)> {
+    let mut landed: Vec<&Item> = items.iter().filter(|i| i.integrated.is_some()).collect();
+    landed.sort_by_key(|i| i.integrated);
+    landed
+        .iter()
+        .filter_map(|i| Some((i.planned.index, i.admitted_rev?)))
+        .collect()
+}
+
+/// Whether `head`'s first-parent chain, read from Git alone, is a serial
+/// replay of the frozen workload. `admitted` gives each change's index and
+/// admitted revision in landing order and must hold every change once. After
+/// the root and leaving out `external`, commit k must write exactly the k-th
+/// change's paths with exactly the bytes of that revision, and nothing else.
+pub fn replays_workload(
+    repo: &support::Repo,
     head: &str,
-    external: Option<&GitObjectId>,
-) -> Option<Vec<(u32, BTreeSet<String>)>> {
-    let external = external.map(continuum_git::hex);
-    let chain = s
-        .repo
-        .git(&["rev-list", "--first-parent", "--reverse", head], b"");
+    workload: &[Planned],
+    admitted: &[(u32, u32)],
+    external: Option<&str>,
+) -> bool {
+    let mut left: BTreeMap<u32, &Planned> = workload.iter().map(|c| (c.index, c)).collect();
+    let mut expected = Vec::new();
+    for (index, rev) in admitted {
+        let Some(change) = left.remove(index) else {
+            return false;
+        };
+        let blob = repo.git(
+            &["hash-object", "--no-filters", "--stdin"],
+            content(*index, *rev).as_bytes(),
+        );
+        let entry = format!("100644 {blob}");
+        let files: BTreeMap<String, String> = written(change)
+            .into_iter()
+            .map(|path| (path, entry.clone()))
+            .collect();
+        expected.push(files);
+    }
+    left.is_empty() && steps(repo, head, external).is_some_and(|steps| steps == expected)
+}
+
+/// What each first-parent commit after the root wrote, `external` left out:
+/// path to mode and blob. `None` when a commit removes a path.
+fn steps(
+    repo: &support::Repo,
+    head: &str,
+    external: Option<&str>,
+) -> Option<Vec<BTreeMap<String, String>>> {
+    let chain = repo.git(&["rev-list", "--first-parent", "--reverse", head], b"");
     let mut commits = chain.lines();
-    let mut before = blobs(s, commits.next()?);
+    let mut before = tree(repo, commits.next()?);
     let mut steps = Vec::new();
     for commit in commits {
-        let after = blobs(s, commit);
-        if external.as_deref() != Some(commit) {
-            steps.push(replayed(s, &before, &after)?);
+        let after = tree(repo, commit);
+        if external != Some(commit) {
+            if before.keys().any(|path| !after.contains_key(path)) {
+                return None;
+            }
+            steps.push(
+                after
+                    .iter()
+                    .filter(|(path, entry)| before.get(*path) != Some(*entry))
+                    .map(|(path, entry)| (path.clone(), entry.clone()))
+                    .collect(),
+            );
         }
         before = after;
     }
     Some(steps)
 }
 
-/// Whether `steps` is a serial replay of the frozen workload: every change
-/// exactly once, in any order, writing exactly the paths it was generated with.
-pub fn replays_workload(workload: &[Planned], steps: &[(u32, BTreeSet<String>)]) -> bool {
-    let mut left: BTreeMap<u32, BTreeSet<String>> = workload
-        .iter()
-        .map(|c| (c.index, written(c).into_iter().collect()))
-        .collect();
-    steps
-        .iter()
-        .all(|(index, paths)| left.remove(index).as_ref() == Some(paths))
-        && left.is_empty()
-}
-
-/// The workload change one commit wrote and the paths it wrote; `None` when
-/// it removed a path or its paths do not all hold one change's content.
-fn replayed(
-    s: &Slice,
-    before: &BTreeMap<String, String>,
-    after: &BTreeMap<String, String>,
-) -> Option<(u32, BTreeSet<String>)> {
-    if before.keys().any(|p| !after.contains_key(p)) {
-        return None;
-    }
-    let wrote: BTreeMap<&String, &String> = after
-        .iter()
-        .filter(|(path, blob)| before.get(*path) != Some(*blob))
-        .collect();
-    let blob = wrote.values().next()?;
-    if wrote.values().any(|b| b != blob) {
-        return None;
-    }
-    let content = s.repo.git(&["cat-file", "blob", blob], b"");
-    let (index, rev) = content
-        .trim_end()
-        .strip_prefix("change ")?
-        .split_once(" rev ")?;
-    rev.parse::<u32>().ok()?;
-    Some((index.parse().ok()?, wrote.into_keys().cloned().collect()))
-}
-
-/// Every path in a commit's tree with its blob id.
-fn blobs(s: &Slice, commit: &str) -> BTreeMap<String, String> {
-    s.repo
-        .git(
-            &[
-                "ls-tree",
-                "-r",
-                "-z",
-                "--format=%(objectname)%x09%(path)",
-                commit,
-            ],
-            b"",
-        )
-        .split('\0')
-        .filter_map(|e| e.split_once('\t'))
-        .map(|(blob, path)| (path.to_owned(), blob.to_owned()))
-        .collect()
+/// Every path in a commit's tree with its mode and blob id.
+fn tree(repo: &support::Repo, commit: &str) -> BTreeMap<String, String> {
+    repo.git(
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--format=%(objectmode) %(objectname)%x09%(path)",
+            commit,
+        ],
+        b"",
+    )
+    .split('\0')
+    .filter_map(|e| e.split_once('\t'))
+    .map(|(entry, path)| (path.to_owned(), entry.to_owned()))
+    .collect()
 }
 
 /// Each path's content from the change integrated last that wrote it.
