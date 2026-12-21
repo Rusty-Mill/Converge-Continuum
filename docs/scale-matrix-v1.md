@@ -83,7 +83,7 @@ three attempts per job:
 | `restart` | after the second integration, once an attempt is executing: journal reopened, pool and projections rebuilt, tasks resubmitted | same job ids; in-flight attempts wait out their lease and run again; jobs rebuilt equal the live ones |
 | `lost-lease` | `worker-1` holds its first assignment past the lease, then returns late | lease expires, the job is aborted and runs on a worker again, the late result is discarded |
 | `stale-ref` | after the first integration an external commit is pushed to the remote | the next promotion diverges, Converge follows the remote and revalidates; the external commit stays |
-| `partition` | at the second promotion the update lands, the reply is lost, and from that send the remote is unreadable for twice the median gate cost | recovery reads the remote back after it heals: `Confirmed`, nothing resent |
+| `partition` | at the second promotion the update lands, the reply is lost, and the next 3 remote reads fail (counted, not timed, so it holds on any host) | recovery reads the remote back after it heals: `Confirmed`, nothing resent |
 | `repeated-delivery` | every commit, definition, submission, pool step, promotion and integration record delivered twice | same change, version and job; a confirmed operation refuses a second send; the second integration record is a `Duplicate` |
 
 ## Correctness, checked on every trial
@@ -108,6 +108,9 @@ From Git, the journal and the admission log, not from the driver's own state:
   draining the pool after the last integration);
 - `partition`: the outage starts at the send, recovery met the unreadable
   remote at least once, and it confirmed with no second send;
+- candidate worktree removal is retried when `git worktree remove` fails
+  while another thread registers a worktree (seen on Windows CI; a
+  `continuum-worktree` race, filed as a follow-up);
 - after the run: a replay equals the live jobs, no promotion is left
   unfinished, no event is rejected and the journal verifies.
 
@@ -161,7 +164,11 @@ rows of one run are within run-to-run spread: an earlier run of the same
 latency p50 6974 s for `disjoint none` (6490 here) and 5570 s for
 `disjoint repeated-delivery` (3768 here).
 
-These runs used a 0.5 s lease allowance, a 1 s probe timeout and check timeouts
+The partition in these runs was timed and began when it was armed, before
+the update was sent, so those runs show the lost reply recovered without a
+resend but not necessarily an unreadable remote after the send; it is now
+counted in reads from the send, and checked. These runs also used a 0.5 s
+lease allowance, a 1 s probe timeout and check timeouts
 of twice the cost plus 1 s. The code now uses 2 s, 5 s and twice the cost plus
 5 s, so the slower Windows runners don't expire healthy attempts. Only the lease
 lengths change: restart and lost-lease rows wait longer for an expired lease,

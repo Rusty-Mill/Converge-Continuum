@@ -173,24 +173,21 @@ fn setup(fault: Fault) -> Setup {
     setup
 }
 
-/// The real remote, with a switchable partition. While it is down reads fail
-/// and updates are not delivered. When armed, the next update is delivered,
-/// its reply is lost, and the remote goes down for `partition_on_send` from
-/// that moment.
+/// The real remote, with a partition counted in reads, so it holds however
+/// slow the host is. When armed, the next update is delivered, its reply is
+/// lost, and the next `partition_on_send` reads fail.
 struct Link {
     inner: GitRemote,
     sent: usize,
-    down_until: Option<Instant>,
-    partition_on_send: Option<Duration>,
-    /// Reads refused while down.
+    partition_on_send: Option<usize>,
+    /// Reads still to refuse.
+    down_reads: usize,
+    /// Reads refused.
     unreadable: usize,
 }
 
-impl Link {
-    fn down(&self) -> bool {
-        self.down_until.is_some_and(|t| Instant::now() < t)
-    }
-}
+/// Reads the partition refuses after the lost reply.
+const PARTITION_READS: usize = 3;
 
 impl Remote for Link {
     fn repository(&self) -> &RepositoryId {
@@ -200,7 +197,8 @@ impl Remote for Link {
         &mut self,
         branch: &continuum_authority::Branch,
     ) -> Result<Option<GitObjectId>, RemoteError> {
-        if self.down() {
+        if self.down_reads > 0 {
+            self.down_reads -= 1;
             self.unreadable += 1;
             return Err(RemoteError("partitioned".into()));
         }
@@ -215,11 +213,8 @@ impl Remote for Link {
         if let Some(down) = self.partition_on_send.take() {
             self.sent += 1;
             let _ = self.inner.compare_and_swap(branch, expected, new);
-            self.down_until = Some(Instant::now() + down);
+            self.down_reads = down;
             return Cas::Unknown("partitioned after send".into());
-        }
-        if self.down() {
-            return Cas::Unknown("partitioned".into());
         }
         self.sent += 1;
         self.inner.compare_and_swap(branch, expected, new)
@@ -386,8 +381,8 @@ impl<'a> Driver<'a> {
         let link = Link {
             inner: s.wire(false).inner,
             sent: 0,
-            down_until: None,
             partition_on_send: None,
+            down_reads: 0,
             unreadable: 0,
         };
         Self {
@@ -520,18 +515,13 @@ impl<'a> Driver<'a> {
         });
     }
 
-    /// The next update lands but its reply is lost, and the remote stays
-    /// unreachable for twice the median gate cost.
+    /// The next update lands, its reply is lost, and the remote refuses the
+    /// next reads.
     fn partition(&mut self) {
-        let down = scaled(
-            self.trial,
-            median_cost(&self.bench.matched.get(self.trial.shape).changes) * 2,
-        );
-        self.link.partition_on_send = Some(down);
+        self.link.partition_on_send = Some(PARTITION_READS);
         self.notes.push(format!(
-            "partition: update {} lands, its reply is lost, remote down {} ms from the send",
-            self.promotions,
-            down.as_millis()
+            "partition: update {} lands, its reply is lost, the next {PARTITION_READS} remote reads fail",
+            self.promotions
         ));
     }
 
