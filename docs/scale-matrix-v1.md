@@ -80,10 +80,10 @@ three attempts per job:
 | Fault | Injected | Expected |
 | --- | --- | --- |
 | `none` | nothing | reference row |
-| `restart` | after the second integration: journal reopened, pool and projections rebuilt, tasks resubmitted | same job ids; in-flight attempts wait out their lease and run again; jobs rebuilt equal the live ones |
+| `restart` | after the second integration, once an attempt is executing: journal reopened, pool and projections rebuilt, tasks resubmitted | same job ids; in-flight attempts wait out their lease and run again; jobs rebuilt equal the live ones |
 | `lost-lease` | `worker-1` holds its first assignment past the lease, then returns late | lease expires, the job is aborted and runs on a worker again, the late result is discarded |
 | `stale-ref` | after the first integration an external commit is pushed to the remote | the next promotion diverges, Converge follows the remote and revalidates; the external commit stays |
-| `partition` | at the second promotion the update lands, the reply is lost and the remote is unreadable for twice the median gate cost | recovery reads the remote back after it heals: `Confirmed`, nothing resent |
+| `partition` | at the second promotion the update lands, the reply is lost, and the next 3 remote reads fail (counted, not timed, so it holds on any host) | recovery reads the remote back after it heals: `Confirmed`, nothing resent |
 | `repeated-delivery` | every commit, definition, submission, pool step, promotion and integration record delivered twice | same change, version and job; a confirmed operation refuses a second send; the second integration record is a `Duplicate` |
 
 ## Correctness, checked on every trial
@@ -91,14 +91,27 @@ three attempts per job:
 From Git, the journal and the admission log, not from the driver's own state:
 
 - every change integrated, one integrated job per change;
-- no inputs validated twice (one passing run per job) and no validation failed
-  for good;
+- no inputs validated twice (one passing run per job); a validation that fails
+  for good aborts the trial (equal inputs are one job, so it would only fail
+  again);
 - the remote branch gained exactly one first-parent commit per integration
   (plus the external one), and one update was sent per integration;
 - each path on the final head holds the content of the change integrated last
   that wrote it;
 - `stale-ref`: the external commit is an ancestor of the final head;
-- `restart`: the jobs rebuilt from the journal equal the live ones;
+- `restart`: it happens only once an attempt is executing (after the second
+  integration); every interrupted job's lease expired and the job verified; the
+  jobs rebuilt from the journal equal the live ones;
+- `lost-lease`: `worker-1`'s first lease (from the pool's dispatch record)
+  expired, its job got a later attempt and verified, and that first lease's
+  result was settled as discarded (the driver keeps every step's progress,
+  draining the pool after the last integration);
+- `partition`: the outage starts at the send, recovery met the unreadable
+  remote at least once, and it confirmed with no second send;
+- the harness retries removing a candidate worktree only when `git worktree
+  remove` fails reading another worktree's `commondir` (seen on Windows CI);
+  any other removal failure fails the trial. This works around, and does not
+  fix, the `continuum-worktree` race tracked as card #1903;
 - after the run: a replay equals the live jobs, no promotion is left
   unfinished, no event is rejected and the journal verifies.
 
@@ -150,7 +163,17 @@ order of magnitude on this host, not a cost model. Differences between fault
 rows of one run are within run-to-run spread: an earlier run of the same
 `500` command (before a behaviour-neutral refactor of the driver) gave
 latency p50 6974 s for `disjoint none` (6490 here) and 5570 s for
-`disjoint repeated-delivery` (3768 here). Latency, queue and execution are workload
+`disjoint repeated-delivery` (3768 here).
+
+The partition in these runs was timed and began when it was armed, before
+the update was sent, so those runs show the lost reply recovered without a
+resend but not necessarily an unreadable remote after the send; it is now
+counted in reads from the send, and checked. These runs also used a 0.5 s
+lease allowance, a 1 s probe timeout and check timeouts
+of twice the cost plus 1 s. The code now uses 2 s, 5 s and twice the cost plus
+5 s, so the slower Windows runners don't expire healthy attempts. Only the lease
+lengths change: restart and lost-lease rows wait longer for an expired lease,
+and nothing else moves. Latency, queue and execution are workload
 seconds; "host ms" is wall time per validation (prepare) and per integration
 (promote).
 
