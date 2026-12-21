@@ -30,10 +30,8 @@ pub const SCHEMA: &str = "continuum-report/v1";
 const PRE_CORRECTION: &str = "#923 matrix before 1c38ce2 (fault-observation corrections)";
 
 /// The #923 matrix reports under `crates/continuum-report/fixtures`, pinned.
-/// The first three are historical: timings, not correctness evidence. The
-/// last is the corrected matrix at main `7837370` (#59 merged, predicates as
-/// of `1c38ce2`): correctness evidence.
-pub const MATRIX_RUNS: [Pinned; 4] = [
+/// All are historical: they give timings, not correctness evidence.
+pub const MATRIX_RUNS: [Pinned; 3] = [
     Pinned {
         file: "m5-matrix-923-12-2-500.md",
         sha256: "ea6586f179f2e4f3c6db74390b395fc57c0e7df03bb3668e38a0d77a35b74257",
@@ -53,13 +51,6 @@ pub const MATRIX_RUNS: [Pinned; 4] = [
         sha256: "78a92abad72c5cf8ec52820aeb1b1654795afa278cc5ce976a4384849ad65add",
         source: Source::Historical {
             produced_by: PRE_CORRECTION,
-        },
-    },
-    Pinned {
-        file: "m5-matrix-923-12-2-500-exact-7837370.md",
-        sha256: "92b41fd167a5b3977e9c053c689f9bbc22b787828b4c47f6e3c0ac2641c50d08",
-        source: Source::Exact {
-            commit: "7837370 (main after #59)",
         },
     },
 ];
