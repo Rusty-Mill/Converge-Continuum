@@ -354,6 +354,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-report"
+version = "0.1.0"
+dependencies = [
+ "continuum-bench",
+ "continuum-experiment",
+ "continuum-history",
+]
+
+[[package]]
 name = "continuum-scheduler"
 version = "0.1.0"
 
