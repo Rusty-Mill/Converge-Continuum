@@ -150,9 +150,9 @@ queue's is over 208 real PRs.
 evidence is insufficient, not because anything failed.
 
 - **Stage 1, shadow: NO-GO** until an exact-source run of the corrected
-  matrix shows every corrected predicate. That decision condition is the only
-  thing to remeasure: once #59 lands, run its matrix at that head, pin the
-  output as `Source::Exact`, and the report re-evaluates. The historical
+  matrix shows every corrected predicate. #59 has landed (main `7837370`);
+  that run is the only thing to remeasure, and it is not part of this PR.
+  Pinned as `Source::Exact`, it makes the report re-evaluate. The historical
   timings need no rerun.
 - **Stage 2, promoting pilot: NO-GO.** It would at most become `GO IF`, with
   every precondition above confirmed by a person.
