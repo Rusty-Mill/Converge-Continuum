@@ -632,6 +632,37 @@ fn a_restarted_pool_recovers_a_job_left_running() {
     release.store(true, Ordering::SeqCst);
 }
 
+/// Windows refuses to delete a directory holding an open file, as a check that
+/// outlives its pool leaves it.
+#[cfg(windows)]
+#[test]
+fn a_leftover_still_in_use_is_cleared_once_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bench = Bench::new();
+    let leftover = bench.scratch().join("attempt-old-1");
+    std::fs::create_dir_all(&leftover).expect("leftover");
+    let open = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(leftover.join("held"))
+        .expect("hold a file open");
+
+    let mut journal = bench.journal();
+    let mut pool = bench.pool(&journal, vec![bench.worker("local/0", Mode::Real)], CONFIG);
+    assert_eq!(pool.leftovers(), std::slice::from_ref(&leftover));
+    let id = pool
+        .submit(&mut journal, bench.single(), slot())
+        .expect("submit");
+    drive(&mut pool, &mut journal, |p| verified(p, &id));
+    assert_eq!(pool.leftovers(), std::slice::from_ref(&leftover));
+
+    drop(open);
+    pool.step(&mut journal).expect("step");
+    assert!(pool.leftovers().is_empty());
+    assert_eq!(bench.workspaces(), 0);
+}
+
 #[test]
 fn tampered_logs_are_refused_and_never_recorded() {
     let bench = Bench::new();

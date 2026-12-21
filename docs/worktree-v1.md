@@ -60,6 +60,14 @@ the worktree path differs.
 (`git worktree remove --force`). Drop does the same as a fallback, but it cannot
 report a failure.
 
+`git worktree add` and `remove` read every registered worktree's administrative
+files without locking, so one can fail on another's half-written or half-deleted
+registration (`failed to read .git/worktrees/<other>/commondir`). Both therefore
+run under an exclusive OS file lock on `<git-common-dir>/continuum-worktree.lock`:
+candidates of one repository can be prepared and removed concurrently, from any
+thread or process using this crate. Only these two commands hold it; planning and
+materializing still run in parallel.
+
 `check_expected_base(repo, reference, candidate)` resolves a ref such as
 `refs/heads/main` and returns `Current` or `Moved { actual }`. It is the
 precondition a promotion must re-check atomically. It is not the promotion, and
@@ -69,6 +77,7 @@ it writes nothing.
 
 The adapter writes only:
 - the worktree's administrative files under `<git-dir>/worktrees/<name>/`, including its own detached `HEAD` and index,
+- the empty lock file `<git-common-dir>/continuum-worktree.lock`, which is never deleted,
 - tree objects that `write-tree` creates,
 - the files in the worktree.
 
@@ -107,6 +116,8 @@ adapter: `continuum-closure` refuses to resolve it (`MissingRequired`).
   tree, and therefore the `Candidate`, is the same on every platform.
 - If a process dies before `remove`, its registration is left behind. Once the
   directory is gone, `git worktree prune` clears it.
+- The lock only excludes this crate. A `git worktree add` or `remove` run by
+  anything else at the same moment can still make a call fail with `Command`.
 - Application is exact, path-level application. Textual merging of a path that
   both the change and the newer mainline touched is not attempted; it is a
   `Conflict`.

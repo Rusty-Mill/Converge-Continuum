@@ -121,6 +121,8 @@ pub struct Pool {
     /// The last deferral journaled per job, so a repeat is not journaled again.
     deferred: BTreeMap<JobId, Deferral>,
     scratch: PathBuf,
+    /// Workspaces of ended attempts that something still had open.
+    leftovers: Vec<PathBuf>,
     config: Config,
 }
 
@@ -128,7 +130,9 @@ impl Pool {
     /// A pool over `coordinator` (already loaded from `journal`).
     ///
     /// `scratch` belongs to this pool alone: workspaces a previous pool left
-    /// behind in it (a crash) are deleted here.
+    /// behind in it (a crash) are deleted here, or, while a process of that
+    /// pool still has one open, by a later [`Pool::step`]. An attempt never
+    /// reuses a workspace, so a leftover does not hold up new work.
     pub fn new(
         journal: &Journal,
         coordinator: Coordinator,
@@ -149,7 +153,7 @@ impl Pool {
         let scratch = std::path::absolute(scratch).map_err(|e| io_error("resolve", scratch, e))?;
         std::fs::create_dir_all(&scratch).map_err(|e| io_error("create", &scratch, e))?;
         let scheduler = Scheduler::new(config.policy.clone()).map_err(PoolError::Scheduler)?;
-        clear_leftovers(&scratch)?;
+        let leftovers = clear_leftovers(&scratch)?;
         Ok(Self {
             store: EvidenceStore::load(journal).map_err(PoolError::Store)?,
             coordinator,
@@ -165,6 +169,7 @@ impl Pool {
             holds: Vec::new(),
             deferred: BTreeMap::new(),
             scratch,
+            leftovers,
             config,
         })
     }
@@ -176,6 +181,12 @@ impl Pool {
     /// The scheduler: request status and free budget per class.
     pub fn scheduler(&self) -> &Scheduler {
         &self.scheduler
+    }
+
+    /// Workspaces of ended attempts that could not be deleted yet because
+    /// something still has them open. Each step tries again.
+    pub fn leftovers(&self) -> &[PathBuf] {
+        &self.leftovers
     }
 
     /// Attempts running now.
@@ -275,6 +286,7 @@ impl Pool {
             ..Progress::default()
         };
         self.signal();
+        self.sweep()?;
         for index in 0..self.slots.len() {
             let finished = self.slots[index]
                 .running
@@ -486,8 +498,29 @@ impl Pool {
             };
             self.report(journal, lease, verdict)?
         };
-        remove_workspace(&running.workspace)?;
+        self.discard(running.workspace)?;
         Ok(settled)
+    }
+
+    /// Delete an ended attempt's workspace, or keep it for a later step.
+    fn discard(&mut self, workspace: PathBuf) -> Result<(), PoolError> {
+        if !remove_workspace(&workspace)? {
+            self.leftovers.push(workspace);
+        }
+        Ok(())
+    }
+
+    /// Try the leftovers again.
+    fn sweep(&mut self) -> Result<(), PoolError> {
+        let mut index = 0;
+        while index < self.leftovers.len() {
+            if remove_workspace(&self.leftovers[index])? {
+                self.leftovers.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Record the evidence if it is complete, exact and intact, and decide.
@@ -606,7 +639,7 @@ impl Pool {
             Err(source) => {
                 self.coordinator
                     .fail(journal, &lease, name("spawn-failed")?)?;
-                remove_workspace(&workspace)?;
+                self.discard(workspace.clone())?;
                 return Err(io_error("spawn worker thread", &workspace, source));
             }
         };
@@ -675,25 +708,46 @@ fn io_error(op: &'static str, path: &Path, source: io::Error) -> PoolError {
     }
 }
 
-fn remove_workspace(path: &Path) -> Result<(), PoolError> {
+/// Delete `path`. False if something still has it open; gone already is fine.
+fn remove_workspace(path: &Path) -> Result<bool, PoolError> {
     match std::fs::remove_dir_all(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error("remove", path, e)),
-        _ => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) if in_use(&e) => Ok(false),
+        Err(e) => Err(io_error("remove", path, e)),
     }
 }
 
-/// Delete every attempt workspace a previous pool left in `scratch`.
-fn clear_leftovers(scratch: &Path) -> Result<(), PoolError> {
+/// Whether a directory could not be deleted because a process is still using
+/// it: a run being killed, or one a crashed pool left behind. Unix only fails
+/// when files appear during the deletion; Windows refuses to delete an open
+/// file or a process's current directory (sharing violation) and reports one
+/// already being deleted, or a running program, as access denied.
+fn in_use(error: &io::Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    error.kind() == io::ErrorKind::DirectoryNotEmpty
+        || cfg!(windows)
+            && matches!(
+                error.raw_os_error(),
+                Some(ACCESS_DENIED | SHARING_VIOLATION)
+            )
+}
+
+/// Delete every attempt workspace a previous pool left in `scratch`; returns
+/// those still in use.
+fn clear_leftovers(scratch: &Path) -> Result<Vec<PathBuf>, PoolError> {
+    let mut in_use = Vec::new();
     let entries = std::fs::read_dir(scratch).map_err(|e| io_error("list", scratch, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| io_error("list", scratch, e))?;
-        if entry
+        let ours = entry
             .file_name()
             .to_string_lossy()
-            .starts_with(WORKSPACE_PREFIX)
-        {
-            remove_workspace(&entry.path())?;
+            .starts_with(WORKSPACE_PREFIX);
+        if ours && !remove_workspace(&entry.path())? {
+            in_use.push(entry.path());
         }
     }
-    Ok(())
+    Ok(in_use)
 }
