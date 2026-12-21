@@ -41,9 +41,11 @@ impl Registry {
     /// The lock, held until the file is dropped. The file is never deleted: a
     /// waiter could hold the lock of the deleted one.
     fn hold(&self) -> Result<File, Error> {
+        // Not `append`: Windows denies locking a handle opened only to append.
         let file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(false)
             .open(&self.lock)?;
         file.lock()?;
         Ok(file)

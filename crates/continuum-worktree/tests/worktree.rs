@@ -419,7 +419,7 @@ fn removal_waits_for_a_half_written_registration() {
 
     let git_dir = repo.dir().join(".git");
     let lock = std::fs::File::options()
-        .append(true)
+        .write(true)
         .open(git_dir.join("continuum-worktree.lock"))
         .expect("lock file");
     lock.lock().expect("lock");
