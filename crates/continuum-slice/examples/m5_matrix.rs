@@ -40,6 +40,7 @@ fn main() {
     let env = environment();
     let mut out = String::new();
     let _ = writeln!(out, "# M5 matrix\n\n- command: `{}`", command(&bench, us));
+    let _ = writeln!(out, "- source: {}", source_commit());
     for (k, v) in &env {
         let _ = writeln!(out, "- {k}: {v}");
     }
@@ -70,15 +71,17 @@ fn main() {
                 r.trial.fault.name()
             );
         }
+    }
+    out.push_str("\n## Correctness checks\n");
+    for r in &runs {
+        let _ = writeln!(
+            out,
+            "\n### {} {}\n",
+            r.trial.shape.name(),
+            r.trial.fault.name()
+        );
         for (what, ok) in &r.correctness {
-            if !ok {
-                let _ = writeln!(
-                    out,
-                    "- {} {}: FAILED {what}",
-                    r.trial.shape.name(),
-                    r.trial.fault.name()
-                );
-            }
+            let _ = writeln!(out, "- {}: {what}", if *ok { "pass" } else { "FAILED" });
         }
     }
     for shape in [Shape::Disjoint, Shape::Overlapping] {

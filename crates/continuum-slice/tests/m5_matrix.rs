@@ -8,6 +8,7 @@ mod slice;
 use continuum_bench::compare;
 use continuum_bench::workload::Shape;
 use matrix::*;
+use std::collections::BTreeSet;
 
 /// A small frozen workload, fast enough for CI: 6 changes, 2 hot paths, a
 /// quarter of a millisecond per workload second.
@@ -136,4 +137,30 @@ fn trials_compare_with_the_frozen_baseline_and_each_other() {
             .iter()
             .any(|d| d.key == "policy.fault" && d.role == compare::Role::Treatment)
     );
+}
+
+#[test]
+fn only_a_full_replay_of_the_frozen_workload_matches_it() {
+    let bench = bench();
+    for shape in [Shape::Disjoint, Shape::Overlapping] {
+        let workload = &bench.matched.get(shape).changes;
+        let steps: Vec<_> = workload
+            .iter()
+            .map(|c| (c.index, written(c).into_iter().collect::<BTreeSet<_>>()))
+            .collect();
+        assert!(replays_workload(workload, &steps));
+        let mut reordered = steps.clone();
+        reordered.reverse();
+        assert!(replays_workload(workload, &reordered), "any serial order");
+
+        let mut extra_path = steps.clone();
+        extra_path[0].1.insert("not/in/the/workload".into());
+        let mut lost_path = steps.clone();
+        lost_path[0].1.pop_first();
+        let mut twice = steps.clone();
+        twice.push(steps[0].clone());
+        for wrong in [&extra_path, &lost_path, &twice, &steps[1..].to_vec()] {
+            assert!(!replays_workload(workload, wrong), "{wrong:?}");
+        }
+    }
 }

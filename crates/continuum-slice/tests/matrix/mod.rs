@@ -29,7 +29,7 @@ use continuum_worker::{
     Assignment, Capabilities, Ending, LocalWorker, Progress, Record, Scheduled, Settled, Worker,
     WorkerError, records,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
@@ -270,18 +270,22 @@ struct Item {
 }
 
 impl Item {
-    /// The paths this change writes; a change with no path gets one marker
-    /// file so it has a commit (its own, so overlap is unchanged).
     fn paths(&self) -> Vec<String> {
-        if self.planned.paths.is_empty() {
-            return vec![format!("c{}/.marker", self.planned.index)];
-        }
-        self.planned.paths.clone()
+        written(&self.planned)
     }
 
     fn content(&self) -> String {
         format!("change {} rev {}\n", self.planned.index, self.rev)
     }
+}
+
+/// The paths a workload change writes; a change with no path gets one marker
+/// file so it has a commit (its own, so overlap is unchanged).
+pub fn written(change: &Planned) -> Vec<String> {
+    if change.paths.is_empty() {
+        return vec![format!("c{}/.marker", change.index)];
+    }
+    change.paths.clone()
 }
 
 /// What one trial observed.
@@ -1082,6 +1086,11 @@ fn finish(d: Driver, makespan: Duration, started: Instant) -> TrialRun {
         "main holds each path's last integrated content".to_owned(),
         contents_ok,
     ));
+    correctness.push((
+        "main replays the frozen workload: one commit per change, writing exactly its paths and content".to_owned(),
+        integrated_steps(&s, &head_hex, external.as_ref())
+            .is_some_and(|steps| replays_workload(planned, &steps)),
+    ));
     if let Some(ext) = &external {
         let ok = support::run(
             &s.repo.dir(),
@@ -1191,6 +1200,90 @@ fn finish(d: Driver, makespan: Duration, started: Instant) -> TrialRun {
     }
 }
 
+/// What each commit on `head`'s first-parent chain wrote, read from Git
+/// alone and in order; the root and `external` are skipped. `None` when a
+/// commit is not exactly one workload change (see [`replayed`]).
+fn integrated_steps(
+    s: &Slice,
+    head: &str,
+    external: Option<&GitObjectId>,
+) -> Option<Vec<(u32, BTreeSet<String>)>> {
+    let external = external.map(continuum_git::hex);
+    let chain = s
+        .repo
+        .git(&["rev-list", "--first-parent", "--reverse", head], b"");
+    let mut commits = chain.lines();
+    let mut before = blobs(s, commits.next()?);
+    let mut steps = Vec::new();
+    for commit in commits {
+        let after = blobs(s, commit);
+        if external.as_deref() != Some(commit) {
+            steps.push(replayed(s, &before, &after)?);
+        }
+        before = after;
+    }
+    Some(steps)
+}
+
+/// Whether `steps` is a serial replay of the frozen workload: every change
+/// exactly once, in any order, writing exactly the paths it was generated with.
+pub fn replays_workload(workload: &[Planned], steps: &[(u32, BTreeSet<String>)]) -> bool {
+    let mut left: BTreeMap<u32, BTreeSet<String>> = workload
+        .iter()
+        .map(|c| (c.index, written(c).into_iter().collect()))
+        .collect();
+    steps
+        .iter()
+        .all(|(index, paths)| left.remove(index).as_ref() == Some(paths))
+        && left.is_empty()
+}
+
+/// The workload change one commit wrote and the paths it wrote; `None` when
+/// it removed a path or its paths do not all hold one change's content.
+fn replayed(
+    s: &Slice,
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> Option<(u32, BTreeSet<String>)> {
+    if before.keys().any(|p| !after.contains_key(p)) {
+        return None;
+    }
+    let wrote: BTreeMap<&String, &String> = after
+        .iter()
+        .filter(|(path, blob)| before.get(*path) != Some(*blob))
+        .collect();
+    let blob = wrote.values().next()?;
+    if wrote.values().any(|b| b != blob) {
+        return None;
+    }
+    let content = s.repo.git(&["cat-file", "blob", blob], b"");
+    let (index, rev) = content
+        .trim_end()
+        .strip_prefix("change ")?
+        .split_once(" rev ")?;
+    rev.parse::<u32>().ok()?;
+    Some((index.parse().ok()?, wrote.into_keys().cloned().collect()))
+}
+
+/// Every path in a commit's tree with its blob id.
+fn blobs(s: &Slice, commit: &str) -> BTreeMap<String, String> {
+    s.repo
+        .git(
+            &[
+                "ls-tree",
+                "-r",
+                "-z",
+                "--format=%(objectname)%x09%(path)",
+                commit,
+            ],
+            b"",
+        )
+        .split('\0')
+        .filter_map(|e| e.split_once('\t'))
+        .map(|(blob, path)| (path.to_owned(), blob.to_owned()))
+        .collect()
+}
+
 /// Each path's content from the change integrated last that wrote it.
 fn last_writers(items: &[Item]) -> BTreeMap<String, String> {
     let mut order: Vec<&Item> = items.iter().filter(|i| i.integrated.is_some()).collect();
@@ -1279,6 +1372,26 @@ pub fn command(bench: &Bench, us_per_s: u64) -> String {
         "cargo run --locked --release -p continuum-slice --example m5_matrix -- {} {} {} {us_per_s}",
         s.seed, s.changes, s.shared_paths
     )
+}
+
+/// The commit this source was checked out at, `-dirty` when tracked files
+/// differ from it: what a pinned run was produced by.
+pub fn source_commit() -> String {
+    std::process::Command::new("git")
+        .args([
+            "describe",
+            "--always",
+            "--abbrev=40",
+            "--exclude=*",
+            "--dirty",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or("unknown".into(), |o| {
+            String::from_utf8_lossy(&o.stdout).trim().to_owned()
+        })
 }
 
 /// The host, as far as the run can tell.
