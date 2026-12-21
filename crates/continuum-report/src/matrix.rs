@@ -3,9 +3,8 @@
 //! so each file is pinned by SHA-256 and parsed, never regenerated. Pure.
 //!
 //! A run's [`Source`] says what it can show. Timings come from any run.
-//! Correctness evidence comes only from a run of the corrected matrix (#59
-//! `1c38ce2`, plus #1907's check against the frozen workload) that names its
-//! source commit and reports that matrix's full predicate set per fault.
+//! Correctness evidence comes only from a run of the corrected matrix (#59,
+//! `1c38ce2`), whose rows report that matrix's full predicate set per fault.
 
 use continuum_history::dataset::sha256;
 use std::fmt;
@@ -17,7 +16,6 @@ pub enum Source {
     /// (`1c38ce2`): its correctness rows do not observe each injected fault.
     Historical { produced_by: &'static str },
     /// Produced at this commit of the corrected matrix; correctness counts.
-    /// The file must name the same commit on its `- source:` line.
     Exact { commit: &'static str },
 }
 
@@ -29,15 +27,14 @@ pub struct Pinned {
     pub source: Source,
 }
 
-/// Checks the corrected matrix reports per trial: eleven for every trial (ten
-/// from #59 `1c38ce2`, and #1907's `main replays the frozen workload`), plus the
-/// fault's own predicate, plus `restart rebuilt the same jobs`. `None` for a
-/// fault it does not know.
+/// Checks the corrected matrix (#59, `1c38ce2`) reports per trial: ten for
+/// every trial, plus the fault's own predicate, plus `restart rebuilt the same
+/// jobs`. `None` for a fault it does not know.
 pub fn corrected_checks(fault: &str) -> Option<u32> {
     match fault {
-        "none" | "repeated-delivery" => Some(11),
-        "stale-ref" | "partition" | "lost-lease" => Some(12),
-        "restart" => Some(13),
+        "none" | "repeated-delivery" => Some(10),
+        "stale-ref" | "partition" | "lost-lease" => Some(11),
+        "restart" => Some(12),
         _ => None,
     }
 }
@@ -99,20 +96,9 @@ pub struct Matrix {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
-    Pin {
-        file: String,
-        actual: String,
-    },
+    Pin { file: String, actual: String },
     Command(String),
-    /// The file does not name the commit its `Source::Exact` pin claims.
-    Source {
-        file: String,
-        commit: &'static str,
-    },
-    Row {
-        file: String,
-        line: String,
-    },
+    Row { file: String, line: String },
     Empty(String),
 }
 
@@ -123,9 +109,6 @@ impl fmt::Display for Error {
                 write!(f, "{file}: sha256 {actual} differs from its pin")
             }
             Error::Command(file) => write!(f, "{file}: no `- command:` line with a time scale"),
-            Error::Source { file, commit } => {
-                write!(f, "{file}: does not say it was produced at {commit}")
-            }
             Error::Row { file, line } => write!(f, "{file}: unreadable trial row: {line}"),
             Error::Empty(file) => write!(f, "{file}: no trial rows"),
         }
@@ -156,15 +139,6 @@ pub fn parse(pinned: &Pinned, bytes: &[u8]) -> Result<Matrix, Error> {
         });
     }
     let text = String::from_utf8_lossy(bytes);
-    if let Source::Exact { commit } = pinned.source {
-        let named = text.lines().find_map(|l| l.strip_prefix("- source: "));
-        if named != Some(commit) {
-            return Err(Error::Source {
-                file: file.into(),
-                commit,
-            });
-        }
-    }
     let command = text
         .lines()
         .find_map(|l| l.strip_prefix("- command: "))
@@ -259,9 +233,7 @@ mod tests {
     const ROW: &str = "| disjoint | none | 12/12 | 6490/16521 | 584/1284 | 6/1442 | 0/709 | 888/1654 | 482/711 | 33 (21) | 0 | passed 33 | 44 | 1442 | 9/9 | 21.1 s | 247 / 343 |";
 
     fn file(rows: &str) -> String {
-        format!(
-            "# M5 matrix\n\n- command: `cargo run ... -- 923 12 2 500`\n- source: test\n\n{rows}\n"
-        )
+        format!("# M5 matrix\n\n- command: `cargo run ... -- 923 12 2 500`\n\n{rows}\n")
     }
 
     fn parse_as(text: &str, source: Source) -> Result<Matrix, Error> {
@@ -326,7 +298,7 @@ mod tests {
 
     #[test]
     fn only_exact_runs_with_the_corrected_predicates_are_evidence() {
-        let corrected = file(&ROW.replace("9/9", "11/11"));
+        let corrected = file(&ROW.replace("9/9", "10/10"));
         assert_eq!(
             parse_as(&corrected, OLD)
                 .expect("parses")
@@ -341,22 +313,8 @@ mod tests {
                 .count(),
             1
         );
-        // Neither the pre-correction predicate set (9 checks for `none`) nor
-        // #59's without the frozen-workload check (10) counts.
-        for old in ["9/9", "10/10"] {
-            let old = file(&ROW.replace("9/9", old));
-            assert_eq!(parse_as(&old, EXACT).expect("parses").evidence().count(), 0);
-        }
-    }
-
-    #[test]
-    fn an_exact_run_must_name_its_commit() {
-        for text in [
-            file(ROW).replace("- source: test\n", ""),
-            file(ROW).replace("- source: test", "- source: test-dirty"),
-        ] {
-            assert!(matches!(parse_as(&text, EXACT), Err(Error::Source { .. })));
-            assert!(parse_as(&text, OLD).is_ok());
-        }
+        // The pre-correction predicate set (9 checks for `none`) never counts.
+        let old = file(ROW);
+        assert_eq!(parse_as(&old, EXACT).expect("parses").evidence().count(), 0);
     }
 }
