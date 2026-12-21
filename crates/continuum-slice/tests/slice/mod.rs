@@ -696,20 +696,26 @@ impl Slice {
     /// registered worktree's metadata, so it can fail while a worker thread is
     /// registering another one (seen on Windows CI); any other failure stays
     /// fatal after the retries.
+    /// Retry only the sibling-removal race (#1903): git fails reading another
+    /// worktree's admin files while that worktree is being removed. Any other
+    /// failure, first or on retry, panics with its own message.
     fn remove_worktree_again(&self, path: &Path, first: &str) {
+        let raced = |message: &str| message.contains("commondir");
+        assert!(raced(first), "remove {}: {first}", path.display());
         for _ in 0..50 {
             std::thread::sleep(Duration::from_millis(50));
-            let removed = support::run(
+            match support::run(
                 &self.repo.dir(),
                 &["worktree", "remove", "--force", path_str(path)],
                 b"",
                 None,
-            );
-            if removed.is_ok() || !path.exists() {
-                return;
+            ) {
+                Ok(_) => return,
+                Err(e) if raced(&e) => continue,
+                Err(e) => panic!("remove {} on retry: {e}", path.display()),
             }
         }
-        panic!("remove {}: {first}", path.display());
+        panic!("remove {}: still racing after retries: {first}", path.display());
     }
 
     /// Cargo metadata at `revision`, from a clean detached worktree.

@@ -108,9 +108,10 @@ From Git, the journal and the admission log, not from the driver's own state:
   draining the pool after the last integration);
 - `partition`: the outage starts at the send, recovery met the unreadable
   remote at least once, and it confirmed with no second send;
-- candidate worktree removal is retried when `git worktree remove` fails
-  while another thread registers a worktree (seen on Windows CI; a
-  `continuum-worktree` race, filed as a follow-up);
+- the harness retries removing a candidate worktree only when `git worktree
+  remove` fails reading another worktree's `commondir` (seen on Windows CI);
+  any other removal failure fails the trial. This works around, and does not
+  fix, the `continuum-worktree` race tracked as card #1903;
 - after the run: a replay equals the live jobs, no promotion is left
   unfinished, no event is rejected and the journal verifies.
 
