@@ -170,7 +170,7 @@ pub fn correctness(arms: &[ArmResult], matrices: &[Matrix]) -> Criterion {
     };
     Criterion {
         name: "correctness",
-        rule: "an exact-source run of the corrected #923 matrix (#59 1c38ce2 predicates) covers every shape and fault and passes every check; no #923 trial fails; no #922 run breaks a scheduler invariant".into(),
+        rule: "an exact-source run of the corrected #923 matrix (#59 1c38ce2 and #1907 predicates) covers every shape and fault and passes every check, including that main equals a replay of the frozen workload; no #923 trial fails; no #922 run breaks a scheduler invariant".into(),
         observed: format!(
             "{}/{} shape-fault cells with corrected-predicate evidence; {failed} failed trials; {violations} invariant violations",
             covered.len(),
@@ -237,7 +237,7 @@ mod tests {
         }
     }
 
-    const FAULTS: [(&str, u32); 2] = [("none", 10), ("restart", 12)];
+    const FAULTS: [(&str, u32); 2] = [("none", 11), ("restart", 13)];
 
     /// A matrix whose rows report `checks(fault)` checks, `passed` of them passing.
     fn run(source: Source, checks: impl Fn(u32) -> u32, passed: impl Fn(u32) -> u32) -> Matrix {
@@ -251,7 +251,7 @@ mod tests {
                 )
             })
             .collect();
-        let text = format!("- command: `x -- 923 12 2 10000`\n{rows}");
+        let text = format!("- command: `x -- 923 12 2 10000`\n- source: test\n{rows}");
         let pinned = Pinned {
             file: "t",
             sha256: Box::leak(sha256(text.as_bytes()).into_boxed_str()),

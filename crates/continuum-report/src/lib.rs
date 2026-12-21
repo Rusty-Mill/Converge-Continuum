@@ -25,13 +25,14 @@ use std::path::Path;
 /// Report schema, printed first.
 pub const SCHEMA: &str = "continuum-report/v1";
 
-/// Every pinned run predates #59's `1c38ce2`: the 0.5 and 2 ms runs came from
+/// The historical runs predate #59's `1c38ce2`: the 0.5 and 2 ms runs came from
 /// #923's thread, the 10 ms run from this branch at #59's `777a033`.
 const PRE_CORRECTION: &str = "#923 matrix before 1c38ce2 (fault-observation corrections)";
 
 /// The #923 matrix reports under `crates/continuum-report/fixtures`, pinned.
-/// All are historical: they give timings, not correctness evidence.
-pub const MATRIX_RUNS: [Pinned; 3] = [
+/// The first three are historical: they give timings, not correctness
+/// evidence. The last (#1907) is the correctness evidence.
+pub const MATRIX_RUNS: [Pinned; 4] = [
     Pinned {
         file: "m5-matrix-923-12-2-500.md",
         sha256: "ea6586f179f2e4f3c6db74390b395fc57c0e7df03bb3668e38a0d77a35b74257",
@@ -51,6 +52,13 @@ pub const MATRIX_RUNS: [Pinned; 3] = [
         sha256: "78a92abad72c5cf8ec52820aeb1b1654795afa278cc5ce976a4384849ad65add",
         source: Source::Historical {
             produced_by: PRE_CORRECTION,
+        },
+    },
+    Pinned {
+        file: "m5-matrix-923-12-2-500-exact-e7608ba.md",
+        sha256: "eec151e6e8a53f648c4276d0567e4f9fa609bb79403f2479162c1119ea3c3c02",
+        source: Source::Exact {
+            commit: "e7608ba366d905ef6a4adbda075aa72e5d782529",
         },
     },
 ];

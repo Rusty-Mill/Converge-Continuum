@@ -1,9 +1,13 @@
 //! The #924 report over the pinned inputs: reproducible bytes, sections kept
 //! apart, and a recommendation that never reaches stage 3.
 
-use continuum_report::verdict::{Decision, Status};
+use continuum_bench::frozen::{Frozen, Paths};
+use continuum_bench::workload::{self, Empirical, Shape, Spec};
+use continuum_report::matrix::{Matrix, Source};
+use continuum_report::verdict::{self, Decision, Status};
 use continuum_report::{MATRIX_RUNS, Report, render};
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {
@@ -94,11 +98,62 @@ fn copy_dir(from: &Path, to: &Path) {
 #[test]
 fn the_historical_fixtures_cannot_produce_go() {
     let r = report();
-    let correctness = r
-        .criteria
+    let historical: Vec<Matrix> = r
+        .matrices
         .iter()
-        .find(|c| c.name == "correctness")
-        .expect("correctness");
+        .filter(|m| matches!(m.source, Source::Historical { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(historical.len(), 3);
+    let c = verdict::criteria(&r.baseline, &r.arms, &historical).expect("criteria");
+    let correctness = c.iter().find(|c| c.name == "correctness").expect("one");
     assert_eq!(correctness.status, Status::Insufficient);
-    assert!(r.stages.iter().all(|s| s.decision == Decision::NoGo));
+    assert!(
+        verdict::stages(&c)
+            .iter()
+            .all(|s| s.decision == Decision::NoGo)
+    );
+}
+
+/// The exact-source run (#1907) ran the workload the frozen baseline
+/// generates, and every trial reports the full corrected predicate set.
+#[test]
+fn the_exact_run_covers_the_frozen_workload() {
+    let r = report();
+    let exact: Vec<&Matrix> = r
+        .matrices
+        .iter()
+        .filter(|m| matches!(m.source, Source::Exact { .. }))
+        .collect();
+    let [exact] = exact.as_slice() else {
+        panic!("one exact run, got {}", exact.len());
+    };
+    assert_eq!(exact.evidence().count(), 12);
+
+    let frozen = Frozen::load(&Paths::in_repo(&root())).expect("frozen baseline");
+    let spec = Spec {
+        seed: 923,
+        changes: NonZeroU32::new(12).expect("changes"),
+        shared_paths: NonZeroU32::new(2).expect("shared"),
+    };
+    let empirical = Empirical::from_frozen(&frozen).expect("distributions");
+    let matched = workload::generate(&spec, &empirical);
+    let file = root()
+        .join("crates/continuum-report/fixtures")
+        .join(&exact.file);
+    let text = fs::read_to_string(file).expect("fixture");
+    for shape in [Shape::Disjoint, Shape::Overlapping] {
+        let pin = matched.pin(shape);
+        let line = format!("  workload {} sha256 {}", pin.id, pin.sha256);
+        assert!(text.lines().any(|l| l == line), "{line}");
+    }
+    let replayed = text
+        .lines()
+        .filter(|l| {
+            l.starts_with("- pass: main replays the frozen workload")
+                && l.ends_with("its admitted revision's bytes")
+        })
+        .count();
+    assert_eq!(replayed, 12);
+    assert!(!text.contains("FAILED"));
 }
