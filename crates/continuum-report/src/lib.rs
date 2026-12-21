@@ -18,27 +18,41 @@ pub mod verdict;
 
 use continuum_bench::frozen::{self, Frozen, Paths};
 use continuum_experiment::run;
+use matrix::{Pinned, Source};
 use std::fmt;
 use std::path::Path;
 
 /// Report schema, printed first.
 pub const SCHEMA: &str = "continuum-report/v1";
 
-/// The #923 matrix reports, by file under `crates/continuum-report/fixtures`,
-/// with their SHA-256 pins.
-pub const MATRIX_RUNS: [(&str, &str); 3] = [
-    (
-        "m5-matrix-923-12-2-500.md",
-        "ea6586f179f2e4f3c6db74390b395fc57c0e7df03bb3668e38a0d77a35b74257",
-    ),
-    (
-        "m5-matrix-923-12-2-2000.md",
-        "11d5405300b5993079745a6cf55837909e75ad2da5feacec7ad1b18589923646",
-    ),
-    (
-        "m5-matrix-923-12-2-10000.md",
-        "78a92abad72c5cf8ec52820aeb1b1654795afa278cc5ce976a4384849ad65add",
-    ),
+/// Every pinned run predates #59's `1c38ce2`: the 0.5 and 2 ms runs came from
+/// #923's thread, the 10 ms run from this branch at #59's `777a033`.
+const PRE_CORRECTION: &str = "#923 matrix before 1c38ce2 (fault-observation corrections)";
+
+/// The #923 matrix reports under `crates/continuum-report/fixtures`, pinned.
+/// All are historical: they give timings, not correctness evidence.
+pub const MATRIX_RUNS: [Pinned; 3] = [
+    Pinned {
+        file: "m5-matrix-923-12-2-500.md",
+        sha256: "ea6586f179f2e4f3c6db74390b395fc57c0e7df03bb3668e38a0d77a35b74257",
+        source: Source::Historical {
+            produced_by: PRE_CORRECTION,
+        },
+    },
+    Pinned {
+        file: "m5-matrix-923-12-2-2000.md",
+        sha256: "11d5405300b5993079745a6cf55837909e75ad2da5feacec7ad1b18589923646",
+        source: Source::Historical {
+            produced_by: PRE_CORRECTION,
+        },
+    },
+    Pinned {
+        file: "m5-matrix-923-12-2-10000.md",
+        sha256: "78a92abad72c5cf8ec52820aeb1b1654795afa278cc5ce976a4384849ad65add",
+        source: Source::Historical {
+            produced_by: PRE_CORRECTION,
+        },
+    },
 ];
 
 /// Everything the report shows.
@@ -83,11 +97,11 @@ impl Report {
         let dir = root.join("crates/continuum-report/fixtures");
         let matrices = MATRIX_RUNS
             .iter()
-            .map(|(file, pin)| {
-                let path = dir.join(file);
+            .map(|pinned| {
+                let path = dir.join(pinned.file);
                 let bytes =
                     std::fs::read(&path).map_err(|e| Error::Read(path.display().to_string(), e))?;
-                matrix::parse(file, pin, &bytes).map_err(Error::Matrix)
+                matrix::parse(pinned, &bytes).map_err(Error::Matrix)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let baseline = baseline::build(&frozen).ok_or(Error::Empty("baseline latency"))?;

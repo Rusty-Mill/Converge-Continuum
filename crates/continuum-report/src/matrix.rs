@@ -1,9 +1,43 @@
 //! Observed #923 matrix runs, read from their pinned report files. One host,
 //! one run per scale: these are experimental results, not reproducible bytes,
 //! so each file is pinned by SHA-256 and parsed, never regenerated. Pure.
+//!
+//! A run's [`Source`] says what it can show. Timings come from any run.
+//! Correctness evidence comes only from a run of the corrected matrix (#59,
+//! `1c38ce2`), whose rows report that matrix's full predicate set per fault.
 
 use continuum_history::dataset::sha256;
 use std::fmt;
+
+/// Which matrix code produced a pinned run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Timings only. Produced before #59's fault-observation corrections
+    /// (`1c38ce2`): its correctness rows do not observe each injected fault.
+    Historical { produced_by: &'static str },
+    /// Produced at this commit of the corrected matrix; correctness counts.
+    Exact { commit: &'static str },
+}
+
+/// A matrix report file, its SHA-256 pin and its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pinned {
+    pub file: &'static str,
+    pub sha256: &'static str,
+    pub source: Source,
+}
+
+/// Checks the corrected matrix (#59, `1c38ce2`) reports per trial: ten for
+/// every trial, plus the fault's own predicate, plus `restart rebuilt the same
+/// jobs`. `None` for a fault it does not know.
+pub fn corrected_checks(fault: &str) -> Option<u32> {
+    match fault {
+        "none" | "repeated-delivery" => Some(10),
+        "stale-ref" | "partition" | "lost-lease" => Some(11),
+        "restart" => Some(12),
+        _ => None,
+    }
+}
 
 /// One trial row of a matrix report. Times are workload seconds unless named.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,14 +71,21 @@ impl Trial {
         f64::from(self.redundant) / f64::from(self.integrated.0.max(1))
     }
 
+    /// Every reported check passed and every change integrated.
     pub fn is_correct(&self) -> bool {
         self.correct.0 == self.correct.1 && self.integrated.0 == self.integrated.1
+    }
+
+    /// The row reports exactly the corrected matrix's predicate set.
+    pub fn has_corrected_checks(&self) -> bool {
+        corrected_checks(&self.fault) == Some(self.correct.1)
     }
 }
 
 /// One matrix report: its pin, command, time scale and trials.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Matrix {
+    pub source: Source,
     pub file: String,
     pub sha256: String,
     pub command: String,
@@ -76,10 +117,22 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Matrix {
+    /// Trials that count as correctness evidence: from an exact-source run,
+    /// reporting the corrected predicate set. Correct or not.
+    pub fn evidence(&self) -> impl Iterator<Item = &Trial> {
+        let exact = matches!(self.source, Source::Exact { .. });
+        self.trials
+            .iter()
+            .filter(move |t| exact && t.has_corrected_checks())
+    }
+}
+
 /// Parses a matrix report after checking it against its pin.
-pub fn parse(file: &str, pin: &str, bytes: &[u8]) -> Result<Matrix, Error> {
+pub fn parse(pinned: &Pinned, bytes: &[u8]) -> Result<Matrix, Error> {
+    let file = pinned.file;
     let actual = sha256(bytes);
-    if actual != pin {
+    if actual != pinned.sha256 {
         return Err(Error::Pin {
             file: file.into(),
             actual,
@@ -110,6 +163,7 @@ pub fn parse(file: &str, pin: &str, bytes: &[u8]) -> Result<Matrix, Error> {
         return Err(Error::Empty(file.into()));
     }
     Ok(Matrix {
+        source: pinned.source,
         file: file.into(),
         sha256: actual,
         command,
@@ -182,10 +236,25 @@ mod tests {
         format!("# M5 matrix\n\n- command: `cargo run ... -- 923 12 2 500`\n\n{rows}\n")
     }
 
+    fn parse_as(text: &str, source: Source) -> Result<Matrix, Error> {
+        let pin = sha256(text.as_bytes());
+        let pinned = Pinned {
+            file: "f",
+            sha256: Box::leak(pin.into_boxed_str()),
+            source,
+        };
+        parse(&pinned, text.as_bytes())
+    }
+
+    const OLD: Source = Source::Historical {
+        produced_by: "test",
+    };
+    const EXACT: Source = Source::Exact { commit: "test" };
+
     #[test]
     fn parses_a_row_and_its_scale() {
         let text = file(ROW);
-        let m = parse("f", &sha256(text.as_bytes()), text.as_bytes()).expect("parses");
+        let m = parse_as(&text, OLD).expect("parses");
         assert_eq!(m.us_per_s, 500);
         let t = &m.trials[0];
         assert_eq!(
@@ -201,24 +270,51 @@ mod tests {
     #[test]
     fn refuses_a_changed_file() {
         let text = file(ROW);
-        let e = parse("f", &sha256(b"other"), text.as_bytes());
+        let pinned = Pinned {
+            file: "f",
+            sha256: "0",
+            source: OLD,
+        };
+        let e = parse(&pinned, text.as_bytes());
         assert!(matches!(e, Err(Error::Pin { .. })));
     }
 
     #[test]
     fn refuses_a_short_row_and_an_empty_file() {
         let bad = file("| disjoint | none | 12/12 |");
-        let e = parse("f", &sha256(bad.as_bytes()), bad.as_bytes());
+        let e = parse_as(&bad, OLD);
         assert!(matches!(e, Err(Error::Row { .. })));
         let empty = file("");
-        let e = parse("f", &sha256(empty.as_bytes()), empty.as_bytes());
+        let e = parse_as(&empty, OLD);
         assert_eq!(e, Err(Error::Empty("f".into())));
     }
 
     #[test]
     fn a_failed_check_is_not_correct() {
         let text = file(&ROW.replace("9/9", "8/9"));
-        let m = parse("f", &sha256(text.as_bytes()), text.as_bytes()).expect("parses");
+        let m = parse_as(&text, OLD).expect("parses");
         assert!(!m.trials[0].is_correct());
+    }
+
+    #[test]
+    fn only_exact_runs_with_the_corrected_predicates_are_evidence() {
+        let corrected = file(&ROW.replace("9/9", "10/10"));
+        assert_eq!(
+            parse_as(&corrected, OLD)
+                .expect("parses")
+                .evidence()
+                .count(),
+            0
+        );
+        assert_eq!(
+            parse_as(&corrected, EXACT)
+                .expect("parses")
+                .evidence()
+                .count(),
+            1
+        );
+        // The pre-correction predicate set (9 checks for `none`) never counts.
+        let old = file(ROW);
+        assert_eq!(parse_as(&old, EXACT).expect("parses").evidence().count(), 0);
     }
 }

@@ -1,7 +1,7 @@
 //! The #924 report over the pinned inputs: reproducible bytes, sections kept
 //! apart, and a recommendation that never reaches stage 3.
 
-use continuum_report::verdict::Decision;
+use continuum_report::verdict::{Decision, Status};
 use continuum_report::{MATRIX_RUNS, Report, render};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,7 +64,8 @@ fn a_changed_matrix_file_is_refused() {
         fs::create_dir_all(target.parent().expect("parent")).expect("dir");
         copy_dir(&root().join(sub), &target);
     }
-    for (file, _) in MATRIX_RUNS {
+    for pinned in MATRIX_RUNS {
+        let file = pinned.file;
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("fixtures")
             .join(file);
@@ -88,4 +89,16 @@ fn copy_dir(from: &Path, to: &Path) {
             fs::copy(entry.path(), target).expect("copy");
         }
     }
+}
+
+#[test]
+fn the_historical_fixtures_cannot_produce_go() {
+    let r = report();
+    let correctness = r
+        .criteria
+        .iter()
+        .find(|c| c.name == "correctness")
+        .expect("correctness");
+    assert_eq!(correctness.status, Status::Insufficient);
+    assert!(r.stages.iter().all(|s| s.decision == Decision::NoGo));
 }

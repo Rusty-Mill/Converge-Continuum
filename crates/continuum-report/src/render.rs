@@ -2,7 +2,7 @@
 
 use crate::baseline::{Baseline, Column};
 use crate::experiment::{self, ArmResult};
-use crate::matrix::{Matrix, Trial};
+use crate::matrix::{Matrix, Source, Trial};
 use crate::stats::{self, Estimate};
 use crate::verdict::{self, PRECONDITIONS};
 use crate::{Report, SCHEMA};
@@ -193,6 +193,13 @@ fn matrix(out: &mut String, m: &Matrix) {
         m.us_per_s
     );
     let _ = writeln!(out, "file {} sha256 {}", m.file, m.sha256);
+    let source = match m.source {
+        Source::Historical { produced_by } => {
+            format!("historical timings only, not correctness evidence ({produced_by})")
+        }
+        Source::Exact { commit } => format!("exact source {commit}"),
+    };
+    let _ = writeln!(out, "source {source}");
     let _ = writeln!(out, "command {}", m.command);
     let _ = writeln!(
         out,
@@ -258,11 +265,10 @@ fn decision(out: &mut String, r: &Report) {
     let scale = verdict::least_compressed(&r.matrices).map_or(0, |m| m.us_per_s);
     let _ = writeln!(
         out,
-        "\n== 4 criteria (fixed before evaluation; matrix figures from the {scale} us run)"
+        "\n== 4 criteria (matrix timings from the {scale} us run)"
     );
     for c in &r.criteria {
-        let mark = if c.met { "met    " } else { "NOT met" };
-        let _ = writeln!(out, "  {mark} {}: {}", c.name, c.rule);
+        let _ = writeln!(out, "  {:<12} {}: {}", c.status.name(), c.name, c.rule);
         let _ = writeln!(out, "          observed: {}", c.observed);
     }
     let _ = writeln!(out, "\n== 5 recommendation");

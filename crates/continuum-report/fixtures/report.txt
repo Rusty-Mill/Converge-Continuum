@@ -46,6 +46,7 @@ cohort history:rusty-mill-2026w50 manifest sha256 f9257e7f528a6023279dc4b0d8b521
 
 == 3 experimental, observed: scale, failure and recovery matrix (#923), 500 us per workload s
 file m5-matrix-923-12-2-500.md sha256 ea6586f179f2e4f3c6db74390b395fc57c0e7df03bb3668e38a0d77a35b74257
+source historical timings only, not correctness evidence (#923 matrix before 1c38ce2 (fault-observation corrections))
 command cargo run --locked --release -p continuum-slice --example m5_matrix -- 923 12 2 500
   shape       fault               int   lat p50/p95       est red/ch  reb util maxwait    ok   int/h ms prep/pro
   disjoint    none              12/12    6490/16521  584/1284   1.75    0  44%    1442   9/9    1.02   247/343
@@ -65,6 +66,7 @@ command cargo run --locked --release -p continuum-slice --example m5_matrix -- 9
 
 == 3 experimental, observed: scale, failure and recovery matrix (#923), 2000 us per workload s
 file m5-matrix-923-12-2-2000.md sha256 11d5405300b5993079745a6cf55837909e75ad2da5feacec7ad1b18589923646
+source historical timings only, not correctness evidence (#923 matrix before 1c38ce2 (fault-observation corrections))
 command cargo run --locked --release -p continuum-slice --example m5_matrix -- 923 12 2 2000
   shape       fault               int   lat p50/p95       est red/ch  reb util maxwait    ok   int/h ms prep/pro
   disjoint    none              12/12     1465/5555  584/1284   1.08    0  21%       3   9/9    1.15   278/357
@@ -84,6 +86,7 @@ command cargo run --locked --release -p continuum-slice --example m5_matrix -- 9
 
 == 3 experimental, observed: scale, failure and recovery matrix (#923), 10000 us per workload s
 file m5-matrix-923-12-2-10000.md sha256 78a92abad72c5cf8ec52820aeb1b1654795afa278cc5ce976a4384849ad65add
+source historical timings only, not correctness evidence (#923 matrix before 1c38ce2 (fault-observation corrections))
 command cargo run --locked --release -p continuum-slice --example m5_matrix -- 923 12 2 10000
   shape       fault               int   lat p50/p95       est red/ch  reb util maxwait    ok   int/h ms prep/pro
   disjoint    none              12/12      824/1996  584/1284   0.67    0  14%       0   9/9    1.20   225/311
@@ -101,20 +104,20 @@ command cargo run --locked --release -p continuum-slice --example m5_matrix -- 9
   host overhead, not time-compressed: prepare p50 267 ms (222..324), 27 workload s per validation; promote p50 318 ms (306..348), 32 workload s per integration
   each cell is one run of 12 changes, so p95 is the largest value; int/h is integrations per workload hour over the makespan
 
-== 4 criteria (fixed before evaluation; matrix figures from the 10000 us run)
-  met     correctness: every #923 trial integrates every change and passes every check; no #922 run breaks a scheduler invariant
-          observed: 36/36 trials correct; 0 invariant violations
-  met     overhead: fault-free latency p50 at most 2x the zero-overhead estimate, at 10000 us per workload s
+== 4 criteria (matrix timings from the 10000 us run)
+  INSUFFICIENT correctness: an exact-source run of the corrected #923 matrix (#59 1c38ce2 predicates) covers every shape and fault and passes every check; no #923 trial fails; no #922 run breaks a scheduler invariant
+          observed: 0/12 shape-fault cells with corrected-predicate evidence; 0 failed trials; 0 invariant violations
+  met          overhead: fault-free latency p50 at most 2x the zero-overhead estimate, at 10000 us per workload s
           observed: disjoint 824 vs 584, overlapping 837 vs 584
-  met     tail latency: fault-free latency p95 at most the merge queue's p95 (18784 s), at 10000 us per workload s; pairing by name only
+  met          tail latency: fault-free latency p95 at most the merge queue's p95 (18784 s), at 10000 us per workload s; pairing by name only
           observed: disjoint 1996, overlapping 2025
-  met     redundant work: fault-free redundant validations per change at most 1.0, at 10000 us per workload s
+  met          redundant work: fault-free redundant validations per change at most 1.0, at 10000 us per workload s
           observed: disjoint 0.67, overlapping 0.67; merge queue 0.11 extra anchor runs per PR
 
 == 5 recommendation
-  GO    stage 1: shadow: read-only on Rusty Mill: import PRs, plan and validate in Converge's own worktrees, record what it would have done beside the merge queue; no ref writes, no board moves
+  NO-GO stage 1: shadow: read-only on Rusty Mill: import PRs, plan and validate in Converge's own worktrees, record what it would have done beside the merge queue; no ref writes, no board moves
         needs: correctness
-  GO IF stage 2: promoting pilot: a named PR subset lands through the #916 GitHub native merge path with exact-head evidence
+  NO-GO stage 2: promoting pilot: a named PR subset lands through the #916 GitHub native merge path with exact-head evidence
         needs: every criterion; every precondition, confirmed by a person
   NO-GO stage 3: autonomous Level 3 or replacing Git: not proposed; out of scope for M5 and refused by continuum-authority
         needs: a separate decision; no M5 evidence bears on it

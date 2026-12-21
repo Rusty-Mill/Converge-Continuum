@@ -26,13 +26,23 @@ It runs in about 2 s in a debug build. The test
 |---|---|---|---|
 | 1 | #919 frozen baseline: the #991 `rusty-mill-2026w50` cohort, 208 merged PRs, GitHub merge queue | deterministic, observed | `Frozen::load` refuses any byte that differs from its manifest pins |
 | 2 | #922 policy experiment: the holdout seeds over the real #920 scheduler | deterministic, estimated (a simulation) | re-run from the frozen baseline on every report |
-| 3 | #923 scale, failure and recovery matrix on one cloud host | experimental, observed | the run's own report file, copied into `fixtures/` and pinned by SHA-256 in `MATRIX_RUNS` |
+| 3 | #923 scale, failure and recovery matrix on one cloud host | experimental, observed | the run's own report file, copied into `fixtures/` and pinned by SHA-256 and `Source` in `MATRIX_RUNS` |
 
 Sections 1 and 2 give identical bytes on every run. Section 3 cannot be
 re-run byte for byte, because its timings are wall time, so the report reads
 the pinned files and never regenerates them. A changed file is refused. To add
 a run, run the #923 example, copy its output into `fixtures/`, and add its
-digest to `MATRIX_RUNS`.
+digest and source to `MATRIX_RUNS`.
+
+Every run's `Source` says what it can show. All three pinned runs are
+`Historical`: they predate #59's fault-observation corrections (`1c38ce2`).
+Their correctness rows do not establish that a partition's update was sent
+before the remote went unreadable, that a restart interrupted an executing
+lease, or that the lost lease's own late result was the one discarded. Their
+timings stand; their "correct" counts are not correctness evidence. Only an
+`Exact` run of the corrected matrix counts, and only for rows that report its
+full predicate set (`matrix::corrected_checks`: 10 per trial, 11 for
+`stale-ref`, `partition` and `lost-lease`, 12 for `restart`).
 
 ## Metrics and where each comes from
 
@@ -56,13 +66,16 @@ run, the one where uncompressed host overhead distorts latency the least:
 
 | Criterion | Rule | Why |
 |---|---|---|
-| correctness | every #923 trial integrates every change and passes every check; no #922 run breaks a scheduler invariant | the minimum for touching a real repository at all |
+| correctness | an exact-source run of the corrected #923 matrix covers every shape and fault and passes every check; no #923 trial fails in any run; no #922 run breaks a scheduler invariant | the minimum for touching a real repository at all |
 | overhead | fault-free latency p50 at most 2x the zero-overhead estimate on the same workload | Converge's own cost should not dominate the gate time it orchestrates |
 | tail latency | fault-free latency p95 at most the merge queue's observed p95 | descriptive pairing by name only; not a causal comparison |
 | redundant work | fault-free redundant validations per change at most 1.0 | at most one stale revalidation per change, at most double the queue's one anchor run per PR |
 
-The thresholds were set after reading the published #923 rows at 0.5 and
-2 ms per workload second, and before the 10 ms run below was taken.
+Correctness has three outcomes: met, not met (something failed) and
+insufficient (nothing failed, but the evidence it needs is absent).
+Insufficient is not a pass. The timing thresholds were set after reading the
+published #923 rows at 0.5 and 2 ms per workload second, and before the 10 ms
+run below was taken.
 
 ## Recommendation
 
@@ -70,7 +83,7 @@ The thresholds were set after reading the published #923 rows at 0.5 and
 
 1. **Shadow.** Read-only on Rusty Mill: import PRs, plan and validate in
    Converge's own worktrees, and record what it would have done beside the
-   merge queue. No ref writes and no board moves. Needs correctness.
+   merge queue. No ref writes and no board moves. Needs correctness met.
 2. **Promoting pilot.** A named PR subset lands through the #916 GitHub
    native merge path with exact-head evidence. Needs every criterion and every
    precondition below, each confirmed by a person. The report can only say
@@ -114,7 +127,7 @@ an otherwise idle 4-CPU cloud container, 2026-12-20). There the host overhead
 reads as about 27 workload s per validation and 32 per promotion, against
 about 600 and 700 at 0.5 ms.
 
-| Scale | Correct trials | Fault-free latency p50 obs / est (s) | Fault-free p95 (s) | Redundant validations per change |
+| Scale | Trials reporting all (pre-correction) checks passed | Fault-free latency p50 obs / est (s) | Fault-free p95 (s) | Redundant validations per change |
 |---|---|---|---|---|
 | 0.5 ms | 12/12 | 6490, 4965 / 584 | 16 521, 21 303 | 1.75, 1.75 |
 | 2 ms | 12/12 | 1465, 988 / 584 | 5555, 4395 | 1.08, 1.00 |
@@ -124,22 +137,28 @@ about 600 and 700 at 0.5 ms.
 approaches the zero-overhead estimate, which is what a fixed overhead does.
 Redundant validation falls too, because fewer bases move while a validation
 runs. It is still about six times the merge queue's 0.11 extra anchor runs
-per PR. Every one of the 36 trials kept every correctness check under every
-fault.
+per PR. All 36 trials report every check passing, but those checks predate
+#59's corrections, so they are not correctness evidence (see Inputs).
 
-**Criteria (10 ms run).** All four are met. The tail-latency pairing is by
-name only: the matrix p95 is the largest of 12 values on a resampled
-workload, and the merge queue's is over 208 real PRs.
+**Criteria (10 ms timings).** Overhead, tail latency and redundant work are
+met. Correctness is **insufficient**: 0 of 12 shape-fault cells have
+corrected-predicate evidence. The tail-latency pairing is by name only: the
+matrix p95 is the largest of 12 values on a resampled workload, and the merge
+queue's is over 208 real PRs.
 
-**Recommendation.**
+**Recommendation: NO-GO at every stage for now,** because correctness
+evidence is insufficient, not because anything failed.
 
-- **Stage 1, shadow: GO.** Correctness held in every trial, and the stage
-  writes nothing.
-- **Stage 2, promoting pilot: GO IF** every precondition is confirmed by a
-  person, the first being stage 1 results on real Rusty Mill PRs at real time
-  scale. The criteria are met only on synthetic, time-compressed runs on one
-  host.
+- **Stage 1, shadow: NO-GO** until an exact-source run of the corrected
+  matrix shows every corrected predicate. That decision condition is the only
+  thing to remeasure: once #59 lands, run its matrix at that head, pin the
+  output as `Source::Exact`, and the report re-evaluates. The historical
+  timings need no rerun.
+- **Stage 2, promoting pilot: NO-GO.** It would at most become `GO IF`, with
+  every precondition above confirmed by a person.
 - **Stage 3: NO-GO.** Not proposed.
+
+Nothing here activates anything live.
 
 ## Limits
 
