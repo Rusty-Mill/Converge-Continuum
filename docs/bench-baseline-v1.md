@@ -98,6 +98,14 @@ counts. A trial pins the workload by the sha256 of the whole file.
 
 The deltas are descriptive. They support no speedup, cost or causal claim.
 
+A trial that ran a generated workload pins it as `Matched::pin(shape)`
+(`workload:<seed>-<changes>-<shared>/<shape>`, the pair's sha256), so the two
+shapes never compare. The historical series ran no workload, so `compare`
+refuses it beside such a trial; `Frozen::series_for(workload, shape)` is the
+same series pinned to a workload drawn from this baseline (and `None` for any
+other source). The pin is a pairing key, not a claim that the cohort ran the
+workload. The #923 matrix (`scale-matrix-v1.md`) uses it.
+
 ## Declared confounders
 
 1. Calendar: the enrichment covers one week (2026-12-07 to 14); M0 covers its

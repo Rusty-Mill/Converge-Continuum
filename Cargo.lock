@@ -365,6 +365,7 @@ dependencies = [
  "continuum-api",
  "continuum-application",
  "continuum-authority",
+ "continuum-bench",
  "continuum-board",
  "continuum-closure",
  "continuum-coordinator",

@@ -4,8 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# The M4 vertical slice (Mill Board #918) composes the existing crates in
-# tests and an example only; the library holds no code.
+# The M4 vertical slice (Mill Board #918) and the M5 scale, failure and
+# recovery matrix (#923) compose the existing crates in tests and examples
+# only; the library holds no code.
 [dependencies]
 
 [dev-dependencies]
@@ -13,6 +14,7 @@ continuum-affected = { path = "../continuum-affected" }
 continuum-api = { path = "../continuum-api" }
 continuum-application = { path = "../continuum-application" }
 continuum-authority = { path = "../continuum-authority" }
+continuum-bench = { path = "../continuum-bench" }
 continuum-board = { path = "../continuum-board" }
 continuum-closure = { path = "../continuum-closure" }
 continuum-coordinator = { path = "../continuum-coordinator" }
