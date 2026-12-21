@@ -1,7 +1,8 @@
 //! The #924 report over the pinned inputs: reproducible bytes, sections kept
 //! apart, and a recommendation that never reaches stage 3.
 
-use continuum_report::verdict::{Decision, Status};
+use continuum_report::matrix::{Matrix, Source};
+use continuum_report::verdict::{self, Decision, Status};
 use continuum_report::{MATRIX_RUNS, Report, render};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -94,11 +95,36 @@ fn copy_dir(from: &Path, to: &Path) {
 #[test]
 fn the_historical_fixtures_cannot_produce_go() {
     let r = report();
-    let correctness = r
-        .criteria
+    let historical: Vec<Matrix> = r
+        .matrices
         .iter()
-        .find(|c| c.name == "correctness")
-        .expect("correctness");
-    assert_eq!(correctness.status, Status::Insufficient);
-    assert!(r.stages.iter().all(|s| s.decision == Decision::NoGo));
+        .filter(|m| matches!(m.source, Source::Historical { .. }))
+        .cloned()
+        .collect();
+    assert!(!historical.is_empty());
+    let c = verdict::correctness(&r.arms, &historical);
+    assert_eq!(c.status, Status::Insufficient);
+    let mut criteria = r.criteria.clone();
+    for k in &mut criteria {
+        if k.name == "correctness" {
+            *k = c.clone();
+        }
+    }
+    assert!(
+        verdict::stages(&criteria)
+            .iter()
+            .all(|s| s.decision == Decision::NoGo)
+    );
+}
+
+#[test]
+fn the_exact_source_run_covers_every_cell() {
+    let r = report();
+    let exact: Vec<&Matrix> = r
+        .matrices
+        .iter()
+        .filter(|m| matches!(m.source, Source::Exact { .. }))
+        .collect();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].evidence().count(), 12);
 }

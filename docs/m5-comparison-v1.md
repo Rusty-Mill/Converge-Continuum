@@ -34,15 +34,17 @@ the pinned files and never regenerates them. A changed file is refused. To add
 a run, run the #923 example, copy its output into `fixtures/`, and add its
 digest and source to `MATRIX_RUNS`.
 
-Every run's `Source` says what it can show. All three pinned runs are
-`Historical`: they predate #59's fault-observation corrections (`1c38ce2`).
+Every run's `Source` says what it can show. The 0.5, 2 and 10 ms timing
+runs are `Historical`: they predate #59's fault-observation corrections (`1c38ce2`).
 Their correctness rows do not establish that a partition's update was sent
 before the remote went unreadable, that a restart interrupted an executing
 lease, or that the lost lease's own late result was the one discarded. Their
 timings stand; their "correct" counts are not correctness evidence. Only an
 `Exact` run of the corrected matrix counts, and only for rows that report its
 full predicate set (`matrix::corrected_checks`: 10 per trial, 11 for
-`stale-ref`, `partition` and `lost-lease`, 12 for `restart`).
+`stale-ref`, `partition` and `lost-lease`, 12 for `restart`). The fourth
+pinned run, `m5-matrix-923-12-2-500-exact-7837370.md`, is that `Exact` run:
+the corrected matrix at main `7837370`, after #59 merged.
 
 ## Metrics and where each comes from
 
@@ -137,26 +139,41 @@ about 600 and 700 at 0.5 ms.
 approaches the zero-overhead estimate, which is what a fixed overhead does.
 Redundant validation falls too, because fewer bases move while a validation
 runs. It is still about six times the merge queue's 0.11 extra anchor runs
-per PR. All 36 trials report every check passing, but those checks predate
+per PR. Those 36 trials report every check passing, but the checks predate
 #59's corrections, so they are not correctness evidence (see Inputs).
 
-**Criteria (10 ms timings).** Overhead, tail latency and redundant work are
-met. Correctness is **insufficient**: 0 of 12 shape-fault cells have
-corrected-predicate evidence. The tail-latency pairing is by name only: the
+**The exact-source run (correctness evidence).** The corrected matrix at main
+`7837370` (`… -- 923 12 2 500`, about 5 minutes, 2026-12-21). All 12 trials
+integrate every change and pass the full corrected predicate set: 10 checks
+for `none` and `repeated-delivery`, 11 for `stale-ref`, `partition` and
+`lost-lease`, 12 for `restart`. Its fault-free latencies (p50 3642 and
+5841 s) fall within the historical 0.5 ms run's range. Its `restart` rows are
+much slower (p50 about 21 to 27 thousand s, 92% utilization, about 23
+thousand s of slot wait), because the corrected restart lands while an
+attempt is executing and that lease must expire with #59's larger headroom.
+That is a fault row, so it enters no timing criterion.
+
+**Criteria.** Correctness is met from the exact-source run: 12 of 12
+shape-fault cells, no failed trial in any run, no #922 invariant violation.
+Overhead, tail latency and redundant work are met on the historical 10 ms
+timings. As Nano asked, only the decision condition was remeasured; the
+timings come from the pre-correction matrix code, with its smaller lease
+headroom. The tail-latency pairing is by name only: the
 matrix p95 is the largest of 12 values on a resampled workload, and the merge
 queue's is over 208 real PRs.
 
-**Recommendation: NO-GO at every stage for now,** because correctness
-evidence is insufficient, not because anything failed.
+**Recommendation.**
 
-- **Stage 1, shadow: NO-GO** until an exact-source run of the corrected
-  matrix shows every corrected predicate. That decision condition is the only
-  thing to remeasure: once #59 lands, run its matrix at that head, pin the
-  output as `Source::Exact`, and the report re-evaluates. The historical
-  timings need no rerun.
-- **Stage 2, promoting pilot: NO-GO.** It would at most become `GO IF`, with
-  every precondition above confirmed by a person.
+- **Stage 1, shadow: GO.** Correctness evidence from the corrected matrix
+  holds, and the stage writes nothing.
+- **Stage 2, promoting pilot: GO IF** every precondition above is confirmed
+  by a person, the first being stage 1 results on real Rusty Mill PRs at real
+  time scale. The criteria are met only on synthetic, time-compressed runs on
+  one host.
 - **Stage 3: NO-GO.** Not proposed.
+
+The regression `the_historical_fixtures_cannot_produce_go` keeps the old
+runs from ever giving GO by themselves.
 
 Nothing here activates anything live.
 
