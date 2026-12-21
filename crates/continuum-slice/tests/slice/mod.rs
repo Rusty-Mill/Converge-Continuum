@@ -715,7 +715,10 @@ impl Slice {
                 Err(e) => panic!("remove {} on retry: {e}", path.display()),
             }
         }
-        panic!("remove {}: still racing after retries: {first}", path.display());
+        panic!(
+            "remove {}: still racing after retries: {first}",
+            path.display()
+        );
     }
 
     /// Cargo metadata at `revision`, from a clean detached worktree.
