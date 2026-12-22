@@ -256,6 +256,7 @@ fn land_with(
             pull,
             target,
             grant,
+            group: &f.group,
             inputs: &f.inputs,
             evidence: Some(&f.evidence),
             artifacts: &f.artifacts,
