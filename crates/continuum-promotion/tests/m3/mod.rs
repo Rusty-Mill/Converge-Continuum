@@ -627,23 +627,26 @@ pub fn crash_during_confirmation() -> Case {
 
     let before = w.f.promotions.get(&alpha).cloned();
     let stream = StreamId::new(format!("promotion/{}", alpha.hex())).expect("stream");
-    let last =
+    let mut recorded =
         w.f.journal
             .read_stream(&stream, 0, usize::MAX)
-            .expect("read")
-            .pop()
-            .expect("outcome");
-    let event = NewEvent {
-        kind: last.kind.clone(),
-        schema: last.schema,
-        artifacts: last.artifacts.clone(),
-        payload: last.payload.clone(),
-    };
+            .expect("read");
+    // The last command: the outcome and its time.
+    let last = recorded.split_off(recorded.len() - 2);
+    let events: Vec<NewEvent> = last
+        .iter()
+        .map(|e| NewEvent {
+            kind: e.kind.clone(),
+            schema: e.schema,
+            artifacts: e.artifacts.clone(),
+            payload: e.payload.clone(),
+        })
+        .collect();
     let replayed = Command {
-        key: last.key.clone(),
+        key: last[0].key.clone(),
         stream: stream.clone(),
-        expected: ExpectedVersion::Exact(last.version - 1),
-        events: vec![event.clone()],
+        expected: ExpectedVersion::Exact(last[0].version - 1),
+        events: events.clone(),
     };
     let head = w.f.journal.head();
     w.f.journal.append(replayed).expect("replay is idempotent");
@@ -652,8 +655,8 @@ pub fn crash_during_confirmation() -> Case {
         .append(Command {
             key: CommandKey::new(format!("duplicate/{}", alpha.hex())).expect("key"),
             stream: stream.clone(),
-            expected: ExpectedVersion::Exact(last.version),
-            events: vec![event],
+            expected: ExpectedVersion::Exact(last[1].version),
+            events,
         })
         .expect("append duplicate");
     w.f.restart();

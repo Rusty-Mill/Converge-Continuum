@@ -85,7 +85,7 @@ The repository holds a Cargo workspace (`kernel`, `app` depending on `kernel`,
    authorized for the same base too.
 8. **Promote.** The feature's conditional update lands and is read back
    (`Confirmed`). The rival reads the moved branch first and diverges without
-   sending. The coordinator records the job as integrated by the promotion; the
+   sending. The pool records the job as integrated by the promotion; the
    builder hands the card off (building → v_and_ving) with a handoff comment.
    The rival's card gets a blocker.
 9. **Conflict in meaning.** On the new base both old transactions are
@@ -191,9 +191,6 @@ model.
   the journal while `prepare` needs it mutably, so the harness reads the
   evidence's logs out first; the gate still verifies every byte. An owned log
   view would remove the copy (follow-up card proposed).
-- **Recording integration.** The pool owns its coordinator and has no
-  integration call, so the harness records `integrated` through a second
-  coordinator over the same journal; the pool replays it.
 - **Pool behind `ExecutionPort` / MCP job tools.** Not used; resolving a task
   name to a pool task needs a decision (see #1887 notes).
 - **Graph evidence.** The planner runs without a graph, so related-change
