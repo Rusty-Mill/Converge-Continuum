@@ -1,7 +1,7 @@
 //! Event payloads, schema 1: big endian, length-prefixed, strict, so one value
 //! has one encoding and an intent's SHA-256 is a stable operation id.
 
-use continuum_authority::{Branch, DecisionId, GrantId, Target};
+use continuum_authority::{Branch, DecisionId, GrantId, Millis, Target};
 use continuum_kernel::GitObjectId;
 use continuum_ports::{
     EvidenceRef, GroupDefinition, Principal, RepositoryId, TransactionId, Version,
@@ -14,6 +14,21 @@ pub type Bad = &'static str;
 
 /// Longest reason text kept in an outcome, in bytes.
 pub const MAX_REASON: usize = 1024;
+
+/// Kind of the companion event that times the `promotion.*` event before it in
+/// the same commit. It is its own kind, and the events it times keep schema 1,
+/// so that a build without it still reads every transition: such a build skips
+/// a kind it does not know, but would act on a stale phase if it had to refuse
+/// a transition it could not decode.
+pub const TIME_KIND: &str = "promotion.time";
+
+pub fn encode_time(at: Millis) -> Vec<u8> {
+    at.0.to_be_bytes().to_vec()
+}
+
+pub fn decode_time(bytes: &[u8]) -> Option<Millis> {
+    bytes.try_into().ok().map(|b| Millis(u64::from_be_bytes(b)))
+}
 
 const INTENT_DOMAIN: &[u8] = b"converge.continuum/promotion-intent\0";
 
@@ -281,6 +296,35 @@ mod tests {
         let cut = reason(&long);
         assert!(cut.len() <= MAX_REASON);
         assert!(cut.chars().all(|c| c == 'é'));
+    }
+
+    /// These bytes are what every earlier build reads and writes. Changing them
+    /// needs a way to stop those builds from appending to the same operation.
+    #[test]
+    fn transitions_keep_the_encoding_earlier_builds_read() {
+        let attempt = Event::Attempt {
+            attempt: 2,
+            decision: DecisionId([7; 32]),
+        };
+        assert_eq!(attempt.encode(), [&[0, 0, 0, 2][..], &[7; 32]].concat());
+        let outcomes = [
+            (Outcome::Confirmed, vec![0]),
+            (Outcome::BaseUnchanged, vec![1]),
+            (Outcome::Diverged(None), vec![2, 0]),
+            (Outcome::Unknown("x".into()), vec![3, 0, 0, 0, 1, b'x']),
+            (Outcome::Failed("x".into()), vec![4, 0, 0, 0, 1, b'x']),
+        ];
+        for (outcome, bytes) in outcomes {
+            assert_eq!(Event::Outcome(outcome).encode(), bytes);
+        }
+        assert_eq!(Event::decode(TIME_KIND, &encode_time(Millis(7))), None);
+    }
+
+    #[test]
+    fn times_round_trip_and_other_lengths_are_refused() {
+        assert_eq!(decode_time(&encode_time(Millis(7))), Some(Millis(7)));
+        assert_eq!(decode_time(&[0; 7]), None);
+        assert_eq!(decode_time(&[0; 9]), None);
     }
 
     #[test]

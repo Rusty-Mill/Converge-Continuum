@@ -411,7 +411,8 @@ impl Slice {
             .collect();
         let pool = new_pool(&repo, &journal, &setup, &workers);
         let authority = Authority::load(&journal, Box::new(AuthorityTime)).expect("authority");
-        let promotions = Promotions::load(&journal, retries()).expect("promotions");
+        let promotions =
+            Promotions::load(&journal, retries(), Box::new(AuthorityTime)).expect("promotions");
 
         let mill = mill::Fixture::default();
         mill.add(FEATURE_CARD, 1918, "ready", &[]);
@@ -956,7 +957,8 @@ impl Slice {
         self.pool = new_pool(&self.repo, &self.journal, &self.setup, &self.workers);
         self.authority =
             Authority::load(&self.journal, Box::new(AuthorityTime)).expect("authority");
-        self.promotions = Promotions::load(&self.journal, retries()).expect("promotions");
+        self.promotions = Promotions::load(&self.journal, retries(), Box::new(AuthorityTime))
+            .expect("promotions");
     }
 }
 
