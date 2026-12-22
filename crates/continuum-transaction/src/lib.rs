@@ -16,7 +16,8 @@ pub use manifest::{
     Membership, MembershipDigest, Target,
 };
 pub use store::{
-    Defined, EVENT_KIND, EVENT_SCHEMA, OpenError, TransactionVersion, Transactions, stream_of,
+    Defined, EVENT_KIND, EVENT_SCHEMA, OpenError, TransactionVersion, Transactions, recorded,
+    stream_of,
 };
 
 /// Names are the Transaction port's: a transaction is unique within one repository.

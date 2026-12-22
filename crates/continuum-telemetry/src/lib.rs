@@ -10,6 +10,7 @@
 //! to the journal, reads artifacts or logs, or changes any policy.
 #![forbid(unsafe_code)]
 
+mod cost;
 pub mod findings;
 pub mod history;
 pub mod live;

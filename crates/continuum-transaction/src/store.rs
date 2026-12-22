@@ -163,32 +163,45 @@ fn apply(histories: &mut Histories, event: &RecordedEvent) -> Result<(), (u64, M
         }
         return Ok(());
     }
-    if event.schema != EVENT_SCHEMA {
-        return Err(corrupt("unsupported event schema"));
-    }
-    let (id, actor, manifest) = decode_payload(&event.payload).map_err(|m| (event.seq, m))?;
-    let repository = manifest.target().repository.clone();
-    let stream = stream_of(&repository, &id).map_err(|_| corrupt("stream name"))?;
-    if event.stream != stream {
-        return Err(corrupt("event is on another transaction's stream"));
-    }
+    let recorded = recorded(event)
+        .ok_or_else(|| corrupt("foreign event"))?
+        .map_err(|m| (event.seq, m))?;
     let history = histories
-        .entry((repository.clone(), id.clone()))
+        .entry((recorded.repository.clone(), recorded.id.clone()))
         .or_default();
-    let version = Version::new(event.version).ok_or_else(|| corrupt("version zero"))?;
     if event.version != history.len() as u64 + 1 {
         return Err(corrupt("transaction versions out of order"));
     }
-    history.push(TransactionVersion {
+    history.push(recorded);
+    Ok(())
+}
+
+/// Read one journal event as a transaction version, for read-only projections.
+/// `None` for an event of another kind. The version's place in its history is not
+/// checked here; [`Transactions::open`] checks it.
+pub fn recorded(event: &RecordedEvent) -> Option<Result<TransactionVersion, Malformed>> {
+    (event.kind.as_str() == EVENT_KIND).then(|| decode_event(event))
+}
+
+fn decode_event(event: &RecordedEvent) -> Result<TransactionVersion, Malformed> {
+    if event.schema != EVENT_SCHEMA {
+        return Err(Malformed("unsupported event schema"));
+    }
+    let (id, actor, manifest) = decode_payload(&event.payload)?;
+    let repository = manifest.target().repository.clone();
+    let stream = stream_of(&repository, &id).map_err(|_| Malformed("stream name"))?;
+    if event.stream != stream {
+        return Err(Malformed("event is on another transaction's stream"));
+    }
+    Ok(TransactionVersion {
         repository,
         id,
-        version,
+        version: Version::new(event.version).ok_or(Malformed("version zero"))?,
         digest: manifest.digest(),
         manifest,
         actor,
         seq: event.seq,
-    });
-    Ok(())
+    })
 }
 
 fn encode_payload(id: &TransactionId, actor: &Principal, manifest: &Manifest) -> Vec<u8> {

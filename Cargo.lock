@@ -146,6 +146,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-cost"
+version = "0.1.0"
+dependencies = [
+ "continuum-api",
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "sha2",
+]
+
+[[package]]
 name = "continuum-deps"
 version = "0.1.0"
 dependencies = [
@@ -411,10 +423,12 @@ dependencies = [
 name = "continuum-telemetry"
 version = "0.1.0"
 dependencies = [
+ "continuum-api",
  "continuum-application",
  "continuum-authority",
  "continuum-closure",
  "continuum-coordinator",
+ "continuum-cost",
  "continuum-git",
  "continuum-group",
  "continuum-history",

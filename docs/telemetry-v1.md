@@ -26,7 +26,8 @@ its index, which is what findings cite.
 
 An observation is one metric of one subject with:
 
-- **value**: `measured` (milliseconds or a count), `class` (such as
+- **value**: `measured` (milliseconds or a count), `reported` (a number an agent
+  stated about itself, unchecked), `class` (such as
   `succeeded`), `not_applicable` (the activity did not happen), or `missing`
   with its reason. Memory is bytes. Missing is never counted as zero. `open` means the interval
   had not ended at the basis; history gaps keep their #991 labels
@@ -40,7 +41,7 @@ An observation is one metric of one subject with:
   accounted to a check). Counts and sizes carry none.
 - **revision**: the exact input it is about: a job's subject (for example
   `group/<id>@<version>`), a promotion's candidate commit, a check's validation
-  key, a PR's or run's head SHA, or the integrated revision.
+  key, a change ID, a PR's or run's head SHA, or the integrated revision.
 
 Each metric has a role (wait, work, integration, rework, churn, volume,
 fairness, cost, outcome), so different sources can be compared by role.
@@ -71,6 +72,7 @@ observed.
 | `promotion_attempts` | promotion | conditional ref updates recorded, citing the intent and each attempt |
 | `intent_to_outcome` | promotion | intent to the final outcome, citing both and the events that time them; `open` until one is recorded, `untimed` for events written before promotion stored times, `clock_order` if its clock went back |
 | `merge_landings` | stream | `merge.landed` events |
+| `reported_input_tokens`, `reported_output_tokens`, `reported_cache_read_tokens`, `reported_cache_write_tokens`, `reported_cost` | change, purpose and model | what agents reported spending ([agent-cost-v1.md](agent-cost-v1.md)); `not_reported` for a transaction's member without a report |
 
 A promotion's subject is its journal stream, `promotion/<operation id>`, and
 its revision is the candidate commit. The outcome is what promotion's own
@@ -114,9 +116,10 @@ reads as absent rather than zero:
 
 - Observed: coordinator jobs and attempts; promotion operations; CPU and memory
   of recorded validation checks; PRs, merge queue and CI runs.
+- Reported only: model and agent cost, by the agents themselves.
 - Counted only: merge landings.
 - Not recorded by any source: application attempts and integration groups
-  (pure and content-addressed, not journaled), and model and agent cost.
+  (pure and content-addressed, not journaled).
   Recording them needs new events from their owners, under their own cards.
 - In its own source only: correctness after integration. Neither the journal nor
   a history dataset records it, so their snapshots still list it as not
@@ -184,7 +187,7 @@ and population, so the table is descriptive only.
 - CPU and memory cover recorded validation checks only: a canceled run leaves
   no record, and history datasets have no such data. A reused record is one run,
   observed once however many jobs reused it.
-- Model/agent cost has no source yet. Correctness after integration is limited to
-  what mainline CI and reverts show.
+- Agent cost is only as good as what agents report. Correctness after integration
+  is limited to what mainline CI and reverts show.
 - Times are the sources' clocks. Coordinator times are trustworthy within one
   journal; GitHub times are whole seconds.

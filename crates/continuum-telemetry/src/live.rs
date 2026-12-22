@@ -7,6 +7,8 @@
 //! listed in [`Snapshot::rejected`] and skipped here. Times are the owner's own
 //! clock readings stored in the events. Failure reasons, cancellers,
 //! integration records and artifacts are never copied or read.
+//!
+//! Agent cost is what agents reported about themselves; see [`crate::cost`].
 
 use continuum_coordinator::{
     Clock as CoordinatorClock, Coordinator, Event, JobId, JobSpec, KIND_PREFIX, Millis, Name,
@@ -19,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
 use crate::TelemetryError;
+use crate::cost::Costs;
 use crate::model::{
     Basis, Clock, Config, Coverage, EventRef, LiveMetric, Metric, Missing, Observation, Snapshot,
     Source, Subject, Value, hex,
@@ -50,7 +53,7 @@ pub const COVERAGE: [(&str, Coverage); 8] = [
     ),
     (
         "model and agent cost",
-        Coverage::NotRecorded("no event carries token or cost data"),
+        Coverage::ReportedOnly("by the agents themselves, for changes in journaled transactions"),
     ),
     (
         "correctness after integration",
@@ -74,12 +77,14 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
     let refused = coordinator.rejected().iter().chain(&promotions.rejected);
     let rejected: BTreeSet<u64> = refused.copied().collect();
     let mut flow = Flow::default();
+    let mut costs = Costs::default();
     let mut landings: BTreeMap<String, Vec<EventRef>> = BTreeMap::new();
     let cursor = journal
         .replay(continuum_journal::Cursor::START, |e| {
             if !rejected.contains(&e.seq) {
                 flow.apply(e);
                 count_landing(&mut landings, e);
+                costs.apply(e);
             }
             Ok::<(), Infallible>(())
         })
@@ -98,6 +103,7 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
     snapshot.rejected = rejected
         .into_iter()
         .chain(evidence.rejected().iter().copied())
+        .chain(costs.rejected())
         .collect();
     snapshot.rejected.sort_unstable();
     snapshot.coverage = COVERAGE.to_vec();
@@ -118,6 +124,7 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
             clock: None,
         });
     }
+    costs.observe(&mut snapshot);
     for run in evidence.runs() {
         usage_observations(&mut snapshot, &run);
     }
