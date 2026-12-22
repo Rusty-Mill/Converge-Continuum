@@ -44,14 +44,14 @@ use continuum_promotion::{
 use continuum_store::{ChangeStore, LocalChangeStore};
 use continuum_transaction::{CheckName, Manifest, Membership, PolicyRef, Transactions};
 use continuum_validation::{
-    Artifacts, Evidence, EvidenceStore, Inputs, Lock, LogRef, Policy as CheckPolicy, Requirements,
+    Artifacts, Evidence, EvidenceStore, Inputs, Lock, Policy as CheckPolicy, Requirements,
     Toolchain,
 };
 use continuum_worker::{
     Admission, Capabilities, Config, LocalWorker, Policy as Admit, Pool, Record, Resources,
     Scheduled, Task, Worker, Workstream, records,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -247,30 +247,6 @@ impl Remote for Wire {
         candidate: &GitObjectId,
     ) -> Result<bool, RemoteError> {
         self.inner.lands(head, base, candidate)
-    }
-}
-
-/// Logs read out of the journal once, so the gate inside
-/// `Promotions::prepare` can read them while the journal is borrowed mutably.
-/// The gate still verifies every byte against the evidence.
-struct Logs(BTreeMap<[u8; 32], Vec<u8>>);
-
-impl Logs {
-    fn of(store: &EvidenceStore, journal: &Journal, evidence: &Evidence) -> Self {
-        let source = store.logs(journal);
-        let mut logs = BTreeMap::new();
-        for result in evidence.results() {
-            if let Some(bytes) = source.read(&result.log).expect("read log") {
-                logs.insert(result.log.sha256, bytes);
-            }
-        }
-        Self(logs)
-    }
-}
-
-impl Artifacts for Logs {
-    fn read(&self, log: &LogRef) -> std::io::Result<Option<Vec<u8>>> {
-        Ok(self.0.get(&log.sha256).cloned())
     }
 }
 
@@ -856,10 +832,7 @@ impl Slice {
         evidence: Option<&Evidence>,
     ) -> Result<(OperationId, Permit), PromotionError> {
         let store = self.evidence();
-        let logs = match evidence {
-            Some(e) => Logs::of(&store, &self.journal, e),
-            None => Logs(BTreeMap::new()),
-        };
+        let logs = store.logs(&self.journal);
         let mut objects = GitCli::open(&self.repo.dir()).expect("open");
         self.promotions.prepare(
             &mut self.journal,

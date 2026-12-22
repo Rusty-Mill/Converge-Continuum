@@ -187,10 +187,6 @@ model.
 - **Hosted merge path.** The remote is a local bare repository updated by
   `GitRemote` compare-and-swap. The GitHub merge-API path (#916) needs a strict
   ruleset on a real repository; not exercised.
-- **Evidence logs into `Promotions::prepare`.** `EvidenceStore::logs` borrows
-  the journal while `prepare` needs it mutably, so the harness reads the
-  evidence's logs out first; the gate still verifies every byte. An owned log
-  view would remove the copy (follow-up card proposed).
 - **Recording integration.** The pool owns its coordinator and has no
   integration call, so the harness records `integrated` through a second
   coordinator over the same journal; the pool replays it.

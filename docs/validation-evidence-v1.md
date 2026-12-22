@@ -92,7 +92,11 @@ readiness.
 
 `logs(journal)` reads recorded logs from the journal's artifacts for the gate.
 A corrupt artifact reads as bytes that cannot verify, so the gate reports
-`LogCorrupt`; an absent one is `LogMissing`.
+`LogCorrupt`; an absent one is `LogMissing`. The view holds a read-only
+artifact handle, not the journal, so it passes straight to
+`Promotions::prepare`, which needs the journal mutably. It reads and verifies
+from disk on every call and keeps no copy. It covers records the store had
+caught up with when `logs` was called.
 
 ## Coalescing
 

@@ -43,6 +43,13 @@ public `continuum_git::read_commit`.
    classification. A failed read records nothing. After a restart,
    `recover` settles every unfinished operation at once (`recovery-v1.md`, #911).
 
+## Evidence logs
+
+`Preparation::artifacts` is where the gate reads each log and verifies it
+against the evidence. For recorded evidence pass `&store.logs(&journal)` from
+`EvidenceStore`: it does not borrow the journal, so no log is copied out first.
+A missing, corrupt or substituted log is `NotReady` and nothing is journaled.
+
 ## Group binding
 
 The validation inputs carry only a `GroupId`, a digest over the group's target

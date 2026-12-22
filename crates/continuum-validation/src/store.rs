@@ -6,8 +6,9 @@
 //! the record unless every log is durable and verifies.
 
 use continuum_journal::{
-    ArtifactError, ArtifactId, Command, CommandKey, Cursor, EventKind, ExpectedVersion, Journal,
-    JournalError, MAX_REFS, NewEvent, Receipt, RecordedEvent, ReplayError, StreamId,
+    ArtifactError, ArtifactId, ArtifactReader, Command, CommandKey, Cursor, EventKind,
+    ExpectedVersion, Journal, JournalError, MAX_REFS, NewEvent, Receipt, RecordedEvent,
+    ReplayError, StreamId,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -247,10 +248,12 @@ impl EvidenceStore {
         &self.rejected
     }
 
-    /// Recorded logs as the gate reads them, from the journal's artifacts.
-    pub fn logs<'a>(&'a self, journal: &'a Journal) -> JournalLogs<'a> {
+    /// Recorded logs as the gate reads them, from the journal's artifacts. The
+    /// view does not borrow the journal, so it can be passed to a call that
+    /// writes it. Each read goes to disk and is verified; nothing is cached.
+    pub fn logs(&self, journal: &Journal) -> JournalLogs<'_> {
         JournalLogs {
-            journal,
+            artifacts: journal.artifacts().reader(),
             index: &self.logs,
         }
     }
@@ -305,8 +308,9 @@ fn admit(event: &RecordedEvent) -> Option<Admitted> {
 }
 
 /// Gate reads of recorded logs, through the journal's verified artifacts.
+#[derive(Clone, Debug)]
 pub struct JournalLogs<'a> {
-    journal: &'a Journal,
+    artifacts: ArtifactReader,
     index: &'a BTreeMap<[u8; 32], ArtifactId>,
 }
 
@@ -315,7 +319,7 @@ impl Artifacts for JournalLogs<'_> {
         let Some(id) = self.index.get(&log.sha256) else {
             return Ok(None);
         };
-        match self.journal.artifacts().get(id) {
+        match self.artifacts.get(id) {
             Ok(bytes) => Ok(bytes),
             // Bytes that do not hash to their identity are not the log.
             Err(ArtifactError::Corrupt { .. }) => Ok(corrupt(log)),

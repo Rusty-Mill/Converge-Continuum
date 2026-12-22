@@ -39,10 +39,18 @@ pub struct ArtifactScan {
     pub stray: Vec<PathBuf>,
 }
 
+/// Verified reads of a journal's artifacts, without borrowing the journal. It
+/// cannot write. Artifacts are publish-once, so it stays valid while the
+/// journal is appended to, or closed.
+#[derive(Clone, Debug)]
+pub struct ArtifactReader {
+    objects: PathBuf,
+}
+
 /// `<root>/artifacts/sha256/<2 hex>/<62 hex>`, staged through `<root>/tmp/`.
 #[derive(Debug)]
 pub struct ArtifactStore {
-    objects: PathBuf,
+    reader: ArtifactReader,
     staging: Staging,
 }
 
@@ -51,36 +59,10 @@ fn io_err(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> FsError {
     move |source| FsError { op, path, source }
 }
 
-impl ArtifactStore {
-    /// Use `objects` for artifacts and `tmp` for staging; both must exist.
-    pub(crate) fn new(objects: PathBuf, tmp: PathBuf) -> Self {
-        Self {
-            objects,
-            staging: Staging::new(tmp, "link artifact"),
-        }
-    }
-
+impl ArtifactReader {
     fn path(&self, id: &ArtifactId) -> PathBuf {
         let hex = id.to_hex();
         self.objects.join(&hex[..2]).join(&hex[2..])
-    }
-
-    /// Durably store `bytes` once and return their identity.
-    pub fn put(&self, bytes: &[u8]) -> Result<(ArtifactId, Stored), ArtifactError> {
-        let id = ArtifactId::of(bytes);
-        let path = self.path(&id);
-        let fanout = path.parent().unwrap_or(&self.objects);
-        fs::create_dir_all(fanout).map_err(io_err("create artifact directory", fanout))?;
-        let stored = match self.staging.publish(&path, bytes)? {
-            Linked::Created => Stored::Created,
-            Linked::Exists => {
-                self.require(&id)?;
-                Stored::AlreadyPresent
-            }
-        };
-        // Always: another put may have created the fanout and not synced it yet.
-        sync_dir(&self.objects)?;
-        Ok((id, stored))
     }
 
     /// Read and verify an artifact; `None` when it was never stored.
@@ -96,6 +78,44 @@ impl ArtifactStore {
         }
         Ok(Some(bytes))
     }
+}
+
+impl ArtifactStore {
+    /// Use `objects` for artifacts and `tmp` for staging; both must exist.
+    pub(crate) fn new(objects: PathBuf, tmp: PathBuf) -> Self {
+        Self {
+            reader: ArtifactReader { objects },
+            staging: Staging::new(tmp, "link artifact"),
+        }
+    }
+
+    /// A read-only handle to the same artifacts, owned by the caller.
+    pub fn reader(&self) -> ArtifactReader {
+        self.reader.clone()
+    }
+
+    /// Durably store `bytes` once and return their identity.
+    pub fn put(&self, bytes: &[u8]) -> Result<(ArtifactId, Stored), ArtifactError> {
+        let id = ArtifactId::of(bytes);
+        let path = self.reader.path(&id);
+        let fanout = path.parent().unwrap_or(&self.reader.objects);
+        fs::create_dir_all(fanout).map_err(io_err("create artifact directory", fanout))?;
+        let stored = match self.staging.publish(&path, bytes)? {
+            Linked::Created => Stored::Created,
+            Linked::Exists => {
+                self.require(&id)?;
+                Stored::AlreadyPresent
+            }
+        };
+        // Always: another put may have created the fanout and not synced it yet.
+        sync_dir(&self.reader.objects)?;
+        Ok((id, stored))
+    }
+
+    /// Read and verify an artifact; `None` when it was never stored.
+    pub fn get(&self, id: &ArtifactId) -> Result<Option<Vec<u8>>, ArtifactError> {
+        self.reader.get(id)
+    }
 
     /// Whether `id` is stored, verifies, and its directory entry is synced, so a
     /// commit may reference it. A link left unsynced by a crashed writer is synced here.
@@ -103,18 +123,18 @@ impl ArtifactStore {
         if self.get(id)?.is_none() {
             return Ok(false);
         }
-        let path = self.path(id);
+        let path = self.reader.path(id);
         if let Some(fanout) = path.parent() {
             sync_dir(fanout)?;
         }
-        sync_dir(&self.objects)?;
+        sync_dir(&self.reader.objects)?;
         Ok(true)
     }
 
     /// Every stored artifact, verified. Sorted.
     pub fn scan(&self) -> Result<ArtifactScan, ArtifactError> {
         let mut scan = ArtifactScan::default();
-        for fanout in read_dir(&self.objects)? {
+        for fanout in read_dir(&self.reader.objects)? {
             let name = fanout.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !fanout.is_dir() || name.len() != 2 {
                 scan.stray.push(fanout);

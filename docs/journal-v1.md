@@ -151,6 +151,8 @@ commit as it happened (tested).
 `converge.continuum/artifact\0` and the bytes, using the shared publish-once
 protocol in `continuum_store::durable`. An existing artifact is verified, never
 rewritten; corrupt bytes are reported and left as found. `get` re-verifies.
+`artifacts().reader()` is an owned handle with only `get`: it reads while the
+journal is borrowed mutably and cannot write.
 
 ## Per-stream reads
 
