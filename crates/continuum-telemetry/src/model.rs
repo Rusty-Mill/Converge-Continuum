@@ -6,6 +6,7 @@
 //! measured, a class, not applicable, or missing with its reason.
 
 use continuum_coordinator::{JobId, Name};
+use continuum_history::mainline;
 use continuum_history::metrics::{Gap, Metric as HistoryMetric, Unit as HistoryUnit};
 use sha2::{Digest as _, Sha256};
 
@@ -77,11 +78,51 @@ impl LiveMetric {
     }
 }
 
+/// A signal about an integrated revision after it landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MainlineMetric {
+    /// Mainline CI on exactly the integrated revision.
+    MainCi,
+    /// Whether the mainline turned red at it or already was.
+    CiBreak,
+    /// How the first later landing that passed came about.
+    Recovery,
+    /// That landing's time minus this one's.
+    TimeToGreen,
+    /// Later landings' reverts of it or of a commit it brought in.
+    Reverts,
+    /// Reverts it carries whose target is not in the dataset.
+    UnlinkedReverts,
+}
+
+impl MainlineMetric {
+    pub const ALL: [MainlineMetric; 6] = [
+        MainlineMetric::MainCi,
+        MainlineMetric::CiBreak,
+        MainlineMetric::Recovery,
+        MainlineMetric::TimeToGreen,
+        MainlineMetric::Reverts,
+        MainlineMetric::UnlinkedReverts,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MainlineMetric::MainCi => "main_ci",
+            MainlineMetric::CiBreak => "ci_break",
+            MainlineMetric::Recovery => "recovery",
+            MainlineMetric::TimeToGreen => "time_to_green",
+            MainlineMetric::Reverts => "reverts",
+            MainlineMetric::UnlinkedReverts => "unlinked_reverts",
+        }
+    }
+}
+
 /// Any metric a snapshot can hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Metric {
     Live(LiveMetric),
     History(HistoryMetric),
+    Mainline(MainlineMetric),
 }
 
 /// How a metric's values read.
@@ -129,11 +170,12 @@ impl Role {
 }
 
 impl Metric {
-    /// `live.queue_wait` or `history.ci_execution`.
+    /// `live.queue_wait`, `history.ci_execution` or `mainline.main_ci`.
     pub fn name(self) -> String {
         match self {
             Metric::Live(m) => format!("live.{}", m.name()),
             Metric::History(m) => format!("history.{}", m.name()),
+            Metric::Mainline(m) => format!("mainline.{}", m.name()),
         }
     }
 
@@ -150,6 +192,13 @@ impl Metric {
             Metric::History(m) => match m.unit() {
                 HistoryUnit::Seconds => Unit::Millis,
                 HistoryUnit::Count => Unit::Count,
+            },
+            Metric::Mainline(m) => match m {
+                MainlineMetric::MainCi | MainlineMetric::CiBreak | MainlineMetric::Recovery => {
+                    Unit::Class
+                }
+                MainlineMetric::TimeToGreen => Unit::Millis,
+                MainlineMetric::Reverts | MainlineMetric::UnlinkedReverts => Unit::Count,
             },
         }
     }
@@ -177,6 +226,8 @@ impl Metric {
                 H::HeadRewrites | H::QueueEjections => Role::Churn,
                 H::QueueEntries | H::PrCiRuns | H::QueueAnchorRuns => Role::Volume,
             },
+            Metric::Mainline(MainlineMetric::UnlinkedReverts) => Role::Volume,
+            Metric::Mainline(_) => Role::Outcome,
         }
     }
 }
@@ -190,6 +241,8 @@ pub enum Missing {
     ClockOrder,
     /// The history source cannot support it, for this reason.
     History(Gap),
+    /// Nothing was observed after the landing, for this reason.
+    Mainline(mainline::Gap),
 }
 
 impl Missing {
@@ -198,6 +251,7 @@ impl Missing {
             Missing::Open => "open",
             Missing::ClockOrder => "clock_order",
             Missing::History(g) => g.label(),
+            Missing::Mainline(g) => g.label(),
         }
     }
 }
@@ -226,6 +280,8 @@ pub enum Subject {
     Stream(String),
     Pr(u64),
     Run(u64),
+    /// An integrated revision, by commit SHA.
+    Landing(String),
 }
 
 /// A journal event an observation was derived from: its position, kind and payload schema.
@@ -245,6 +301,12 @@ pub enum Source {
     },
     /// A record of a pinned history dataset: `prs.jsonl` by PR number, `runs.jsonl` by run id.
     History { file: &'static str, record: u64 },
+    /// Records of a pinned mainline dataset: `landings.jsonl` by SHA (the subject
+    /// first, unless its predecessor is cited) and `main_runs.jsonl` by run id.
+    Mainline {
+        landings: Vec<String>,
+        runs: Vec<u64>,
+    },
 }
 
 /// Whose clock timed the observation.
@@ -271,7 +333,7 @@ pub struct Observation {
     pub subject: Subject,
     pub value: Value,
     /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`)
-    /// or a PR's or run's head SHA. `None` when the source names none.
+    /// a PR's or run's head SHA, or the integrated revision. `None` when the source names none.
     pub revision: Option<String>,
     pub source: Source,
     /// `None` for counts that no clock timed.
@@ -460,7 +522,15 @@ mod tests {
         let names: std::collections::BTreeSet<String> = LiveMetric::ALL
             .iter()
             .map(|m| Metric::Live(*m).name())
+            .chain(
+                MainlineMetric::ALL
+                    .iter()
+                    .map(|m| Metric::Mainline(*m).name()),
+            )
             .collect();
-        assert_eq!(names.len(), LiveMetric::ALL.len());
+        assert_eq!(
+            names.len(),
+            LiveMetric::ALL.len() + MainlineMetric::ALL.len()
+        );
     }
 }

@@ -12,7 +12,8 @@ decision and edits no other crate.
 ```bash
 cargo run --locked -p continuum-telemetry -- history crates/continuum-history/fixtures/rusty-mill-2026w50
 cargo run --locked -p continuum-telemetry -- journal <journal_dir>
-cargo run --locked -p continuum-telemetry -- observations (journal|history) <dir>
+cargo run --locked -p continuum-telemetry -- mainline <mainline_dataset_dir>
+cargo run --locked -p continuum-telemetry -- observations (journal|history|mainline) <dir>
 cargo run --locked -p continuum-telemetry -- correlate <journal_dir> <dataset_dir>
 ```
 
@@ -32,11 +33,11 @@ An observation is one metric of one subject with:
   (`before_run_window`, `later_attempt`, ...).
 - **source**: the journal stream and every event used, each by sequence number,
   kind and payload schema; or the history file and record (`prs.jsonl` by PR
-  number, `runs.jsonl` by run id).
+  number, `runs.jsonl` by run id); or the mainline landings by SHA and runs by id.
 - **clock**: `coordinator` (the injected clock stored in each event) or
   `github` (API timestamps, whole seconds). Counts no clock timed carry none.
 - **revision**: the exact input it is about: a job's subject (for example
-  `group/<id>@<version>`) or a PR's or run's head SHA.
+  `group/<id>@<version>`), a PR's or run's head SHA, or the integrated revision.
 
 Each metric has a role (wait, work, integration, rework, churn, volume,
 fairness, outcome), so different sources can be compared by role.
@@ -76,6 +77,13 @@ missingness, seconds converted to milliseconds. The basis records the
 dataset and the SHA-256 of its `manifest.json`; `history::load` refuses a
 dataset whose record files differ from the manifest's pins.
 
+### Mainline metrics
+
+What happened to each integrated revision after it landed: mainline CI, reverts
+and recovery, from a pinned mainline dataset (#1930). Definitions, reasons for
+missing values and limits are in
+[mainline-outcomes-v1.md](mainline-outcomes-v1.md).
+
 ## Coverage
 
 Each snapshot lists what it observes and what it cannot, so an absent measure
@@ -85,9 +93,12 @@ reads as absent rather than zero:
 - Counted only: promotions (`promotion.attempt` per stream; the payload codec
   is private to `continuum-promotion`) and merge landings.
 - Not recorded by any source: application attempts and integration groups
-  (pure and content-addressed, not journaled), resource use, model and agent
-  cost, and correctness after integration. Recording them needs new events
-  from their owners, under their own cards.
+  (pure and content-addressed, not journaled), resource use, and model and agent
+  cost. Recording them needs new events from their owners, under their own
+  cards.
+- In its own source only: correctness after integration. Neither the journal nor
+  a history dataset records it, so their snapshots still list it as not
+  recorded; a mainline snapshot observes it.
 
 ## Snapshots
 
@@ -119,8 +130,11 @@ name a possible cause the snapshot cannot establish.
 | `expiry_over_failure` | hypothesis | more lease expiries than failure reports |
 | `worker_share` | observed | one worker took at least `fairness_ratio` times another's claims |
 | `bypassed` | observed | claims passed over earlier-ready jobs |
+| `main_broken` | observed + hypothesis (`main_broken_cause`) | a landing turned the mainline red |
+| `reverted` | observed + hypothesis (`reverted_cause`) | a later landing reverted one |
 
-Rules other than `bypassed` and `expiry_over_failure` need `min_n` values.
+Rules other than `bypassed`, `expiry_over_failure`, `main_broken` and `reverted`
+need `min_n` values.
 
 On rusty-mill-2026w50 the rules report long tails in PR elapsed, review-ready
 to merge, integration latency and final queue wait; queue ejections in 32% of
@@ -145,7 +159,7 @@ and population, so the table is descriptive only.
   promotions and merges by count. Applications and groups are not journaled.
 - Promotion outcomes are not classified until `continuum-promotion` exposes
   its codec (a shared-contract change for a later card).
-- Resource use, model/agent cost and post-integration correctness have no
-  source yet.
+- Resource use and model/agent cost have no source yet. Correctness after
+  integration is limited to what mainline CI and reverts show.
 - Times are the sources' clocks. Coordinator times are trustworthy within one
   journal; GitHub times are whole seconds.

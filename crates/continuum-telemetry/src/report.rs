@@ -165,6 +165,7 @@ fn observation_json(i: usize, o: &Observation) -> Json {
         Subject::Stream(s) => json!({"stream": s}),
         Subject::Pr(n) => json!({"pr": n}),
         Subject::Run(n) => json!({"run": n}),
+        Subject::Landing(sha) => json!({"landing": sha}),
     };
     let source = match &o.source {
         Source::Journal { stream, events } => json!({
@@ -172,6 +173,9 @@ fn observation_json(i: usize, o: &Observation) -> Json {
             "events": events.iter().map(|e| json!({"seq": e.seq, "kind": e.kind, "schema": e.schema})).collect::<Vec<_>>(),
         }),
         Source::History { file, record } => json!({"file": file, "record": record}),
+        Source::Mainline { landings, runs } => {
+            json!({"landings.jsonl": landings, "main_runs.jsonl": runs})
+        }
     };
     json!({
         "i": i,
