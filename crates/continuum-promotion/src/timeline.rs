@@ -2,6 +2,7 @@
 //! reporting. Built by the same replay rules as [`Promotions`](crate::Promotions);
 //! it exposes no encoding and cannot write.
 
+use continuum_authority::Millis;
 use continuum_journal::{Cursor, Journal, ReplayError};
 use std::collections::BTreeMap;
 
@@ -20,6 +21,9 @@ pub struct Step {
     pub kind: &'static str,
     /// Payload schema.
     pub schema: u16,
+    /// When it was recorded, by the clock given to `Promotions::load`; `None`
+    /// for schema 1, which stored no time.
+    pub at: Option<Millis>,
 }
 
 /// One operation as the journal leaves it, and the events that took it there.
@@ -61,11 +65,12 @@ impl Timelines {
                 match apply(&mut operations, recorded) {
                     Applied::Other => {}
                     Applied::Rejected => rejected.push(recorded.seq),
-                    Applied::Accepted(id, kind) => {
+                    Applied::Accepted(id, kind, at) => {
                         let step = Step {
                             seq: recorded.seq,
                             kind,
                             schema: recorded.schema,
+                            at,
                         };
                         // Replay accepts an operation's intent first, and only once.
                         steps

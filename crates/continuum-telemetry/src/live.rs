@@ -3,8 +3,8 @@
 //! Only events their owning crate accepts on replay are observed:
 //! [`Coordinator::load`] re-checks every `coordinator.*` transition and
 //! [`Timelines::read`] every `promotion.*` one. The ones they refuse are listed
-//! in [`Snapshot::rejected`] and skipped here. Job times are the coordinator's
-//! own clock readings stored in the events. Failure reasons, cancellers,
+//! in [`Snapshot::rejected`] and skipped here. Times are the
+//! owner's own clock readings stored in the events. Failure reasons, cancellers,
 //! integration records and artifacts are never copied or read.
 
 use continuum_coordinator::{
@@ -163,12 +163,22 @@ fn promotion_observations(s: &mut Snapshot, promotion: &Timeline) {
     let attempts = Value::Measured(i64::from(op.attempts));
     push(LiveMetric::PromotionAttempts, attempts, &steps, None);
 
-    let (elapsed, steps) = if op.phase.is_final() {
-        (Value::Missing(Missing::Untimed), vec![intent, latest])
+    let (time, steps) = if op.phase.is_final() {
+        (promotion_span(intent, latest), vec![intent, latest])
     } else {
         (Value::Missing(Missing::Open), vec![intent])
     };
-    push(LiveMetric::IntentToOutcome, elapsed, &steps, None);
+    let clock = Some(Clock::Promotion);
+    push(LiveMetric::IntentToOutcome, time, &steps, clock);
+}
+
+/// `to - from`. Promotion records an outcome whatever its clock says, so the
+/// readings can go back; schema 1 events have none.
+fn promotion_span(from: Step, to: Step) -> Value {
+    let (Some(from), Some(to)) = (from.at, to.at) else {
+        return Value::Missing(Missing::Untimed);
+    };
+    elapsed(from.0, to.0)
 }
 
 fn promotion_class(p: &PromotionPhase) -> &'static str {
@@ -497,7 +507,11 @@ fn phase_class(p: &Phase) -> &'static str {
 /// `to - from`. The coordinator keeps a job's times from going back, so
 /// `ClockOrder` marks a broken invariant rather than a guess.
 fn span(from: Mark, to: Mark) -> Value {
-    match to.at.0.checked_sub(from.at.0) {
+    elapsed(from.at.0, to.at.0)
+}
+
+fn elapsed(from: u64, to: u64) -> Value {
+    match to.checked_sub(from) {
         Some(d) => Value::Measured(i64::try_from(d).unwrap_or(i64::MAX)),
         None => Value::Missing(Missing::ClockOrder),
     }

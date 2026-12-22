@@ -268,6 +268,8 @@ pub enum Source {
 pub enum Clock {
     /// The coordinator's injected clock, stored in each event.
     Coordinator,
+    /// The promoter's injected clock, stored in each `promotion.*` event.
+    Promotion,
     /// GitHub's API timestamps, whole seconds.
     GitHub,
 }
@@ -276,6 +278,7 @@ impl Clock {
     pub fn name(self) -> &'static str {
         match self {
             Clock::Coordinator => "coordinator",
+            Clock::Promotion => "promotion",
             Clock::GitHub => "github",
         }
     }

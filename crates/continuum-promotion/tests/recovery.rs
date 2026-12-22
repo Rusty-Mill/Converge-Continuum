@@ -192,7 +192,7 @@ fn an_unreadable_remote_blocks_and_records_nothing_until_it_answers() {
 fn an_exhausted_retry_policy_or_a_missing_candidate_escalates() {
     let (mut f, id, mut remote, _) = crash_at(Failpoint::BeforeSend);
     let id = id.expect("operation");
-    f.promotions = Promotions::load(&f.journal, retries(1)).expect("load");
+    f.promotions = Promotions::load(&f.journal, retries(1), Box::new(FixedClock)).expect("load");
     let found = recover(&mut f, &mut remote);
     assert_eq!(
         found[0].disposition,

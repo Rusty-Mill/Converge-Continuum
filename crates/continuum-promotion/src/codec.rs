@@ -1,7 +1,8 @@
-//! Event payloads, schema 1: big endian, length-prefixed, strict, so one value
-//! has one encoding and an intent's SHA-256 is a stable operation id.
+//! Event payloads: big endian, length-prefixed, strict, so one value has one
+//! encoding and an intent's SHA-256 is a stable operation id. Schema 2 is
+//! schema 1 followed by the time the event was recorded; schema 1 is still read.
 
-use continuum_authority::{Branch, DecisionId, GrantId, Target};
+use continuum_authority::{Branch, DecisionId, GrantId, Millis, Target};
 use continuum_kernel::GitObjectId;
 use continuum_ports::{
     EvidenceRef, GroupDefinition, Principal, RepositoryId, TransactionId, Version,
@@ -11,6 +12,11 @@ use sha2::{Digest as _, Sha256};
 use crate::model::{Intent, OperationId};
 
 pub type Bad = &'static str;
+
+/// Schema written by this crate.
+pub const SCHEMA: u16 = 2;
+/// Schema without a time, written before #1926.
+const UNTIMED: u16 = 1;
 
 /// Longest reason text kept in an outcome, in bytes.
 pub const MAX_REASON: usize = 1024;
@@ -65,7 +71,8 @@ impl Event {
         }]
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    /// The schema 2 payload of this event recorded at `at`.
+    pub fn encode(&self, at: Millis) -> Vec<u8> {
         let mut w = Writer::default();
         match self {
             Self::Intent(intent) => w.intent(intent),
@@ -75,11 +82,17 @@ impl Event {
             }
             Self::Outcome(outcome) => w.outcome(outcome),
         }
+        w.u64(at.0);
         w.0
     }
 
-    /// Decode a payload of `kind`; `None` for a kind this crate does not own.
-    pub fn decode(kind: &str, bytes: &[u8]) -> Option<Result<Self, Bad>> {
+    /// Decode a payload of `kind` and the time it was recorded, which schema 1
+    /// lacks; `None` for a kind this crate does not own.
+    pub fn decode(
+        kind: &str,
+        schema: u16,
+        bytes: &[u8],
+    ) -> Option<Result<(Self, Option<Millis>), Bad>> {
         let i = Self::KINDS.iter().position(|k| *k == kind)?;
         let mut r = Reader(bytes);
         let event = match i {
@@ -92,7 +105,14 @@ impl Event {
             })(),
             _ => r.outcome().map(Self::Outcome),
         };
-        Some(event.and_then(|e| r.end().map(|()| e)))
+        Some(event.and_then(|e| {
+            let at = match schema {
+                UNTIMED => None,
+                SCHEMA => Some(Millis(r.u64()?)),
+                _ => return Err("unknown schema"),
+            };
+            r.end().map(|()| (e, at))
+        }))
     }
 }
 
@@ -295,15 +315,20 @@ mod tests {
         ];
         for outcome in all {
             let event = Event::Outcome(outcome);
-            let mut bytes = event.encode();
-            let decoded = Event::decode(event.kind(), &bytes);
-            assert_eq!(decoded, Some(Ok(event.clone())));
-            bytes.push(0);
+            let mut bytes = event.encode(Millis(7));
+            let decode = |schema, bytes: &[u8]| Event::decode(event.kind(), schema, bytes);
+            let body = &bytes[..bytes.len() - 8];
             assert_eq!(
-                Event::decode(event.kind(), &bytes),
-                Some(Err("trailing bytes"))
+                decode(SCHEMA, &bytes),
+                Some(Ok((event.clone(), Some(Millis(7)))))
             );
+            assert_eq!(decode(UNTIMED, body), Some(Ok((event.clone(), None))));
+            assert_eq!(decode(SCHEMA, body), Some(Err("truncated")));
+            assert_eq!(decode(UNTIMED, &bytes), Some(Err("trailing bytes")));
+            assert_eq!(decode(SCHEMA + 1, &bytes), Some(Err("unknown schema")));
+            bytes.push(0);
+            assert_eq!(decode(SCHEMA, &bytes), Some(Err("trailing bytes")));
         }
-        assert_eq!(Event::decode("authority.decision", &[]), None);
+        assert_eq!(Event::decode("authority.decision", SCHEMA, &[]), None);
     }
 }

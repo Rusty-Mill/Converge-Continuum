@@ -5,10 +5,12 @@ mod common;
 
 use common::*;
 use continuum_telemetry::model::{
-    Config, Coverage, LiveMetric, Metric, Missing, Observation, Role, Snapshot, Source, Subject,
-    Unit, Value,
+    Clock as ObservedClock, Config, Coverage, LiveMetric, Metric, Missing, Observation, Role,
+    Snapshot, Source, Subject, Unit, Value,
 };
 use continuum_telemetry::{live, report};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const INTENT: &str = "promotion.intent";
 const ATTEMPT: &str = "promotion.attempt";
@@ -51,7 +53,8 @@ fn summary(s: &Snapshot, id: &OperationId) -> (Value, Value, Value) {
 fn every_outcome_is_told_apart_with_its_attempts() {
     use Value::{Class, Measured};
     let mut f = Fixture::new();
-    let elapsed = Value::Missing(Missing::Untimed);
+    // The fixture's clock stands still; the next test moves it.
+    let elapsed = Measured(0);
     let open = Value::Missing(Missing::Open);
     let base = f.base.clone();
     let mut run = |name: &str, steps: &[Step]| {
@@ -110,6 +113,86 @@ fn every_outcome_is_told_apart_with_its_attempts() {
     );
     assert_eq!(s.observations.len(), 3 * expect.len());
     assert!(s.rejected.is_empty());
+}
+
+#[derive(Clone, Default)]
+struct Ticking(Arc<AtomicU64>);
+
+impl Clock for Ticking {
+    fn now(&self) -> Millis {
+        Millis(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// Prepare at `from`, then promote at `to`; the clock is promotion's own.
+fn timed(f: &mut Fixture, name: &str, from: u64, to: u64) -> OperationId {
+    let clock = Ticking::default();
+    f.promotions = Promotions::load(&f.journal, retries(3), Box::new(clock.clone())).expect("load");
+    clock.0.store(from, Ordering::SeqCst);
+    let candidate = f.candidate(name);
+    let (id, permit) = f.prepare(&candidate).expect("prepare");
+    clock.0.store(to, Ordering::SeqCst);
+    let mut remote = Scripted::at(&f.base);
+    f.promote(&permit, &mut remote, &id).expect("promote");
+    id
+}
+
+#[test]
+fn intent_to_outcome_is_timed_by_the_promotion_clock() {
+    let mut f = Fixture::new();
+    let id = timed(&mut f, "forward", 5_000, 5_250);
+    // A clock that went back still records the outcome; its time is not a guess.
+    let back = timed(&mut f, "back", 9_000, 8_000);
+    let s = observe(&f);
+    let time = find(&s, &id, LiveMetric::IntentToOutcome);
+    assert_eq!(time.value, Value::Measured(250));
+    assert_eq!(time.clock, Some(ObservedClock::Promotion));
+    assert_eq!(cited(time), [INTENT, OUTCOME]);
+    let (class, _, elapsed) = summary(&s, &back);
+    assert_eq!(class, Value::Class("confirmed"));
+    assert_eq!(elapsed, Value::Missing(Missing::ClockOrder));
+}
+
+#[test]
+fn schema_1_operations_keep_their_outcome_and_report_no_time() {
+    let mut f = Fixture::new();
+    let id = timed(&mut f, "c1", 5_000, 5_250);
+    // The same history as schema 1 stored it: every payload without its time.
+    let mut old = Vec::new();
+    f.journal
+        .replay(continuum_journal::Cursor::START, |e| {
+            if e.kind.as_str().starts_with("promotion.") {
+                let payload = e.payload[..e.payload.len() - 8].to_vec();
+                old.push((e.stream.clone(), e.kind.clone(), payload));
+            }
+            Ok::<(), ()>(())
+        })
+        .expect("replay");
+    let (mut journal, _) = Journal::open(f.repo.root.join("schema-1")).expect("journal");
+    for (n, (stream, kind, payload)) in old.into_iter().enumerate() {
+        let command = Command {
+            key: CommandKey::new(format!("old/{n}")).expect("key"),
+            stream,
+            expected: ExpectedVersion::Any,
+            events: vec![NewEvent {
+                kind,
+                schema: 1,
+                artifacts: Vec::new(),
+                payload,
+            }],
+        };
+        journal.append(command).expect("append");
+    }
+    let s = live::observe(&journal, Config::default()).expect("observe");
+    assert!(s.rejected.is_empty());
+    assert_eq!(
+        summary(&s, &id),
+        (
+            Value::Class("confirmed"),
+            Value::Measured(1),
+            Value::Missing(Missing::Untimed)
+        )
+    );
 }
 
 #[test]

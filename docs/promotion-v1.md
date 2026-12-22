@@ -18,7 +18,7 @@ public `continuum_git::read_commit`.
 - `Promotions`: projection of the journal's `promotion.*` events plus the
   commands `prepare`, `promote`, `reconcile` and `cancel`.
 - `Timelines`: a read-only view for reporting (#1926): every operation with the
-  accepted events behind it (sequence, kind, schema), and the refused ones. It
+  accepted events behind it (sequence, kind, schema, time), and the refused ones. It
   replays by the same rules as `Promotions`; the encoding stays private and
   the view cannot write.
 - `Remote`: the port to the authoritative remote (`read`, `compare_and_swap`).
@@ -117,7 +117,13 @@ The default is `false`, so `GitRemote` is unchanged.
 | --- | --- |
 | `promotion/<operation id>` | `promotion.intent`, `promotion.attempt`, `promotion.outcome` |
 
-Payload schema 1: big endian, length-prefixed, strict. Every command checks
+Payload schema 2 (#1926): big endian, length-prefixed, strict. It is schema 1
+followed by the time the event was recorded, in milliseconds from the `Clock`
+given to `Promotions::load`. The time is for reporting: no transition depends
+on it, a clock that goes back never blocks an outcome, and it is outside the
+operation id, which stays the hash of the intent alone. Schema 1 events are
+still replayed, with no time; a build from before schema 2 rejects schema 2
+events. Every command checks
 the transition against the current phase and appends at the exact next stream
 version, keyed `promotion/<id>/<version>`. Replay checks each event again; an
 illegal transition, malformed payload, wrong schema or wrong stream confers

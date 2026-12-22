@@ -318,7 +318,7 @@ fn retries_stop_at_the_policy_limit_and_permits_must_match_the_intent() {
     f.promotions
         .reconcile(&mut f.journal, &mut remote, &id)
         .expect("reconcile");
-    f.promotions = Promotions::load(&f.journal, retries(1)).expect("reload");
+    f.promotions = Promotions::load(&f.journal, retries(1), Box::new(FixedClock)).expect("reload");
     assert!(matches!(
         f.promote(&permit, &mut remote, &id),
         Err(PromotionError::RetryLimit { attempts: 1 })

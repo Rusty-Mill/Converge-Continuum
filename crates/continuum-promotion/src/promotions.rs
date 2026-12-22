@@ -1,6 +1,6 @@
 //! Journal-backed integration operations: intent, attempts and observations.
 
-use continuum_authority::{Authority, GrantId, Permit, Target};
+use continuum_authority::{Authority, Clock, GrantId, Millis, Permit, Target};
 use continuum_git::{ObjectReader, read_commit};
 use continuum_journal::{
     Command, CommandKey, Cursor, EventKind, ExpectedVersion, Journal, NewEvent, RecordedEvent,
@@ -8,16 +8,14 @@ use continuum_journal::{
 };
 use continuum_ports::{AuthContext, EvidenceRef};
 use continuum_validation::{Artifacts, Evidence, Inputs, gate};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use crate::{
     PromotionError,
-    codec::{self, Event, Outcome},
+    codec::{self, Event, Outcome, SCHEMA},
     model::{Intent, Observed, Operation, OperationId, Phase, RetryPolicy},
     remote::{Cas, Remote, RemoteError},
 };
-
-const SCHEMA: u16 = 1;
 
 /// Everything `prepare` checks before it records an intent.
 pub struct Preparation<'a, A: Artifacts> {
@@ -31,24 +29,42 @@ pub struct Preparation<'a, A: Artifacts> {
 
 /// Every integration operation in one journal, as a projection of its
 /// `promotion.*` events. Each call first catches up from the last cursor.
-#[derive(Debug)]
 pub struct Promotions {
     cursor: Cursor,
     operations: BTreeMap<OperationId, Operation>,
     pub(crate) retry: RetryPolicy,
     /// Sequence numbers of `promotion.*` events that are not legal transitions.
     rejected: Vec<u64>,
+    clock: Box<dyn Clock>,
+}
+
+impl fmt::Debug for Promotions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Promotions")
+            .field("cursor", &self.cursor)
+            .field("operations", &self.operations)
+            .field("retry", &self.retry)
+            .field("rejected", &self.rejected)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Promotions {
     /// Rebuild every operation from the whole journal. `retry` bounds the
-    /// conditional updates any one operation may send.
-    pub fn load(journal: &Journal, retry: RetryPolicy) -> Result<Self, PromotionError> {
+    /// conditional updates any one operation may send. Each event is stamped
+    /// from `clock` for reporting only: no transition depends on a time, so a
+    /// clock that goes back never blocks recording an outcome.
+    pub fn load(
+        journal: &Journal,
+        retry: RetryPolicy,
+        clock: Box<dyn Clock>,
+    ) -> Result<Self, PromotionError> {
         let mut promotions = Self {
             cursor: Cursor::START,
             operations: BTreeMap::new(),
             retry,
             rejected: Vec::new(),
+            clock,
         };
         promotions.sync(journal)?;
         Ok(promotions)
@@ -271,7 +287,7 @@ impl Promotions {
                 kind: EventKind::new(event.kind()).map_err(|_| PromotionError::Invalid("kind"))?,
                 schema: SCHEMA,
                 artifacts: Vec::new(),
-                payload: event.encode(),
+                payload: event.encode(self.clock.now()),
             }],
         };
         let appended = journal.append(command);
@@ -408,8 +424,9 @@ pub(crate) enum Applied {
     Other,
     /// Malformed, an illegal transition, or on the wrong stream: confers nothing.
     Rejected,
-    /// A legal transition of this operation, of this event kind.
-    Accepted(OperationId, &'static str),
+    /// A legal transition of this operation, of this event kind and time
+    /// (`None` for schema 1).
+    Accepted(OperationId, &'static str, Option<Millis>),
 }
 
 /// Apply one recorded event to `operations` if it is a legal transition.
@@ -417,30 +434,28 @@ pub(crate) fn apply(
     operations: &mut BTreeMap<OperationId, Operation>,
     recorded: &RecordedEvent,
 ) -> Applied {
-    let Some(decoded) = Event::decode(recorded.kind.as_str(), &recorded.payload) else {
+    let Some(decoded) = Event::decode(recorded.kind.as_str(), recorded.schema, &recorded.payload)
+    else {
         return Applied::Other;
     };
-    let accepted = decoded
-        .ok()
-        .filter(|_| recorded.schema == SCHEMA)
-        .and_then(|event| {
-            let id = match &event {
-                Event::Intent(intent) => codec::operation_id(intent),
-                _ => recorded
-                    .stream
-                    .as_str()
-                    .strip_prefix("promotion/")
-                    .and_then(parse_hex)
-                    .map(OperationId)?,
-            };
-            if recorded.stream.as_str() != format!("promotion/{}", id.hex()) {
-                return None;
-            }
-            let op = operations.get(&id);
-            let (phase, attempts) = next(op.map(|op| (&op.phase, op.attempts)), &event).ok()?;
-            Some((id, event, phase, attempts))
-        });
-    let Some((id, event, phase, attempts)) = accepted else {
+    let accepted = decoded.ok().and_then(|(event, at)| {
+        let id = match &event {
+            Event::Intent(intent) => codec::operation_id(intent),
+            _ => recorded
+                .stream
+                .as_str()
+                .strip_prefix("promotion/")
+                .and_then(parse_hex)
+                .map(OperationId)?,
+        };
+        if recorded.stream.as_str() != format!("promotion/{}", id.hex()) {
+            return None;
+        }
+        let op = operations.get(&id);
+        let (phase, attempts) = next(op.map(|op| (&op.phase, op.attempts)), &event).ok()?;
+        Some((id, event, at, phase, attempts))
+    });
+    let Some((id, event, at, phase, attempts)) = accepted else {
         return Applied::Rejected;
     };
     let kind = event.kind();
@@ -463,7 +478,7 @@ pub(crate) fn apply(
             }
         }
     }
-    Applied::Accepted(id, kind)
+    Applied::Accepted(id, kind, at)
 }
 
 fn parse_hex(text: &str) -> Option<[u8; 32]> {
