@@ -12,7 +12,7 @@ use continuum_coordinator::{
     Phase, SCHEMA,
 };
 use continuum_journal::{Journal, RecordedEvent, ReplayError};
-use continuum_promotion::{Phase as PromotionPhase, Step, Timeline, Timelines};
+use continuum_promotion::{Phase as PromotionPhase, RecordedAt, Step, Timeline, Timelines};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
@@ -133,52 +133,75 @@ fn count_landing(landings: &mut BTreeMap<String, Vec<EventRef>>, e: &RecordedEve
 fn promotion_observations(s: &mut Snapshot, promotion: &Timeline) {
     let op = &promotion.operation;
     let stream = format!("promotion/{}", op.id.hex());
-    let mut push = |metric: LiveMetric, value: Value, steps: &[Step], clock: Option<Clock>| {
-        s.push(Observation {
-            metric: Metric::Live(metric),
-            subject: Subject::Stream(stream.clone()),
-            value,
-            revision: Some(hex(op.intent.target.candidate.as_bytes())),
-            source: Source::Journal {
-                stream: stream.clone(),
-                events: steps
-                    .iter()
-                    .map(|step| EventRef {
-                        seq: step.seq,
-                        kind: step.kind,
-                        schema: step.schema,
-                    })
-                    .collect(),
-            },
-            clock,
-        });
-    };
+    let mut push =
+        |metric: LiveMetric, value: Value, events: Vec<EventRef>, clock: Option<Clock>| {
+            s.push(Observation {
+                metric: Metric::Live(metric),
+                subject: Subject::Stream(stream.clone()),
+                value,
+                revision: Some(hex(op.intent.target.candidate.as_bytes())),
+                source: Source::Journal {
+                    stream: stream.clone(),
+                    events,
+                },
+                clock,
+            });
+        };
     let (intent, latest) = (promotion.intent, promotion.latest());
     let class = Value::Class(promotion_class(&op.phase));
-    push(LiveMetric::PromotionOutcome, class, &[latest], None);
+    push(
+        LiveMetric::PromotionOutcome,
+        class,
+        vec![cite(latest)],
+        None,
+    );
 
     // The intent is cited too: it is what shows that zero attempts means none.
     let sent = promotion.later.iter().filter(|step| step.kind == ATTEMPT);
-    let steps: Vec<Step> = std::iter::once(&intent).chain(sent).copied().collect();
+    let events = std::iter::once(&intent).chain(sent).copied().map(cite);
     let attempts = Value::Measured(i64::from(op.attempts));
-    push(LiveMetric::PromotionAttempts, attempts, &steps, None);
+    push(
+        LiveMetric::PromotionAttempts,
+        attempts,
+        events.collect(),
+        None,
+    );
 
-    let (time, steps) = if op.phase.is_final() {
+    let (time, bounds) = if op.phase.is_final() {
         (promotion_span(intent, latest), vec![intent, latest])
     } else {
         (Value::Missing(Missing::Open), vec![intent])
     };
+    let events = bounds.into_iter().flat_map(cite_timed).collect();
     let clock = Some(Clock::Promotion);
-    push(LiveMetric::IntentToOutcome, time, &steps, clock);
+    push(LiveMetric::IntentToOutcome, time, events, clock);
 }
 
 /// `to - from`. Promotion records an outcome whatever its clock says, so the
-/// readings can go back; schema 1 events have none.
+/// readings can go back; a build that stored no times left none.
 fn promotion_span(from: Step, to: Step) -> Value {
-    let (Some(from), Some(to)) = (from.at, to.at) else {
+    let (Some(from), Some(to)) = (from.time, to.time) else {
         return Value::Missing(Missing::Untimed);
     };
-    elapsed(from.0, to.0)
+    elapsed(from.at.0, to.at.0)
+}
+
+fn cite(step: Step) -> EventRef {
+    EventRef {
+        seq: step.seq,
+        kind: step.kind,
+        schema: step.schema,
+    }
+}
+
+/// The step and, if it has one, the event that times it.
+fn cite_timed(step: Step) -> impl Iterator<Item = EventRef> {
+    let time = step.time.map(|time| EventRef {
+        seq: time.seq,
+        kind: RecordedAt::KIND,
+        schema: time.schema,
+    });
+    std::iter::once(cite(step)).chain(time)
 }
 
 fn promotion_class(p: &PromotionPhase) -> &'static str {

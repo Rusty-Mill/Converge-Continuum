@@ -139,21 +139,31 @@ The default is `false`, so `GitRemote` is unchanged.
 
 | Stream | Events |
 | --- | --- |
-| `promotion/<operation id>` | `promotion.intent`, `promotion.attempt`, `promotion.outcome` |
+| `promotion/<operation id>` | `promotion.intent`, `promotion.attempt`, `promotion.outcome`, each followed by `promotion.time` |
 
-Payload schema 2 (#1926): big endian, length-prefixed, strict. It is schema 1
-followed by the time the event was recorded, in milliseconds from the `Clock`
-given to `Promotions::load`. The time is for reporting: no transition depends
-on it, a clock that goes back never blocks an outcome, and it is outside the
-operation id, which stays the hash of the intent alone. Schema 1 events are
-still replayed, with no time; a build from before schema 2 rejects schema 2
-events. Every command checks
+Payload schema 1: big endian, length-prefixed, strict. Every command checks
 the transition against the current phase and appends at the exact next stream
 version, keyed `promotion/<id>/<version>`. Replay checks each event again; an
 illegal transition, malformed payload, wrong schema or wrong stream confers
 nothing and is listed by `Promotions::rejected`. Other kinds are skipped. A
 written-in intent still needs a `Permit` (only `Authority::authorize` makes
 one) and an allowed `recheck` before anything is sent.
+
+### Times
+
+Each commit holds one transition and a `promotion.time` event (#1926): the time
+in milliseconds, u64 big endian, from the `Clock` given to `Promotions::load`.
+Times are for reporting. `Promotions` never reads them, no transition depends on
+one, and a clock that goes back never blocks an outcome. `Timelines` pairs a
+time with the transition directly before it in the same commit; any other time
+event is listed in `Timelines::rejected`.
+
+The time is its own event, not a new schema of the transitions, because builds
+from before it share journals with this one. Such a build refuses a transition
+schema it does not know, but then keeps the last phase it understood and can
+append or send from it. It skips an unknown kind, so it reads every transition
+here and stands in the same phase as this build. A change to the transitions'
+own encoding would first need a way to stop those builds from writing.
 
 ## Validation
 

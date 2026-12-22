@@ -26,7 +26,7 @@ pub use model::{Intent, Observed, Operation, OperationId, Phase, RetryPolicy};
 pub use promotions::{Preparation, Promotions};
 pub use recovery::{Blocker, Disposition, Recovered};
 pub use remote::{Cas, Remote, RemoteError};
-pub use timeline::{Step, Timeline, Timelines};
+pub use timeline::{RecordedAt, Step, Timeline, Timelines};
 
 use continuum_authority::{AuthorityError, Decision};
 use continuum_journal::JournalError;

@@ -3,16 +3,29 @@
 //! it exposes no encoding and cannot write.
 
 use continuum_authority::Millis;
-use continuum_journal::{Cursor, Journal, ReplayError};
+use continuum_journal::{CommandKey, Cursor, Journal, RecordedEvent, ReplayError};
 use std::collections::BTreeMap;
 
 use crate::{
-    PromotionError,
+    PromotionError, codec,
     model::{Operation, OperationId},
-    promotions::{Applied, apply},
+    promotions::{Applied, SCHEMA, apply},
 };
 
-/// One accepted `promotion.*` event.
+/// When a [`Step`] was recorded, and the `promotion.time` event that says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordedAt {
+    pub seq: u64,
+    pub schema: u16,
+    /// By the clock given to `Promotions::load`.
+    pub at: Millis,
+}
+
+impl RecordedAt {
+    pub const KIND: &'static str = codec::TIME_KIND;
+}
+
+/// One accepted `promotion.*` transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
     /// Journal sequence number.
@@ -21,9 +34,8 @@ pub struct Step {
     pub kind: &'static str,
     /// Payload schema.
     pub schema: u16,
-    /// When it was recorded, by the clock given to `Promotions::load`; `None`
-    /// for schema 1, which stored no time.
-    pub at: Option<Millis>,
+    /// `None` for a transition written by a build that stored no times.
+    pub time: Option<RecordedAt>,
 }
 
 /// One operation as the journal leaves it, and the events that took it there.
@@ -49,8 +61,9 @@ impl Timeline {
 pub struct Timelines {
     /// In operation id order.
     pub operations: Vec<Timeline>,
-    /// Journal positions of `promotion.*` events that confer nothing, the same
-    /// ones [`Promotions::rejected`](crate::Promotions::rejected) lists.
+    /// Journal positions of `promotion.*` events that confer nothing: the ones
+    /// [`Promotions::rejected`](crate::Promotions::rejected) lists, and times
+    /// that are malformed or not in the commit of the transition they follow.
     pub rejected: Vec<u64>,
 }
 
@@ -60,23 +73,38 @@ impl Timelines {
         let mut operations: BTreeMap<OperationId, Operation> = BTreeMap::new();
         let mut steps: BTreeMap<OperationId, (Step, Vec<Step>)> = BTreeMap::new();
         let mut rejected = Vec::new();
+        // The transition a time event may follow: its operation, position and command.
+        let mut last: Option<(OperationId, u64, CommandKey)> = None;
         journal
             .replay(Cursor::START, |recorded| {
+                if recorded.kind.as_str() == RecordedAt::KIND {
+                    let step = last
+                        .take()
+                        .filter(|(_, seq, key)| recorded.seq == seq + 1 && recorded.key == *key)
+                        .and_then(|(id, ..)| steps.get_mut(&id))
+                        .map(|(intent, later)| later.last_mut().unwrap_or(intent));
+                    match (step, time(recorded)) {
+                        (Some(step), Some(time)) => step.time = Some(time),
+                        _ => rejected.push(recorded.seq),
+                    }
+                    return Ok(());
+                }
                 match apply(&mut operations, recorded) {
                     Applied::Other => {}
                     Applied::Rejected => rejected.push(recorded.seq),
-                    Applied::Accepted(id, kind, at) => {
+                    Applied::Accepted(id, kind) => {
                         let step = Step {
                             seq: recorded.seq,
                             kind,
                             schema: recorded.schema,
-                            at,
+                            time: None,
                         };
                         // Replay accepts an operation's intent first, and only once.
                         steps
                             .entry(id)
                             .and_modify(|(_, later)| later.push(step))
                             .or_insert((step, Vec::new()));
+                        last = Some((id, recorded.seq, recorded.key.clone()));
                     }
                 }
                 Ok::<(), std::convert::Infallible>(())
@@ -101,4 +129,13 @@ impl Timelines {
             rejected,
         })
     }
+}
+
+fn time(recorded: &RecordedEvent) -> Option<RecordedAt> {
+    let at = codec::decode_time(&recorded.payload).filter(|_| recorded.schema == SCHEMA)?;
+    Some(RecordedAt {
+        seq: recorded.seq,
+        schema: recorded.schema,
+        at,
+    })
 }

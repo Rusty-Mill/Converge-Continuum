@@ -1,6 +1,5 @@
-//! Event payloads: big endian, length-prefixed, strict, so one value has one
-//! encoding and an intent's SHA-256 is a stable operation id. Schema 2 is
-//! schema 1 followed by the time the event was recorded; schema 1 is still read.
+//! Event payloads, schema 1: big endian, length-prefixed, strict, so one value
+//! has one encoding and an intent's SHA-256 is a stable operation id.
 
 use continuum_authority::{Branch, DecisionId, GrantId, Millis, Target};
 use continuum_kernel::GitObjectId;
@@ -13,13 +12,23 @@ use crate::model::{Intent, OperationId};
 
 pub type Bad = &'static str;
 
-/// Schema written by this crate.
-pub const SCHEMA: u16 = 2;
-/// Schema without a time, written before #1926.
-const UNTIMED: u16 = 1;
-
 /// Longest reason text kept in an outcome, in bytes.
 pub const MAX_REASON: usize = 1024;
+
+/// Kind of the companion event that times the `promotion.*` event before it in
+/// the same commit. It is its own kind, and the events it times keep schema 1,
+/// so that a build without it still reads every transition: such a build skips
+/// a kind it does not know, but would act on a stale phase if it had to refuse
+/// a transition it could not decode.
+pub const TIME_KIND: &str = "promotion.time";
+
+pub fn encode_time(at: Millis) -> Vec<u8> {
+    at.0.to_be_bytes().to_vec()
+}
+
+pub fn decode_time(bytes: &[u8]) -> Option<Millis> {
+    bytes.try_into().ok().map(|b| Millis(u64::from_be_bytes(b)))
+}
 
 const INTENT_DOMAIN: &[u8] = b"converge.continuum/promotion-intent\0";
 
@@ -71,8 +80,7 @@ impl Event {
         }]
     }
 
-    /// The schema 2 payload of this event recorded at `at`.
-    pub fn encode(&self, at: Millis) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         match self {
             Self::Intent(intent) => w.intent(intent),
@@ -82,17 +90,11 @@ impl Event {
             }
             Self::Outcome(outcome) => w.outcome(outcome),
         }
-        w.u64(at.0);
         w.0
     }
 
-    /// Decode a payload of `kind` and the time it was recorded, which schema 1
-    /// lacks; `None` for a kind this crate does not own.
-    pub fn decode(
-        kind: &str,
-        schema: u16,
-        bytes: &[u8],
-    ) -> Option<Result<(Self, Option<Millis>), Bad>> {
+    /// Decode a payload of `kind`; `None` for a kind this crate does not own.
+    pub fn decode(kind: &str, bytes: &[u8]) -> Option<Result<Self, Bad>> {
         let i = Self::KINDS.iter().position(|k| *k == kind)?;
         let mut r = Reader(bytes);
         let event = match i {
@@ -105,14 +107,7 @@ impl Event {
             })(),
             _ => r.outcome().map(Self::Outcome),
         };
-        Some(event.and_then(|e| {
-            let at = match schema {
-                UNTIMED => None,
-                SCHEMA => Some(Millis(r.u64()?)),
-                _ => return Err("unknown schema"),
-            };
-            r.end().map(|()| (e, at))
-        }))
+        Some(event.and_then(|e| r.end().map(|()| e)))
     }
 }
 
@@ -303,6 +298,35 @@ mod tests {
         assert!(cut.chars().all(|c| c == 'é'));
     }
 
+    /// These bytes are what every earlier build reads and writes. Changing them
+    /// needs a way to stop those builds from appending to the same operation.
+    #[test]
+    fn transitions_keep_the_encoding_earlier_builds_read() {
+        let attempt = Event::Attempt {
+            attempt: 2,
+            decision: DecisionId([7; 32]),
+        };
+        assert_eq!(attempt.encode(), [&[0, 0, 0, 2][..], &[7; 32]].concat());
+        let outcomes = [
+            (Outcome::Confirmed, vec![0]),
+            (Outcome::BaseUnchanged, vec![1]),
+            (Outcome::Diverged(None), vec![2, 0]),
+            (Outcome::Unknown("x".into()), vec![3, 0, 0, 0, 1, b'x']),
+            (Outcome::Failed("x".into()), vec![4, 0, 0, 0, 1, b'x']),
+        ];
+        for (outcome, bytes) in outcomes {
+            assert_eq!(Event::Outcome(outcome).encode(), bytes);
+        }
+        assert_eq!(Event::decode(TIME_KIND, &encode_time(Millis(7))), None);
+    }
+
+    #[test]
+    fn times_round_trip_and_other_lengths_are_refused() {
+        assert_eq!(decode_time(&encode_time(Millis(7))), Some(Millis(7)));
+        assert_eq!(decode_time(&[0; 7]), None);
+        assert_eq!(decode_time(&[0; 9]), None);
+    }
+
     #[test]
     fn outcomes_round_trip_and_trailing_bytes_are_refused() {
         let all = [
@@ -315,20 +339,15 @@ mod tests {
         ];
         for outcome in all {
             let event = Event::Outcome(outcome);
-            let mut bytes = event.encode(Millis(7));
-            let decode = |schema, bytes: &[u8]| Event::decode(event.kind(), schema, bytes);
-            let body = &bytes[..bytes.len() - 8];
-            assert_eq!(
-                decode(SCHEMA, &bytes),
-                Some(Ok((event.clone(), Some(Millis(7)))))
-            );
-            assert_eq!(decode(UNTIMED, body), Some(Ok((event.clone(), None))));
-            assert_eq!(decode(SCHEMA, body), Some(Err("truncated")));
-            assert_eq!(decode(UNTIMED, &bytes), Some(Err("trailing bytes")));
-            assert_eq!(decode(SCHEMA + 1, &bytes), Some(Err("unknown schema")));
+            let mut bytes = event.encode();
+            let decoded = Event::decode(event.kind(), &bytes);
+            assert_eq!(decoded, Some(Ok(event.clone())));
             bytes.push(0);
-            assert_eq!(decode(SCHEMA, &bytes), Some(Err("trailing bytes")));
+            assert_eq!(
+                Event::decode(event.kind(), &bytes),
+                Some(Err("trailing bytes"))
+            );
         }
-        assert_eq!(Event::decode("authority.decision", SCHEMA, &[]), None);
+        assert_eq!(Event::decode("authority.decision", &[]), None);
     }
 }

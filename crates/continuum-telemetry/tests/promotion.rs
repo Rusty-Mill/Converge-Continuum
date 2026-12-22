@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const INTENT: &str = "promotion.intent";
 const ATTEMPT: &str = "promotion.attempt";
 const OUTCOME: &str = "promotion.outcome";
+const TIME: &str = "promotion.time";
 
 fn observe(f: &Fixture) -> Snapshot {
     live::observe(&f.journal, Config::default()).expect("observe")
@@ -147,28 +148,27 @@ fn intent_to_outcome_is_timed_by_the_promotion_clock() {
     let time = find(&s, &id, LiveMetric::IntentToOutcome);
     assert_eq!(time.value, Value::Measured(250));
     assert_eq!(time.clock, Some(ObservedClock::Promotion));
-    assert_eq!(cited(time), [INTENT, OUTCOME]);
+    assert_eq!(cited(time), [INTENT, TIME, OUTCOME, TIME]);
     let (class, _, elapsed) = summary(&s, &back);
     assert_eq!(class, Value::Class("confirmed"));
     assert_eq!(elapsed, Value::Missing(Missing::ClockOrder));
 }
 
 #[test]
-fn schema_1_operations_keep_their_outcome_and_report_no_time() {
+fn operations_from_builds_without_times_keep_their_outcome() {
     let mut f = Fixture::new();
     let id = timed(&mut f, "c1", 5_000, 5_250);
-    // The same history as schema 1 stored it: every payload without its time.
+    // The same history as an earlier build stored it: no time events.
     let mut old = Vec::new();
     f.journal
         .replay(continuum_journal::Cursor::START, |e| {
-            if e.kind.as_str().starts_with("promotion.") {
-                let payload = e.payload[..e.payload.len() - 8].to_vec();
-                old.push((e.stream.clone(), e.kind.clone(), payload));
+            if e.kind.as_str().starts_with("promotion.") && e.kind.as_str() != TIME {
+                old.push((e.stream.clone(), e.kind.clone(), e.payload.clone()));
             }
             Ok::<(), ()>(())
         })
         .expect("replay");
-    let (mut journal, _) = Journal::open(f.repo.root.join("schema-1")).expect("journal");
+    let (mut journal, _) = Journal::open(f.repo.root.join("untimed")).expect("journal");
     for (n, (stream, kind, payload)) in old.into_iter().enumerate() {
         let command = Command {
             key: CommandKey::new(format!("old/{n}")).expect("key"),
@@ -229,7 +229,7 @@ fn observations_cite_their_events_and_the_candidate() {
     let elapsed = find(&s, &id, LiveMetric::IntentToOutcome);
     assert_eq!(cited(outcome), [OUTCOME]);
     assert_eq!(cited(attempts), [INTENT, ATTEMPT]);
-    assert_eq!(cited(elapsed), [INTENT, OUTCOME]);
+    assert_eq!(cited(elapsed), [INTENT, TIME, OUTCOME, TIME]);
     assert_eq!(outcome.metric.unit(), Unit::Class);
     assert_eq!(outcome.metric.role(), Role::Outcome);
     assert_eq!(elapsed.metric.unit(), Unit::Millis);
@@ -265,32 +265,40 @@ fn refused_promotion_events_are_listed_and_change_nothing() {
     let candidate = f.candidate("c1");
     let (id, _) = f.prepare(&candidate).expect("prepare");
     let before = observe(&f);
-    // An outcome tag that does not exist, then a confirmation of an operation
-    // that has no intent.
+    // An outcome tag that does not exist, a confirmation of an operation that
+    // has no intent, and a time in another commit than any transition.
     let ghost = OperationId([7; 32]);
-    let forged: Vec<u64> = [(&id, vec![9]), (&ghost, vec![0])]
-        .into_iter()
-        .enumerate()
-        .map(|(n, (id, payload))| {
-            let command = Command {
-                key: CommandKey::new(format!("forged/{n}")).expect("key"),
-                stream: StreamId::new(format!("promotion/{}", id.hex())).expect("stream"),
-                expected: ExpectedVersion::Any,
-                events: vec![NewEvent {
-                    kind: EventKind::new(OUTCOME).expect("kind"),
-                    schema: 1,
-                    artifacts: Vec::new(),
-                    payload,
-                }],
-            };
-            f.journal.append(command).expect("append").first_seq
-        })
-        .collect();
+    let forged: Vec<u64> = [
+        (&id, OUTCOME, vec![9]),
+        (&ghost, OUTCOME, vec![0]),
+        (&id, TIME, vec![0; 8]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, (id, kind, payload))| {
+        let command = Command {
+            key: CommandKey::new(format!("forged/{n}")).expect("key"),
+            stream: StreamId::new(format!("promotion/{}", id.hex())).expect("stream"),
+            expected: ExpectedVersion::Any,
+            events: vec![NewEvent {
+                kind: EventKind::new(kind).expect("kind"),
+                schema: 1,
+                artifacts: Vec::new(),
+                payload,
+            }],
+        };
+        f.journal.append(command).expect("append").first_seq
+    })
+    .collect();
     let after = observe(&f);
     assert_eq!(after.rejected, forged);
     assert_eq!(after.observations, before.observations);
     f.restart();
-    assert_eq!(f.promotions.rejected(), forged, "the owner's own verdict");
+    assert_eq!(
+        f.promotions.rejected(),
+        &forged[..2],
+        "the owner refuses the same transitions and reads no times"
+    );
 }
 
 #[test]

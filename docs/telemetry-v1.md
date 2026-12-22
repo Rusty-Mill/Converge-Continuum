@@ -34,7 +34,7 @@ An observation is one metric of one subject with:
   kind and payload schema; or the history file and record (`prs.jsonl` by PR
   number, `runs.jsonl` by run id).
 - **clock**: `coordinator` or `promotion` (the injected clock each stores in
-  its events) or `github` (API timestamps, whole seconds). Counts no clock timed carry none.
+  its journal events) or `github` (API timestamps, whole seconds). Counts no clock timed carry none.
 - **revision**: the exact input it is about: a job's subject (for example
   `group/<id>@<version>`), a promotion's candidate commit, or a PR's or run's
   head SHA.
@@ -61,7 +61,7 @@ ones are listed in the snapshot's `rejected` and never observed.
 | `job_outcome` | job | the coordinator's phase at the basis, citing the event that set it |
 | `promotion_outcome` | promotion | `prepared`, `attempted`, `outcome_unknown`, `retry_eligible`, `confirmed`, `diverged`, `failed` or `cancelled` at the basis, citing the event that set it |
 | `promotion_attempts` | promotion | conditional ref updates recorded, citing the intent and each attempt |
-| `intent_to_outcome` | promotion | intent to the final outcome, citing both; `open` until one is recorded, `untimed` for events written before promotion stored times, `clock_order` if its clock went back |
+| `intent_to_outcome` | promotion | intent to the final outcome, citing both and the events that time them; `open` until one is recorded, `untimed` for events written before promotion stored times, `clock_order` if its clock went back |
 | `merge_landings` | stream | `merge.landed` events |
 
 A promotion's subject is its journal stream, `promotion/<operation id>`, and
@@ -153,8 +153,8 @@ and population, so the table is descriptive only.
 
 - Live coverage is what the journal holds today: coordinator jobs and
   promotions fully, merges by count. Applications and groups are not journaled.
-- Promotion events of schema 1 store no time, so `intent_to_outcome` is
-  `untimed` for operations with an intent or outcome from before schema 2.
+- Earlier builds stored no `promotion.time` events, so `intent_to_outcome` is
+  `untimed` for an operation whose intent or outcome one of them wrote.
 - Resource use, model/agent cost and post-integration correctness have no
   source yet.
 - Times are the sources' clocks. Coordinator times are trustworthy within one

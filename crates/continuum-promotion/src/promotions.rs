@@ -1,6 +1,6 @@
 //! Journal-backed integration operations: intent, attempts and observations.
 
-use continuum_authority::{Authority, Clock, GrantId, Millis, Permit, Target};
+use continuum_authority::{Authority, Clock, GrantId, Permit, Target};
 use continuum_git::{ObjectReader, read_commit};
 use continuum_group::Group;
 use continuum_journal::{
@@ -13,10 +13,13 @@ use std::{collections::BTreeMap, fmt};
 
 use crate::{
     PromotionError,
-    codec::{self, Event, Outcome, SCHEMA},
+    codec::{self, Event, Outcome},
     model::{Intent, Observed, Operation, OperationId, Phase, RetryPolicy},
     remote::{Cas, Remote, RemoteError},
 };
+
+/// Schema of every event this crate writes.
+pub(crate) const SCHEMA: u16 = 1;
 
 /// Everything `prepare` checks before it records an intent.
 pub struct Preparation<'a, A: Artifacts> {
@@ -54,7 +57,7 @@ impl fmt::Debug for Promotions {
 
 impl Promotions {
     /// Rebuild every operation from the whole journal. `retry` bounds the
-    /// conditional updates any one operation may send. Each event is stamped
+    /// conditional updates any one operation may send. Each event is timed
     /// from `clock` for reporting only: no transition depends on a time, so a
     /// clock that goes back never blocks recording an outcome.
     pub fn load(
@@ -289,12 +292,10 @@ impl Promotions {
             key,
             stream,
             expected,
-            events: vec![NewEvent {
-                kind: EventKind::new(event.kind()).map_err(|_| PromotionError::Invalid("kind"))?,
-                schema: SCHEMA,
-                artifacts: Vec::new(),
-                payload: event.encode(self.clock.now()),
-            }],
+            events: vec![
+                new_event(event.kind(), event.encode())?,
+                new_event(codec::TIME_KIND, codec::encode_time(self.clock.now()))?,
+            ],
         };
         let appended = journal.append(command);
         self.sync(journal)?;
@@ -321,6 +322,15 @@ impl Promotions {
         self.cursor = cursor;
         Ok(())
     }
+}
+
+fn new_event(kind: &'static str, payload: Vec<u8>) -> Result<NewEvent, PromotionError> {
+    Ok(NewEvent {
+        kind: EventKind::new(kind).map_err(|_| PromotionError::Invalid("kind"))?,
+        schema: SCHEMA,
+        artifacts: Vec::new(),
+        payload,
+    })
 }
 
 fn wrong(phase: Phase, command: &'static str) -> PromotionError {
@@ -448,13 +458,12 @@ fn next(current: Option<(&Phase, u32)>, event: &Event) -> Result<(Phase, u32), &
 
 /// What replaying one recorded event did.
 pub(crate) enum Applied {
-    /// Not a `promotion.*` event: skipped, so the journal is shared.
+    /// Not a transition: skipped, so the journal is shared.
     Other,
     /// Malformed, an illegal transition, or on the wrong stream: confers nothing.
     Rejected,
-    /// A legal transition of this operation, of this event kind and time
-    /// (`None` for schema 1).
-    Accepted(OperationId, &'static str, Option<Millis>),
+    /// A legal transition of this operation, of this event kind.
+    Accepted(OperationId, &'static str),
 }
 
 /// Apply one recorded event to `operations` if it is a legal transition.
@@ -462,28 +471,30 @@ pub(crate) fn apply(
     operations: &mut BTreeMap<OperationId, Operation>,
     recorded: &RecordedEvent,
 ) -> Applied {
-    let Some(decoded) = Event::decode(recorded.kind.as_str(), recorded.schema, &recorded.payload)
-    else {
+    let Some(decoded) = Event::decode(recorded.kind.as_str(), &recorded.payload) else {
         return Applied::Other;
     };
-    let accepted = decoded.ok().and_then(|(event, at)| {
-        let id = match &event {
-            Event::Intent(intent) => codec::operation_id(intent),
-            _ => recorded
-                .stream
-                .as_str()
-                .strip_prefix("promotion/")
-                .and_then(parse_hex)
-                .map(OperationId)?,
-        };
-        if recorded.stream.as_str() != format!("promotion/{}", id.hex()) {
-            return None;
-        }
-        let op = operations.get(&id);
-        let (phase, attempts) = next(op.map(|op| (&op.phase, op.attempts)), &event).ok()?;
-        Some((id, event, at, phase, attempts))
-    });
-    let Some((id, event, at, phase, attempts)) = accepted else {
+    let accepted = decoded
+        .ok()
+        .filter(|_| recorded.schema == SCHEMA)
+        .and_then(|event| {
+            let id = match &event {
+                Event::Intent(intent) => codec::operation_id(intent),
+                _ => recorded
+                    .stream
+                    .as_str()
+                    .strip_prefix("promotion/")
+                    .and_then(parse_hex)
+                    .map(OperationId)?,
+            };
+            if recorded.stream.as_str() != format!("promotion/{}", id.hex()) {
+                return None;
+            }
+            let op = operations.get(&id);
+            let (phase, attempts) = next(op.map(|op| (&op.phase, op.attempts)), &event).ok()?;
+            Some((id, event, phase, attempts))
+        });
+    let Some((id, event, phase, attempts)) = accepted else {
         return Applied::Rejected;
     };
     let kind = event.kind();
@@ -506,7 +517,7 @@ pub(crate) fn apply(
             }
         }
     }
-    Applied::Accepted(id, kind, at)
+    Applied::Accepted(id, kind)
 }
 
 fn parse_hex(text: &str) -> Option<[u8; 32]> {

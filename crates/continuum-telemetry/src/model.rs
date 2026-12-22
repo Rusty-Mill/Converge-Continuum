@@ -268,7 +268,7 @@ pub enum Source {
 pub enum Clock {
     /// The coordinator's injected clock, stored in each event.
     Coordinator,
-    /// The promoter's injected clock, stored in each `promotion.*` event.
+    /// The promoter's injected clock, stored beside each `promotion.*` transition.
     Promotion,
     /// GitHub's API timestamps, whole seconds.
     GitHub,
