@@ -10,7 +10,7 @@ implementation; the choices are below.
 ## Crate
 
 `crates/continuum-promotion`, depending on `continuum-authority` (#988),
-`continuum-validation` (#909), `continuum-journal` (#985), `continuum-git`,
+`continuum-validation` (#909), `continuum-group` (#987), `continuum-journal` (#985), `continuum-git`,
 `continuum-ports` and `continuum-kernel`. Two small additive accessors were
 needed elsewhere: `continuum_validation::Inputs::{repository, base}` and a
 public `continuum_git::read_commit`.
@@ -23,11 +23,12 @@ public `continuum_git::read_commit`.
 ## Protocol
 
 1. **Prepare.** `prepare` runs the validation `gate` itself (evidence is never
-   taken on trust), checks the validated repository and base equal the target,
-   reads the candidate commit and requires its tree to be the validated tree and
-   its first parent the expected base, then calls `Authority::authorize`. Only an
-   allowed decision leads to the intent being committed. A denial is audited by
-   the authority and records no intent.
+   taken on trust), checks that the evidence and the target are for the same
+   group ("Group binding" below) and that the validated repository and base
+   equal the target, reads the candidate commit and requires its tree to be the
+   validated tree and its first parent the expected base, then calls
+   `Authority::authorize`. Only an allowed decision leads to the intent being
+   committed. A denial is audited by the authority and records no intent.
 2. **Attempt.** `promote` reads the remote ref first: the candidate already
    there records `Confirmed` with no update; anything other than the expected
    base records `Diverged`. Then it calls `Authority::recheck(permit)`; a denial
@@ -41,6 +42,29 @@ public `continuum_git::read_commit`.
    recorded) and `OutcomeUnknown` by reading the remote, with the same
    classification. A failed read records nothing. After a restart,
    `recover` settles every unfinished operation at once (`recovery-v1.md`, #911).
+
+## Group binding
+
+The validation inputs carry only a `GroupId`, a digest over the group's target
+and its pins (transaction, version, manifest digest). The target carries only
+transaction versions, so neither can be checked against the other alone.
+`Preparation::group` supplies the `Group`, whose ID is always computed from its
+contents, and `prepare` refuses, before authorization and with nothing
+journaled:
+
+| Refusal | When |
+| --- | --- |
+| `Ungrouped` | the inputs bind no group (`Inputs::in_group` was never called) |
+| `Mismatch("validated group")` | the inputs bind another group, including one with the same transaction versions but another manifest |
+| `Mismatch("target group")` | the target's `GroupDefinition` is not the group's exact transaction versions, in pin order |
+| `Mismatch("group branch")` | the target is another branch than the group's ref |
+| `Mismatch("group base")` | the target's repository or expected base is not the group's |
+
+Inputs with no group are refused rather than allowed through: a target always
+names transaction versions, and such evidence cannot show it validated them.
+The remedy is to bind the group and validate again; the validation key changes,
+because the group is part of it. The key schema is unchanged, and so is the
+stored intent, so existing operations replay, promote and recover as before.
 
 ## Intent
 
@@ -137,7 +161,9 @@ by `continuum-validation` and authorized by `continuum-authority`:
 | Unsupported provider | `Failed`, ref unchanged |
 | Ambiguous outcome, base unchanged | read failure records nothing; reconcile → retry eligible → retry confirms |
 
-Also: revocation caught at the boundary before any attempt; retry limit; permit
+Also: another group, another manifest under the same transaction versions,
+another branch and inputs with no group are each refused with the journal head
+unchanged; revocation caught at the boundary before any attempt; retry limit; permit
 mismatch; forged transitions rejected on replay; the Git adapter refuses a stale
 expectation, a non-fast-forward candidate, a base that moved between read and
 update, an unsupported transport, `insteadOf`/`pushInsteadOf` rewrites, a

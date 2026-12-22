@@ -7,6 +7,7 @@
 use continuum_authority::{Authority, Branch, GrantId, Permit, Target};
 use continuum_coordinator::JobId;
 use continuum_git::ObjectReader;
+use continuum_group::Group;
 use continuum_journal::{
     Command, CommandKey, EventKind, ExpectedVersion, Journal, NewEvent, StreamId,
 };
@@ -41,6 +42,7 @@ pub struct Landing<'a, A: Artifacts> {
     pub pull: PullNumber,
     pub target: Target,
     pub grant: GrantId,
+    pub group: &'a Group,
     pub inputs: &'a Inputs,
     pub evidence: Option<&'a Evidence>,
     pub artifacts: &'a A,
@@ -126,6 +128,7 @@ impl Merges {
             Preparation {
                 target: landing.target,
                 grant: landing.grant,
+                group: landing.group,
                 inputs: landing.inputs,
                 evidence: landing.evidence,
                 artifacts: landing.artifacts,
