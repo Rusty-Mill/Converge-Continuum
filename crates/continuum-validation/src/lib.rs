@@ -24,6 +24,8 @@ mod run;
 mod store;
 mod tree;
 
+pub use continuum_usage::{PeakKind, Reading, Unmeasured, Usage};
+
 pub use coalesce::{Coalescer, Follow, Lead, ObtainError, Obtained, Turn, obtain};
 pub use evidence::{Artifacts, CheckResult, Evidence, FsArtifacts, LogRef, Status};
 pub use gate::{Ready, Refusal, gate};
@@ -32,7 +34,7 @@ pub use inputs::{
     VALIDATION_SCHEMA, ValidationKey,
 };
 pub use run::run;
-pub use store::{EVIDENCE_KIND, EVIDENCE_SCHEMA, EvidenceStore, JournalLogs, StoreError};
+pub use store::{EVIDENCE_KIND, EVIDENCE_SCHEMA, EvidenceStore, JournalLogs, Recorded, StoreError};
 
 use continuum_store::durable::FsError;
 use std::fmt;
