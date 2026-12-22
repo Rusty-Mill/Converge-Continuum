@@ -187,10 +187,6 @@ model.
 - **Hosted merge path.** The remote is a local bare repository updated by
   `GitRemote` compare-and-swap. The GitHub merge-API path (#916) needs a strict
   ruleset on a real repository; not exercised.
-- **Evidence logs into `Promotions::prepare`.** `EvidenceStore::logs` borrows
-  the journal while `prepare` needs it mutably, so the harness reads the
-  evidence's logs out first; the gate still verifies every byte. An owned log
-  view would remove the copy (follow-up card proposed).
 - **Pool behind `ExecutionPort` / MCP job tools.** Not used; resolving a task
   name to a pool task needs a decision (see #1887 notes).
 - **Graph evidence.** The planner runs without a graph, so related-change

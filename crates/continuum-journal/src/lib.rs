@@ -11,7 +11,7 @@ mod ids;
 mod journal;
 mod port;
 
-pub use artifacts::{ArtifactError, ArtifactScan, ArtifactStore, Stored};
+pub use artifacts::{ArtifactError, ArtifactReader, ArtifactScan, ArtifactStore, Stored};
 pub use codec::{
     Command, ENVELOPE_VERSION, ExpectedVersion, MAX_BODY, MAX_EVENTS, MAX_REFS, Malformed,
     NewEvent, RecordedEvent,
