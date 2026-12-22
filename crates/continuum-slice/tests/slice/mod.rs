@@ -950,28 +950,13 @@ impl Slice {
             .expect("scratch journal")
             .0;
         drop(std::mem::replace(&mut self.journal, scratch));
-        self.journal = reopen(&self.repo.root.join("journal"));
+        self.journal = Journal::open(self.repo.root.join("journal"))
+            .expect("reopen")
+            .0;
         self.pool = new_pool(&self.repo, &self.journal, &self.setup, &self.workers);
         self.authority =
             Authority::load(&self.journal, Box::new(AuthorityTime)).expect("authority");
         self.promotions = Promotions::load(&self.journal, retries()).expect("promotions");
-    }
-}
-
-/// Open the journal just released. A worker thread spawning a check can fork
-/// while the old handle is dropped, and the child holds a copy of the lock's
-/// descriptor until it execs; so `Locked`, and only `Locked`, is retried
-/// briefly.
-fn reopen(root: &Path) -> Journal {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match Journal::open(root) {
-            Ok((journal, _)) => return journal,
-            Err(continuum_journal::JournalError::Locked { .. }) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => panic!("reopen: {e:?}"),
-        }
     }
 }
 

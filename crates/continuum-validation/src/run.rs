@@ -1,11 +1,12 @@
 //! The bounded runner: required checks in the exact candidate worktree.
 
+use continuum_usage::{Metered, Unmeasured, Usage};
 use continuum_worktree::CandidateWorktree;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -104,7 +105,7 @@ fn verify_tool(
 ) -> Result<(), Error> {
     let out = Output::create(artifacts.staging())?;
     let child = spawn(dir, inputs, tool.probe(), &out.file, Stdio::null())?;
-    let (status, _) = supervise(child, tool.probe(), &out, inputs.max_log_bytes(), cancel)?;
+    let (status, ..) = supervise(child, tool.probe(), &out, inputs.max_log_bytes(), cancel)?;
     let printed = out.finish(inputs.max_log_bytes())?;
     if status == Status::Canceled {
         return Err(Error::Canceled);
@@ -128,15 +129,18 @@ fn run_check(
     cancel: &AtomicBool,
 ) -> Result<CheckResult, Error> {
     let limit = inputs.max_log_bytes();
-    let (status, bytes, elapsed_ms) = match cancel.load(Ordering::SeqCst) {
-        true => (Status::Canceled, Vec::new(), 0),
+    let (status, bytes, elapsed_ms, usage) = match cancel.load(Ordering::SeqCst) {
+        true => {
+            let usage = Usage::unmeasured(Unmeasured::NotRun);
+            (Status::Canceled, Vec::new(), 0, usage)
+        }
         false => {
             let out = Output::create(artifacts.staging())?;
             let stderr = Stdio::from(out.file.try_clone().map_err(|e| out.error(e))?);
             let child = spawn(dir, inputs, check, &out.file, stderr)?;
-            let (status, elapsed_ms) = supervise(child, check, &out, limit, cancel)?;
+            let (status, elapsed_ms, usage) = supervise(child, check, &out, limit, cancel)?;
             let bytes = out.finish(limit)?;
-            (status, bytes, elapsed_ms)
+            (status, bytes, elapsed_ms, usage)
         }
     };
     // A log over the limit fails the check even if the process exited
@@ -152,6 +156,7 @@ fn run_check(
         status,
         log: artifacts.publish(kept)?,
         elapsed_ms,
+        usage,
     })
 }
 
@@ -161,7 +166,7 @@ fn spawn(
     check: &Check,
     stdout: &File,
     stderr: Stdio,
-) -> Result<Child, Error> {
+) -> Result<Metered, Error> {
     let spawn_error = |source| Error::Spawn {
         check: check.name().to_owned(),
         source,
@@ -178,23 +183,23 @@ fn spawn(
         .stderr(stderr);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    command.spawn().map_err(spawn_error)
+    Metered::spawn(&mut command).map_err(spawn_error)
 }
 
 /// Wait for `child` within its timeout, log limit and the cancel flag.
 fn supervise(
-    mut child: Child,
+    mut child: Metered,
     check: &Check,
     out: &Output,
     limit: u64,
     cancel: &AtomicBool,
-) -> Result<(Status, u64), Error> {
+) -> Result<(Status, u64, Usage), Error> {
     let started = Instant::now();
     let wait_error = |source| Error::Spawn {
         check: check.name().to_owned(),
         source,
     };
-    let status = loop {
+    let (status, usage) = loop {
         let exit = child.try_wait().map_err(wait_error)?;
         // The bounds apply whether or not the process has exited by this
         // poll: an exit seen late is not a pass within the timeout.
@@ -208,32 +213,25 @@ fn supervise(
             None
         };
         if let Some(status) = cut {
-            if exit.is_none() {
-                kill(&mut child).map_err(wait_error)?;
-            }
-            break status;
+            // The check's own process; its group is ended once it is reaped.
+            let usage = match exit {
+                Some((_, usage)) => usage,
+                None => child.kill().map_err(wait_error)?,
+            };
+            break (status, usage);
         }
-        if let Some(exit) = exit {
-            break match exit.success() {
+        if let Some((exit, usage)) = exit {
+            let status = match exit.success() {
                 true => Status::Passed,
                 false => Status::Failed { code: exit.code() },
             };
+            break (status, usage);
         }
         std::thread::sleep(POLL);
     };
     // Descendants left behind by the check are part of it: end them too.
     kill_group(child.id()).map_err(wait_error)?;
-    Ok((status, started.elapsed().as_millis() as u64))
-}
-
-/// End the check's own process; its group is ended once it is reaped.
-fn kill(child: &mut Child) -> io::Result<()> {
-    match child.kill() {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {} // already exited
-        Err(e) => return Err(e),
-    }
-    child.wait().map(drop)
+    Ok((status, started.elapsed().as_millis() as u64, usage))
 }
 
 /// SIGKILL the check's process group. A group that is already gone is fine.

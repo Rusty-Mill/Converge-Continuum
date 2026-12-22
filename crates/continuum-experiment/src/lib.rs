@@ -9,10 +9,16 @@
 //! the baseline on the same workload, and expresses the results as
 //! `continuum-bench` series compared with `Frozen::series`.
 //!
+//! [`predictor`] learns a validation cost from features known before a run, and
+//! [`predictor_trial`] tests it with the same guardrails and rollback rule
+//! (Mill Board #1932, `docs/cost-predictor-v1.md`).
+//!
 //! Nothing here touches a live scheduler, the worker pool, authority or any
 //! policy in use: a verdict is a report, never a change.
 #![forbid(unsafe_code)]
 
+pub mod predictor;
+pub mod predictor_trial;
 pub mod protocol;
 pub mod run;
 pub mod sim;

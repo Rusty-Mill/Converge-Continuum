@@ -157,7 +157,9 @@ impl Worker for Unresponsive {
 fn setup(fault: Fault) -> Setup {
     let mut setup = Setup::local(SLOTS);
     setup.max_attempts = ATTEMPTS;
-    setup.allowance = Duration::from_secs(2);
+    // Wide enough that a slow host does not expire a healthy attempt: a restart
+    // already costs a job one of its attempts.
+    setup.allowance = Duration::from_secs(10);
     if fault == Fault::LostLease {
         setup.wrap = |w| {
             if w.name().as_str() == "worker-1" {

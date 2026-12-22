@@ -8,7 +8,7 @@ use continuum_kernel::GitPath;
 use continuum_ports::Principal;
 use continuum_validation::{
     Artifacts, Check, Error, Evidence, Field, FsArtifacts, Inputs, Lock, Policy, Refusal,
-    Requirements, Scope, Status, Toolchain, gate, run,
+    Requirements, Scope, Status, Toolchain, Unmeasured, gate, run,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -694,4 +694,38 @@ fn an_exit_after_the_timeout_is_not_a_pass() {
     );
     let evidence = validate(&worktree, &inputs, &fx.artifacts());
     assert_eq!(statuses(&evidence), vec![Status::TimedOut]);
+}
+
+/// A shell is far smaller than this test binary may be, so only CPU is certain.
+#[test]
+fn every_check_reports_its_usage_or_why_not() {
+    let fx = Fixture::new();
+    let closure = fx.group();
+    let worktree = fx.prepare(&closure);
+    let application = applied(&closure, &worktree, "agent");
+    let spin = "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done";
+    let hang = Check::new("hang", &["sh", "-c", "sleep 30"], SECOND / 2).expect("check");
+    let checks = vec![
+        sh("spin", spin),
+        sh("fail", &format!("{spin}; exit 3")),
+        hang,
+    ];
+    let inputs = bind(&application, &worktree, requirements(checks));
+    let evidence = validate(&worktree, &inputs, &fx.artifacts());
+    let [spin, fail, hang] = evidence.results() else {
+        panic!("three results");
+    };
+    assert_eq!(fail.status, Status::Failed { code: Some(3) });
+    assert_eq!(hang.status, Status::TimedOut);
+    if cfg!(any(target_os = "linux", windows)) {
+        for result in [spin, fail] {
+            assert!(result.usage.cpu_us.is_ok(), "{result:?}");
+            assert!(result.usage.peak_kind.is_some(), "{result:?}");
+        }
+    }
+    if cfg!(target_os = "linux") {
+        // The descendants it had not waited for are uncounted: not a total.
+        assert_eq!(hang.usage.cpu_us, Err(Unmeasured::Killed));
+        assert_eq!(hang.usage.peak_bytes, Err(Unmeasured::Killed));
+    }
 }
