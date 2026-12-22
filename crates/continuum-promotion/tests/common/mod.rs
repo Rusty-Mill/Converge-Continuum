@@ -13,6 +13,7 @@ pub use continuum_authority::{
 };
 pub use continuum_closure::{Closure, resolve};
 pub use continuum_git::GitCli;
+pub use continuum_group::{Combination, Group, Provenance};
 pub use continuum_journal::{
     Command, CommandKey, EventKind, ExpectedVersion, Journal, NewEvent, StreamId,
 };
@@ -24,6 +25,9 @@ pub use continuum_ports::{
 pub use continuum_promotion::{
     Cas, GitRemote, OperationId, Phase, Preparation, PromotionError, Promotions, Remote,
     RemoteError, RetryPolicy,
+};
+pub use continuum_transaction::{
+    CheckName, Manifest, Membership, Target as TransactionTarget, TransactionVersion,
 };
 pub use continuum_validation::{
     Check, Evidence, FsArtifacts, Inputs, Lock, Policy as CheckPolicy, Requirements, Scope,
@@ -51,7 +55,11 @@ pub struct Agent {
     pub change: PublishedChange,
     /// The validated candidate tree.
     pub tree: String,
+    /// The group of `name`'s one transaction, which the inputs bind.
+    pub group: Group,
     pub inputs: Inputs,
+    /// The same inputs before the group was bound.
+    pub ungrouped: Inputs,
     pub evidence: Evidence,
     pub worktree: CandidateWorktree,
 }
@@ -110,13 +118,15 @@ impl Agent {
             ],
             max_log_bytes: 4096,
         };
-        let inputs = Inputs::bind(
+        let ungrouped = Inputs::bind(
             &application,
             &candidate,
             Lock::of("Cargo.lock", LOCK).expect("lock"),
             requirements,
         )
         .expect("bind");
+        let group = group_of(&format!("T-{name}"), &repo.oid(main), &change, &[]);
+        let inputs = bind_group(&ungrouped, &group);
         let evidence = run(&worktree, &inputs, artifacts, &AtomicBool::new(false)).expect("run");
         assert!(evidence.passed());
         Self {
@@ -124,11 +134,64 @@ impl Agent {
             commit,
             change,
             tree: continuum_git::hex(&candidate.tree),
+            group,
             inputs,
+            ungrouped,
             evidence,
             worktree,
         }
     }
+}
+
+/// `inputs` bound to the one-transaction `group`. The provenance is stated, not
+/// materialized, so a test can bind a group for another repository or base.
+pub fn bind_group(inputs: &Inputs, group: &Group) -> Inputs {
+    let pin = group.pins()[0].clone();
+    let provenance = Provenance {
+        group: group.id(),
+        closure: inputs.closure().clone(),
+        applied: vec![(inputs.members()[0].clone(), pin)],
+    };
+    inputs.clone().in_group(&provenance).expect("in group")
+}
+
+/// A group of version 1 of one transaction, carrying `change` onto `base` of
+/// `main` and requiring `checks`.
+pub fn group_of(
+    transaction: &str,
+    base: &GitObjectId,
+    change: &PublishedChange,
+    checks: &[&str],
+) -> Group {
+    group_in(repo_id(), transaction, base, change, checks)
+}
+
+/// [`group_of`] in `repository`.
+pub fn group_in(
+    repository: RepositoryId,
+    transaction: &str,
+    base: &GitObjectId,
+    change: &PublishedChange,
+    checks: &[&str],
+) -> Group {
+    let target = TransactionTarget {
+        repository: repository.clone(),
+        branch: continuum_transaction::Branch::new("refs/heads/main").expect("ref"),
+        base: base.clone(),
+    };
+    let membership = Membership::new(target, vec![change.id().clone()], []).expect("membership");
+    let checks = checks.iter().map(|c| CheckName::new(*c).expect("check"));
+    let manifest = Manifest::new(membership, checks, []).expect("manifest");
+    let version = TransactionVersion {
+        repository,
+        id: TransactionId::new(transaction).expect("tx"),
+        version: Version::FIRST,
+        digest: manifest.digest(),
+        manifest,
+        actor: who("agent"),
+        seq: 1,
+    };
+    Group::assemble(Combination::Compatible, &[version]).expect("group")
 }
 
 pub fn who(name: &str) -> Principal {
@@ -257,7 +320,10 @@ pub struct Fixture {
     pub base: GitObjectId,
     pub tree: String,
     pub main: String,
+    pub change: PublishedChange,
+    pub group: Group,
     pub inputs: Inputs,
+    pub ungrouped: Inputs,
     pub evidence: Evidence,
     pub artifacts: FsArtifacts,
     pub journal: Journal,
@@ -280,8 +346,11 @@ impl Fixture {
         let artifacts = FsArtifacts::open(&repo.root.join("artifacts")).expect("artifacts");
         let bot = Agent::validate(&repo, &main, &artifacts, "bot", "a.txt", "a1");
         let Agent {
+            change,
             tree,
+            group,
             inputs,
+            ungrouped,
             evidence,
             worktree,
             ..
@@ -307,7 +376,10 @@ impl Fixture {
             remote_dir,
             tree,
             main,
+            change,
+            group,
             inputs,
+            ungrouped,
             evidence,
             artifacts,
             journal,
@@ -354,17 +426,12 @@ impl Fixture {
     }
 
     pub fn target(&self, candidate: &GitObjectId) -> Target {
-        let group = GroupDefinition::new(vec![(
-            TransactionId::new("T-1").expect("tx"),
-            Version::new(3).expect("version"),
-        )])
-        .expect("group");
         Target {
             repository: repo_id(),
             branch: Branch::new("main").expect("branch"),
             expected_base: self.base.clone(),
             candidate: candidate.clone(),
-            group,
+            group: self.group.definition().expect("group"),
         }
     }
 
@@ -412,16 +479,17 @@ impl Fixture {
         grant: GrantId,
         evidence: Option<&Evidence>,
     ) -> Result<(OperationId, Permit), PromotionError> {
-        let inputs = self.inputs.clone();
-        self.prepare_as("bot", target, grant, &inputs, evidence)
+        let (group, inputs) = (self.group.clone(), self.inputs.clone());
+        self.prepare_as("bot", target, grant, &group, &inputs, evidence)
     }
 
-    /// Prepare `target` for `actor` with that actor's validation inputs.
+    /// Prepare `target` for `actor` with that actor's group and validation inputs.
     pub fn prepare_as(
         &mut self,
         actor: &str,
         target: Target,
         grant: GrantId,
+        group: &Group,
         inputs: &Inputs,
         evidence: Option<&Evidence>,
     ) -> Result<(OperationId, Permit), PromotionError> {
@@ -434,6 +502,7 @@ impl Fixture {
             Preparation {
                 target,
                 grant,
+                group,
                 inputs,
                 evidence,
                 artifacts: &self.artifacts,
