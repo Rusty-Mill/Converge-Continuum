@@ -140,7 +140,8 @@ On top of the nine #919 declared confounders:
 ## Follow-ups (not carded)
 
 - A cost predictor, learned from pre-run features, evaluated against the
-  `cost-oracle` bound with this protocol.
+  `cost-oracle` bound with this protocol. Done in #1932: no effect, see
+  [cost-predictor-v1.md](cost-predictor-v1.md).
 - A contention model measured on the local worker pool, before any further
   parallelism trial. Done in #1933, for one host:
   [contention-model-v1.md](contention-model-v1.md).

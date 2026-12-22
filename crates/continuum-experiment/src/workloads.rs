@@ -5,7 +5,8 @@ use crate::sim::Job;
 use continuum_bench::frozen::Frozen;
 use continuum_bench::workload::{self, Empirical, Spec, Workload};
 use continuum_history::metrics::{self, Measure, Metric};
-use continuum_history::model::{Kind, Pr, Trigger};
+use continuum_history::model::{Kind, Pr, Run, Trigger};
+use continuum_history::time::Ts;
 use continuum_replay::plan::Case;
 use continuum_scheduler::Priority;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,9 +60,21 @@ pub fn synthetic_jobs(w: &Workload, compression: u64) -> Vec<Job> {
         .collect()
 }
 
+/// Where a historical job came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub pr: u64,
+    /// Final merge-queue entry: the instant the job arrives.
+    pub entered: Ts,
+    /// When the run its cost was read from ended: the cost is unknown before.
+    pub gate_ended: Ts,
+}
+
 /// The historical cohort as jobs, and the PRs left out with their reason.
 pub struct Historical {
     pub jobs: Vec<Job>,
+    /// The origin of each job, in job order.
+    pub origins: Vec<Origin>,
     /// PR number to the reason it is not a job.
     pub excluded: BTreeMap<u64, &'static str>,
     /// Overlapping pairs the replay recorded, as overlap keys.
@@ -78,20 +91,27 @@ fn final_enqueue(pr: &Pr) -> Option<i64> {
         .max()
 }
 
+/// First-attempt execution time of `run`, seconds.
+pub(crate) fn execution(run: &Run) -> Option<i64> {
+    metrics::run(run)
+        .into_iter()
+        .find_map(|(m, v)| match (m, v) {
+            (Metric::CiExecution, Measure::Value(s)) => Some(s),
+            _ => None,
+        })
+}
+
 /// Merge-gate cost of `pr`'s final queue entry: the longest first-attempt
-/// execution of the merge-group runs anchored on it that started after entry.
-fn gate_cost(frozen: &Frozen, pr: u64, entered: i64) -> Option<i64> {
+/// execution of the merge-group runs anchored on it that started after entry,
+/// and when that run ended.
+fn gate_cost(frozen: &Frozen, pr: u64, entered: Ts) -> Option<(i64, Ts)> {
     frozen
         .history
         .runs
         .iter()
         .filter(|r| r.trigger == Trigger::MergeGroup && r.pr == pr)
         .filter(|r| r.created_at.is_some_and(|t| t >= entered))
-        .flat_map(metrics::run)
-        .filter_map(|(m, v)| match (m, v) {
-            (Metric::CiExecution, Measure::Value(s)) => Some(s),
-            _ => None,
-        })
+        .filter_map(|r| Some((execution(r)?, r.updated_at?)))
         .max()
 }
 
@@ -130,7 +150,7 @@ pub fn historical(frozen: &Frozen, compression: u64) -> Historical {
             excluded.insert(pr.number, "no merge-queue entry before merge");
             continue;
         };
-        let Some(cost) = gate_cost(frozen, pr.number, entered) else {
+        let Some((cost, gate_ended)) = gate_cost(frozen, pr.number, entered) else {
             excluded.insert(pr.number, "no first-attempt merge-group run");
             continue;
         };
@@ -138,14 +158,14 @@ pub fn historical(frozen: &Frozen, compression: u64) -> Historical {
             excluded.insert(pr.number, "no replayed footprint");
             continue;
         };
-        rows.push((entered, pr.number, cost, footprint));
+        rows.push((entered, pr.number, cost, footprint, gate_ended));
     }
     rows.sort_unstable();
     let first = rows.first().map_or(0, |r| r.0);
     let jobs = rows
         .iter()
         .zip(0u32..)
-        .map(|(&(entered, number, cost, footprint), index)| Job {
+        .map(|(&(entered, number, cost, footprint, _), index)| Job {
             index,
             arrival_ms: seconds_to_ms(entered - first, compression),
             cost_ms: seconds_to_ms(cost, 1),
@@ -154,8 +174,17 @@ pub fn historical(frozen: &Frozen, compression: u64) -> Historical {
             priority: Priority(0),
         })
         .collect();
+    let origins = rows
+        .iter()
+        .map(|&(entered, pr, _, _, gate_ended)| Origin {
+            pr,
+            entered,
+            gate_ended,
+        })
+        .collect();
     Historical {
         jobs,
+        origins,
         excluded,
         overlap_pairs: pairs.len(),
     }
@@ -178,11 +207,7 @@ pub fn observed_gate_costs(frozen: &Frozen) -> Vec<i64> {
         .runs
         .iter()
         .filter(|r| r.trigger == Trigger::MergeGroup)
-        .flat_map(metrics::run)
-        .filter_map(|(m, v)| match (m, v) {
-            (Metric::CiExecution, Measure::Value(s)) => Some(s),
-            _ => None,
-        })
+        .filter_map(execution)
         .collect()
 }
 
