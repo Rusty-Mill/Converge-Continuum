@@ -1,0 +1,124 @@
+worker-pool contention (Mill Board #1933)
+  worker-pool contention samples, schema 1 (Mill Board #1933)
+  source: 66edeb8015162d16545f3ef986676cbd8e1a737d
+  date: 2026-12-22
+  host: linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.10GHz
+  memory: 16473164 kB
+  kernel: 6.18.44-fc-v4990
+  rustc: rustc 1.99.1 (58cf8f9c3 2026-10-13)
+  git: git version 2.43.0
+  one-core: cargo test --release --offline --locked -q -j1 -- --test-threads=1
+  all-cores: cargo test --release --offline --locked -q
+  cpu steal: 34 of 155547 ticks
+
+== measured slowdown, all-cores
+  level rounds  runs median ms  min ms  max ms  slowdown   round medians
+      1      5     5      2298    2236    2343     1.000     0.973-1.020
+      2      5    10      3540    3438    3652     1.540     1.496-1.556
+      3      5    15      5044    4847    5221     2.195     2.132-2.244
+      4      5    20      6453    6016    7094     2.808     2.739-3.003
+      8      5    40     13503   12621   13956     5.876     5.842-5.968
+  setting: contention model all-cores (slowdown/1000 1:1000 2:1540 3:2195 4:2808)
+
+== measured slowdown, one-core
+  level rounds  runs median ms  min ms  max ms  slowdown   round medians
+      1      5     5      6398    6311    6502     1.000     0.986-1.016
+      2      5    10      6316    6173    6398     0.987     0.965-0.999
+      3      5    15      6375    6138    6490     0.996     0.964-1.002
+      4      5    20      6629    6446    6850     1.036     1.025-1.063
+      8      5    40     13068   12523   13470     2.043     1.996-2.066
+  setting: contention model one-core (slowdown/1000 1:1000 2:1000 3:1000 4:1036)
+
+== #922 holdout, no contention model
+  condition       arm                p50 s   p90 s  maxwait   waste   wins trips  verdict
+  disjoint x1     baseline             579    1948     2452    0.0%      -     -  reference
+  disjoint x1     cost-oracle          575    1832     1953    0.0%    4/8     0  no effect (keep baseline)
+  disjoint x1     footprint-first      575    1848     2113    0.0%    2/8     1  disabled (rollback)
+  disjoint x1     speculative          579    1948     2452    0.0%    0/8     0  no effect (keep baseline)
+  disjoint x4     baseline            1115    3533     5321    0.0%      -     -  reference
+  disjoint x4     cost-oracle          981    3675     5321    0.0%    6/8     0  candidate (needs a live-trial permission)
+  disjoint x4     footprint-first     1075    3443     5321    0.0%    4/8     1  disabled (rollback)
+  disjoint x4     speculative         1115    3533     5321    0.0%    0/8     0  no effect (keep baseline)
+  overlapping x1  baseline            1263    4121     6568    0.0%      -     -  reference
+  overlapping x1  cost-oracle         1080    3774     6568    0.0%    5/8     0  no effect (keep baseline)
+  overlapping x1  footprint-first     1242    4030     6656    0.0%    3/8     2  disabled (rollback)
+  overlapping x1  speculative          784    3280    24207   56.1%    8/8    16  disabled (rollback)
+  overlapping x4  baseline            4874   11319    14783    0.0%      -     -  reference
+  overlapping x4  cost-oracle         3842   11387    14783    0.0%    6/8     0  candidate (needs a live-trial permission)
+  overlapping x4  footprint-first     4616   11319    14783    0.0%    3/8     0  no effect (keep baseline)
+  overlapping x4  speculative         3258    9086    27292   77.2%    8/8    13  disabled (rollback)
+  historical x1   baseline             554    6200     9876    0.0%      -     -  reference
+  historical x1   cost-oracle          554    6038     9889    0.0%    0/1     0  no effect (keep baseline)
+  historical x1   footprint-first      554    6580    10483    0.0%    0/1     0  no effect (keep baseline)
+  historical x1   speculative          555    9331    12721    4.8%    0/1     2  disabled (rollback)
+  historical x4   baseline            6521   31671    34928    0.0%      -     -  reference
+  historical x4   cost-oracle         6521   31671    34928    0.0%    0/1     0  no effect (keep baseline)
+  historical x4   footprint-first     6261   30767    34024    0.0%    1/1     0  candidate (needs a live-trial permission)
+  historical x4   speculative         6555   31798    35055    6.5%    0/1     1  disabled (rollback)
+
+== #922 holdout, contention model all-cores (slowdown/1000 1:1000 2:1540 3:2195 4:2808)
+  condition       arm                p50 s   p90 s  maxwait   waste   wins trips  verdict
+  disjoint x1     baseline             881    3059     3982    0.0%      -     -  reference
+  disjoint x1     cost-oracle          862    2896     3155    0.0%    3/8     0  no effect (keep baseline)
+  disjoint x1     footprint-first      880    2896     3460    0.0%    0/8     0  no effect (keep baseline)  CHANGED from disabled (rollback)
+  disjoint x1     speculative          881    3059     3982    0.0%    0/8     0  no effect (keep baseline)
+  disjoint x4     baseline            2668    7026     9573    0.0%      -     -  reference
+  disjoint x4     cost-oracle         2189    6588     9983    0.0%    8/8     0  candidate (needs a live-trial permission)
+  disjoint x4     footprint-first     2481    6734     9678    0.0%    6/8     0  candidate (needs a live-trial permission)  CHANGED from disabled (rollback)
+  disjoint x4     speculative         2668    7026     9573    0.0%    0/8     0  no effect (keep baseline)
+  overlapping x1  baseline            1263    4121     6568    0.0%      -     -  reference
+  overlapping x1  cost-oracle         1080    3774     6568    0.0%    5/8     0  no effect (keep baseline)
+  overlapping x1  footprint-first     1242    4030     6656    0.0%    3/8     2  disabled (rollback)
+  overlapping x1  speculative         1270    4943    28421   60.8%    3/8    21  disabled (rollback)
+  overlapping x4  baseline            4874   11319    14783    0.0%      -     -  reference
+  overlapping x4  cost-oracle         3842   11387    14783    0.0%    6/8     0  candidate (needs a live-trial permission)
+  overlapping x4  footprint-first     4616   11319    14783    0.0%    3/8     0  no effect (keep baseline)
+  overlapping x4  speculative         7342   19482    49231   87.1%    0/8    24  disabled (rollback)
+  historical x1   baseline            1020   21312    27820    0.0%      -     -  reference
+  historical x1   cost-oracle         1020   21312    27820    0.0%    0/1     0  no effect (keep baseline)
+  historical x1   footprint-first     1020   21819    28463    0.0%    0/1     0  no effect (keep baseline)
+  historical x1   speculative         1026   25843    31575    6.3%    0/1     2  disabled (rollback)
+  historical x4   baseline           24485   53276    58283    0.0%      -     -  reference
+  historical x4   cost-oracle        24437   53228    58235    0.0%    0/1     0  no effect (keep baseline)
+  historical x4   footprint-first    24489   53280    58287    0.0%    0/1     0  no effect (keep baseline)  CHANGED from candidate (needs a live-trial permission)
+  historical x4   speculative        29733   57810    63563    6.3%    0/1     1  disabled (rollback)
+
+== #922 holdout, contention model one-core (slowdown/1000 1:1000 2:1000 3:1000 4:1036)
+  condition       arm                p50 s   p90 s  maxwait   waste   wins trips  verdict
+  disjoint x1     baseline             579    1948     2452    0.0%      -     -  reference
+  disjoint x1     cost-oracle          575    1832     1953    0.0%    4/8     0  no effect (keep baseline)
+  disjoint x1     footprint-first      575    1848     2113    0.0%    2/8     1  disabled (rollback)
+  disjoint x1     speculative          579    1948     2452    0.0%    0/8     0  no effect (keep baseline)
+  disjoint x4     baseline            1115    3533     5321    0.0%      -     -  reference
+  disjoint x4     cost-oracle          981    3675     5321    0.0%    6/8     0  candidate (needs a live-trial permission)
+  disjoint x4     footprint-first     1075    3443     5321    0.0%    4/8     1  disabled (rollback)
+  disjoint x4     speculative         1115    3533     5321    0.0%    0/8     0  no effect (keep baseline)
+  overlapping x1  baseline            1263    4121     6568    0.0%      -     -  reference
+  overlapping x1  cost-oracle         1080    3774     6568    0.0%    5/8     0  no effect (keep baseline)
+  overlapping x1  footprint-first     1242    4030     6656    0.0%    3/8     2  disabled (rollback)
+  overlapping x1  speculative          784    3280    24207   56.1%    8/8    16  disabled (rollback)
+  overlapping x4  baseline            4874   11319    14783    0.0%      -     -  reference
+  overlapping x4  cost-oracle         3842   11387    14783    0.0%    6/8     0  candidate (needs a live-trial permission)
+  overlapping x4  footprint-first     4616   11319    14783    0.0%    3/8     0  no effect (keep baseline)
+  overlapping x4  speculative         3258    9086    27292   77.2%    8/8    13  disabled (rollback)
+  historical x1   baseline             554    6200     9876    0.0%      -     -  reference
+  historical x1   cost-oracle          554    6038     9889    0.0%    0/1     0  no effect (keep baseline)
+  historical x1   footprint-first      554    6580    10483    0.0%    0/1     0  no effect (keep baseline)
+  historical x1   speculative          555    9331    12721    4.8%    0/1     2  disabled (rollback)
+  historical x4   baseline            6521   31671    34928    0.0%      -     -  reference
+  historical x4   cost-oracle         6521   31671    34928    0.0%    0/1     0  no effect (keep baseline)
+  historical x4   footprint-first     6261   30767    34024    0.0%    1/1     0  candidate (needs a live-trial permission)
+  historical x4   speculative         6555   31798    35055    6.5%    0/1     1  disabled (rollback)
+
+== overall verdicts
+  cost-oracle      no contention: candidate (needs a live-trial permission)
+                   all-cores: candidate (needs a live-trial permission)
+                   one-core: candidate (needs a live-trial permission)
+  footprint-first  no contention: disabled (rollback)
+                   all-cores: disabled (rollback)
+                   one-core: disabled (rollback)
+  speculative      no contention: disabled (rollback)
+                   all-cores: disabled (rollback)
+                   one-core: disabled (rollback)
+
+Descriptive only: a simulation with slowdowns measured on one host, not a measurement of a live system. Nothing here changes the policy in use.
