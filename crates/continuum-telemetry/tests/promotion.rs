@@ -203,7 +203,6 @@ fn a_crash_in_flight_reads_as_attempted() {
     let mut remote = Scripted::at(&f.base).then(&[Step::CrashBeforeSend]);
     let crash = catch_unwind(AssertUnwindSafe(|| f.promote(&permit, &mut remote, &id)));
     assert!(crash.is_err());
-    f.restart();
     let s = observe(&f);
     assert_eq!(
         summary(&s, &id),
@@ -293,9 +292,9 @@ fn refused_promotion_events_are_listed_and_change_nothing() {
     let after = observe(&f);
     assert_eq!(after.rejected, forged);
     assert_eq!(after.observations, before.observations);
-    f.restart();
+    let owner = Promotions::load(&f.journal, retries(3), Box::new(FixedClock)).expect("load");
     assert_eq!(
-        f.promotions.rejected(),
+        owner.rejected(),
         &forged[..2],
         "the owner refuses the same transitions and reads no times"
     );
