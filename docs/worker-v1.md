@@ -31,7 +31,7 @@ promotion (#910). No new third-party dependency.
 
 | Component | Holds | Does |
 | --- | --- | --- |
-| `Pool` | the coordinator, the evidence store, `&mut Journal` per call | claims, records, reports; the only writer |
+| `Pool` | the coordinator, the evidence store, `&mut Journal` per call | claims, records, reports, marks integrated; the only writer |
 | `Worker` | its name, capabilities and (local) a repository path | runs one `Assignment`, returns `Evidence` or an error |
 
 A worker gets an `Assignment` (lease, task, workspace, logs directory) and a
@@ -155,6 +155,24 @@ Failed attempts requeue while attempts remain, as the coordinator decides; a
 requeued job may be dispatched to another worker while the old thread still
 runs, in another workspace.
 
+## Recording integration
+
+`integrated(journal, job, record)` records, through `Coordinator::integrated`,
+that a promotion performed elsewhere applied a verified job's result. `record`
+is an opaque name for that promotion, such as its operation id. The pool
+promotes nothing and does not check the promotion; the caller calls this once
+the promotion is confirmed.
+
+| Job | Result |
+| --- | --- |
+| `Verified` | `Integrated { evidence, record }`, `Outcome::Committed` |
+| `Integrated` by the same `record` | `Outcome::Duplicate`, nothing written |
+| `Integrated` by another `record` | `AlreadyIntegrated { by }`, nothing written |
+| not verified, failed, cancelled or unknown | refused by the coordinator, nothing written |
+
+The scheduler is not involved: verifying already released the reservation and
+satisfied the job's dependents.
+
 ## Isolation
 
 Each attempt has a new directory. `LocalWorker` creates its FsArtifacts log
@@ -211,6 +229,9 @@ worktrees and real processes, with test workers wrapping `LocalWorker`:
 - a shared lock keeps two jobs apart (`Locked`);
 - a failed prerequisite blocks and cancels its dependent; a verified one
   releases its dependent;
+- a verified job is recorded as integrated once; queued, failed and unknown jobs
+  and a second promotion are refused, a repeat writes nothing, and a restarted
+  pool holds equal jobs and answers repeats the same;
 - seeded workloads (SplitMix64): admission order is the scheduler's (priority,
   then submission order, at a fixed clock), the same seed reproduces it, and
   another seed reorders it.
