@@ -10,6 +10,7 @@
 
 mod git;
 mod plan;
+mod registry;
 
 use continuum_closure::{Closure, ClosureId};
 use continuum_git::{GitCli, ObjectReader, hex};
@@ -41,7 +42,7 @@ pub struct Candidate {
 /// removed by [`CandidateWorktree::remove`], or on drop as a fallback.
 #[derive(Debug)]
 pub struct CandidateWorktree {
-    repo: PathBuf,
+    registry: registry::Registry,
     path: PathBuf,
     candidate: Candidate,
     removed: bool,
@@ -167,6 +168,8 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// `scratch` must exist and be writable. Planning reads only; the worktree is
 /// created only once the whole closure applies, and is removed again if any
 /// later step fails. Refs, the main work tree and its index are never touched.
+/// Safe to call concurrently on one repository, as is removal: both wait for a
+/// lock shared by every process using this crate on it.
 pub fn prepare(repo: &Path, scratch: &Path, closure: &Closure) -> Result<CandidateWorktree, Error> {
     let scratch = &std::path::absolute(scratch)?;
     let (repo, candidate, plan) = planned(repo, closure)?;
@@ -235,20 +238,10 @@ fn add(repo: &Path, path: &Path, candidate: Candidate) -> Result<CandidateWorktr
         stderr: "scratch path is not UTF-8".to_owned(),
     })?;
     let base = hex(&candidate.base_revision);
-    git::run(
-        repo,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            "--no-checkout",
-            target,
-            &base,
-        ],
-        b"",
-    )?;
+    let registry = registry::Registry::open(repo)?;
+    registry.run(&["add", "--detach", "--no-checkout", target, &base])?;
     Ok(CandidateWorktree {
-        repo: repo.to_path_buf(),
+        registry,
         path: path.to_path_buf(),
         candidate,
         removed: false,
@@ -273,8 +266,7 @@ impl CandidateWorktree {
 
     fn unregister(&self) -> Result<(), Error> {
         let path = self.path.to_string_lossy().into_owned();
-        git::run(&self.repo, &["worktree", "remove", "--force", &path], b"")?;
-        Ok(())
+        self.registry.run(&["remove", "--force", &path])
     }
 
     /// Index := base tree plus the planned entries; prove Git agrees on the

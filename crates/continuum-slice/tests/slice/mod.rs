@@ -621,10 +621,7 @@ impl Slice {
         .expect("materialize");
         let provenance = materialized.provenance().clone();
         let tree = materialized.candidate().clone();
-        let path = materialized.path().to_owned();
-        if let Err(e) = materialized.remove() {
-            self.remove_worktree_again(&path, &format!("{e:?}"));
-        }
+        materialized.remove().expect("remove");
         let closure = continuum_group::resolve(
             &converge(),
             &self.txs,
@@ -690,35 +687,6 @@ impl Slice {
             affected,
             inputs,
         }
-    }
-
-    /// Retry removing a candidate worktree. `git worktree remove` reads every
-    /// registered worktree's metadata, so it can fail while a worker thread is
-    /// registering another one (seen on Windows CI); any other failure stays
-    /// fatal after the retries.
-    /// Retry only the sibling-removal race (#1903): git fails reading another
-    /// worktree's admin files while that worktree is being removed. Any other
-    /// failure, first or on retry, panics with its own message.
-    fn remove_worktree_again(&self, path: &Path, first: &str) {
-        let raced = |message: &str| message.contains("commondir");
-        assert!(raced(first), "remove {}: {first}", path.display());
-        for _ in 0..50 {
-            std::thread::sleep(Duration::from_millis(50));
-            match support::run(
-                &self.repo.dir(),
-                &["worktree", "remove", "--force", path_str(path)],
-                b"",
-                None,
-            ) {
-                Ok(_) => return,
-                Err(e) if raced(&e) => continue,
-                Err(e) => panic!("remove {} on retry: {e}", path.display()),
-            }
-        }
-        panic!(
-            "remove {}: still racing after retries: {first}",
-            path.display()
-        );
     }
 
     /// Cargo metadata at `revision`, from a clean detached worktree.
