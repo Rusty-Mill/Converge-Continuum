@@ -6,7 +6,9 @@
 //! measured, a class, not applicable, or missing with its reason.
 
 use continuum_coordinator::{JobId, Name};
+use continuum_cost::{Model, Purpose};
 use continuum_history::metrics::{Gap, Metric as HistoryMetric, Unit as HistoryUnit};
+use continuum_kernel::ChangeId;
 use sha2::{Digest as _, Sha256};
 
 /// Snapshot schema written by this crate.
@@ -14,7 +16,8 @@ pub const SCHEMA: &str = "continuum-telemetry/v1";
 /// Analyzer name recorded in every snapshot.
 pub const ANALYZER: &str = "continuum-telemetry";
 
-/// A metric projected from `coordinator.*`, `promotion.*` and `merge.*` journal events.
+/// A metric projected from `coordinator.*`, `promotion.*`, `merge.*`
+/// and `agent-cost.*` journal events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LiveMetric {
     /// Submission, or the end of the previous attempt, to this attempt's claim.
@@ -41,10 +44,20 @@ pub enum LiveMetric {
     PromotionAttempts,
     /// `merge.landed` events on one stream.
     MergeLandings,
+    /// Uncached input tokens agents reported for a change.
+    ReportedInputTokens,
+    /// Output tokens agents reported for a change.
+    ReportedOutputTokens,
+    /// Input tokens read from a prompt cache, as reported.
+    ReportedCacheReadTokens,
+    /// Input tokens written to a prompt cache, as reported.
+    ReportedCacheWriteTokens,
+    /// Money agents reported spending on a change.
+    ReportedCost,
 }
 
 impl LiveMetric {
-    pub const ALL: [LiveMetric; 12] = [
+    pub const ALL: [LiveMetric; 17] = [
         LiveMetric::QueueWait,
         LiveMetric::StartDelay,
         LiveMetric::Execution,
@@ -57,6 +70,11 @@ impl LiveMetric {
         LiveMetric::JobOutcome,
         LiveMetric::PromotionAttempts,
         LiveMetric::MergeLandings,
+        LiveMetric::ReportedInputTokens,
+        LiveMetric::ReportedOutputTokens,
+        LiveMetric::ReportedCacheReadTokens,
+        LiveMetric::ReportedCacheWriteTokens,
+        LiveMetric::ReportedCost,
     ];
 
     pub fn name(self) -> &'static str {
@@ -73,6 +91,11 @@ impl LiveMetric {
             LiveMetric::JobOutcome => "job_outcome",
             LiveMetric::PromotionAttempts => "promotion_attempts",
             LiveMetric::MergeLandings => "merge_landings",
+            LiveMetric::ReportedInputTokens => "reported_input_tokens",
+            LiveMetric::ReportedOutputTokens => "reported_output_tokens",
+            LiveMetric::ReportedCacheReadTokens => "reported_cache_read_tokens",
+            LiveMetric::ReportedCacheWriteTokens => "reported_cache_write_tokens",
+            LiveMetric::ReportedCost => "reported_cost",
         }
     }
 }
@@ -89,6 +112,8 @@ pub enum Metric {
 pub enum Unit {
     Millis,
     Count,
+    /// Millionths of a US dollar.
+    MicroUsd,
     /// A label such as `succeeded`; never averaged.
     Class,
 }
@@ -110,6 +135,8 @@ pub enum Role {
     Volume,
     /// How work was shared out.
     Fairness,
+    /// Resources consumed.
+    Cost,
     Outcome,
 }
 
@@ -123,6 +150,7 @@ impl Role {
             Role::Churn => "churn",
             Role::Volume => "volume",
             Role::Fairness => "fairness",
+            Role::Cost => "cost",
             Role::Outcome => "outcome",
         }
     }
@@ -145,6 +173,7 @@ impl Metric {
                 | LiveMetric::Execution
                 | LiveMetric::IntegrationLag => Unit::Millis,
                 LiveMetric::AttemptEnd | LiveMetric::JobOutcome => Unit::Class,
+                LiveMetric::ReportedCost => Unit::MicroUsd,
                 _ => Unit::Count,
             },
             Metric::History(m) => match m.unit() {
@@ -167,6 +196,11 @@ impl Metric {
                 LiveMetric::Attempts
                 | LiveMetric::PromotionAttempts
                 | LiveMetric::MergeLandings => Role::Volume,
+                LiveMetric::ReportedInputTokens
+                | LiveMetric::ReportedOutputTokens
+                | LiveMetric::ReportedCacheReadTokens
+                | LiveMetric::ReportedCacheWriteTokens
+                | LiveMetric::ReportedCost => Role::Cost,
             },
             Metric::History(m) => match m {
                 H::FinalQueueWait | H::CiQueue | H::OutOfQueue => Role::Wait,
@@ -190,6 +224,10 @@ pub enum Missing {
     ClockOrder,
     /// The history source cannot support it, for this reason.
     History(Gap),
+    /// No agent reported it for this change.
+    NotReported,
+    /// Some of the reports added up here leave it out, so the total is unknown.
+    PartlyReported,
 }
 
 impl Missing {
@@ -198,14 +236,18 @@ impl Missing {
             Missing::Open => "open",
             Missing::ClockOrder => "clock_order",
             Missing::History(g) => g.label(),
+            Missing::NotReported => "not_reported",
+            Missing::PartlyReported => "partly_reported",
         }
     }
 }
 
-/// One observation's value. Times are milliseconds.
+/// One observation's value. Times are milliseconds and money is millionths of a US dollar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     Measured(i64),
+    /// A number an agent stated about itself; nothing here checked it.
+    Reported(i64),
     Class(&'static str),
     /// The measured activity did not happen (e.g. execution of an attempt never started).
     NotApplicable,
@@ -224,6 +266,13 @@ pub enum Subject {
     },
     /// A journal stream, e.g. a promotion operation.
     Stream(String),
+    /// Spend on one exact change revision, for one purpose on one model. Both are
+    /// `None` when no agent reported any; `model` alone when a report names none.
+    Spend {
+        change: ChangeId,
+        purpose: Option<Purpose>,
+        model: Option<Model>,
+    },
     Pr(u64),
     Run(u64),
 }
@@ -271,7 +320,7 @@ pub struct Observation {
     pub subject: Subject,
     pub value: Value,
     /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`)
-    /// or a PR's or run's head SHA. `None` when the source names none.
+    /// a change ID, or a PR's or run's head SHA. `None` when the source names none.
     pub revision: Option<String>,
     pub source: Source,
     /// `None` for counts that no clock timed.
@@ -356,6 +405,8 @@ impl Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coverage {
     Observed,
+    /// Only what agents state about themselves, with this limit.
+    ReportedOnly(&'static str),
     /// Events are counted; their payloads are not decoded, for this reason.
     CountedOnly(&'static str),
     /// No source in this snapshot records it, for this reason.
@@ -372,7 +423,7 @@ pub struct Snapshot {
     /// Observations not kept because `config.max_observations` was reached.
     pub dropped: usize,
     /// Journal sequence numbers of `coordinator.*` events the coordinator refused on
-    /// replay; none of them is observed.
+    /// replay, and of cost and transaction events that do not decode; none is observed.
     pub rejected: Vec<u64>,
     pub coverage: Vec<(&'static str, Coverage)>,
 }

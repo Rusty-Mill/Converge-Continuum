@@ -203,7 +203,7 @@ model.
 - **Coalescing in flight.** Reuse is shown through the store and job identity;
   `Coalescer` (concurrent identical requests) is covered by #989's tests.
 - **Telemetry gaps.** Promotions are counted only; applications, groups,
-  resource use and agent cost are not journaled (`telemetry-v1.md`).
+  resource use and agent cost are not journaled by this slice (`telemetry-v1.md`).
 - **Branch spelling.** Transactions and the planner name `refs/heads/main`;
   authority and promotion name `main`. The harness maps them.
 

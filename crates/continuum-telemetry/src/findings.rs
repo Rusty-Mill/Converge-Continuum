@@ -38,7 +38,8 @@ pub struct Finding {
     pub support_total: usize,
 }
 
-/// Nearest-rank percentiles over a metric's measured values.
+/// Nearest-rank percentiles over a metric's measured or reported values. A metric
+/// has only one of the two, so they are never pooled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stats {
     pub n: usize,
@@ -67,7 +68,7 @@ pub fn stats(s: &Snapshot, metric: Metric) -> Stats {
     };
     for (_, o) in s.of(metric) {
         match o.value {
-            Value::Measured(v) => values.push(v),
+            Value::Measured(v) | Value::Reported(v) => values.push(v),
             Value::Class(c) => *out.classes.entry(c).or_insert(0) += 1,
             Value::NotApplicable => out.not_applicable += 1,
             Value::Missing(m) => *out.missing.entry(m.label()).or_insert(0) += 1,

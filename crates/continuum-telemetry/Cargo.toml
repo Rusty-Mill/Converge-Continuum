@@ -6,8 +6,17 @@ publish = false
 
 [dependencies]
 continuum-coordinator = { path = "../continuum-coordinator" }
+continuum-cost = { path = "../continuum-cost" }
 continuum-history = { path = "../continuum-history" }
 continuum-journal = { path = "../continuum-journal" }
+continuum-kernel = { path = "../continuum-kernel" }
+continuum-transaction = { path = "../continuum-transaction" }
 # Observation lines and the config digest; both already locked by sibling crates.
 serde_json = "1.0.149"
 sha2 = "0.10.9"
+
+[dev-dependencies]
+# tests/cost.rs publishes real changes and defines a transaction over them.
+continuum-api = { path = "../continuum-api" }
+continuum-ports = { path = "../continuum-ports" }
+continuum-store = { path = "../continuum-store" }

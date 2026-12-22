@@ -314,7 +314,7 @@ fn provenance_names_events_schema_clock_and_revision() {
         s.coverage
             .iter()
             .any(|(area, c)| *area == "model and agent cost"
-                && matches!(c, Coverage::NotRecorded(_)))
+                && matches!(c, Coverage::ReportedOnly(_)))
     );
 }
 

@@ -25,7 +25,8 @@ its index, which is what findings cite.
 
 An observation is one metric of one subject with:
 
-- **value**: `measured` (milliseconds or a count), `class` (such as
+- **value**: `measured` (milliseconds or a count), `reported` (a number an agent
+  stated about itself, unchecked), `class` (such as
   `succeeded`), `not_applicable` (the activity did not happen), or `missing`
   with its reason. Missing is never counted as zero. `open` means the interval
   had not ended at the basis; history gaps keep their #991 labels
@@ -36,10 +37,10 @@ An observation is one metric of one subject with:
 - **clock**: `coordinator` (the injected clock stored in each event) or
   `github` (API timestamps, whole seconds). Counts no clock timed carry none.
 - **revision**: the exact input it is about: a job's subject (for example
-  `group/<id>@<version>`) or a PR's or run's head SHA.
+  `group/<id>@<version>`), a change ID, or a PR's or run's head SHA.
 
 Each metric has a role (wait, work, integration, rework, churn, volume,
-fairness, outcome), so different sources can be compared by role.
+fairness, cost, outcome), so different sources can be compared by role.
 
 ### Live metrics
 
@@ -58,6 +59,7 @@ listed in the snapshot's `rejected` and never observed.
 | `integration_lag` | job | success to the `integrated` record |
 | `job_outcome` | job | the coordinator's phase at the basis, citing the event that set it |
 | `promotion_attempts`, `merge_landings` | stream | `promotion.attempt` and `merge.landed` events |
+| `reported_input_tokens`, `reported_output_tokens`, `reported_cache_read_tokens`, `reported_cache_write_tokens`, `reported_cost` | change, purpose and model | what agents reported spending ([agent-cost-v1.md](agent-cost-v1.md)); `not_reported` for a transaction's member without a report |
 
 Attempt subjects name the worker that held the lease, which gives fairness
 (claims per worker) and, with `bypassed`, how often callers took work out of
@@ -82,11 +84,12 @@ Each snapshot lists what it observes and what it cannot, so an absent measure
 reads as absent rather than zero:
 
 - Observed: coordinator jobs and attempts; PRs, merge queue and CI runs.
+- Reported only: model and agent cost, by the agents themselves.
 - Counted only: promotions (`promotion.attempt` per stream; the payload codec
   is private to `continuum-promotion`) and merge landings.
 - Not recorded by any source: application attempts and integration groups
-  (pure and content-addressed, not journaled), resource use, model and agent
-  cost, and correctness after integration. Recording them needs new events
+  (pure and content-addressed, not journaled), resource use, and
+  correctness after integration. Recording them needs new events
   from their owners, under their own cards.
 
 ## Snapshots
@@ -145,7 +148,7 @@ and population, so the table is descriptive only.
   promotions and merges by count. Applications and groups are not journaled.
 - Promotion outcomes are not classified until `continuum-promotion` exposes
   its codec (a shared-contract change for a later card).
-- Resource use, model/agent cost and post-integration correctness have no
-  source yet.
+- Resource use and post-integration correctness have no source yet. Agent cost
+  is only as good as what agents report.
 - Times are the sources' clocks. Coordinator times are trustworthy within one
   journal; GitHub times are whole seconds.
