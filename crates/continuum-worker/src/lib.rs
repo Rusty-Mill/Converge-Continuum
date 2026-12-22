@@ -27,7 +27,7 @@ pub use worker::{Assignment, LocalWorker, Worker, WorkerError};
 /// Scheduler types in this crate's API: [`Config::policy`] and [`Admission`].
 pub use continuum_scheduler::{Lock, Policy, Priority, Resources, Workstream};
 
-use continuum_coordinator::CoordinatorError;
+use continuum_coordinator::{CoordinatorError, Name};
 use continuum_journal::{ArtifactError, JournalError};
 use continuum_validation::StoreError;
 use std::path::PathBuf;
@@ -48,6 +48,10 @@ pub enum PoolError {
     /// submit again later). Nothing was written.
     Scheduler(continuum_scheduler::Error),
     Coordinator(CoordinatorError),
+    /// The job is already recorded as integrated by another promotion.
+    AlreadyIntegrated {
+        by: Name,
+    },
     Journal(JournalError),
     /// A scheduler record in the journal does not decode.
     Record {
@@ -79,6 +83,9 @@ impl fmt::Display for PoolError {
             Self::TooLong { ms } => write!(f, "worker pool: a {ms} ms lease is too long"),
             Self::Scheduler(e) => write!(f, "worker pool: scheduler: {e}"),
             Self::Coordinator(e) => write!(f, "worker pool: {e}"),
+            Self::AlreadyIntegrated { by } => {
+                write!(f, "worker pool: the job was already integrated by {by}")
+            }
             Self::Journal(e) => write!(f, "worker pool: {e}"),
             Self::Record { seq, why } => {
                 write!(f, "worker pool: scheduler record at seq {seq}: {why}")
@@ -105,6 +112,7 @@ impl std::error::Error for PoolError {
             Self::Config(_)
             | Self::Unserved
             | Self::TooLong { .. }
+            | Self::AlreadyIntegrated { .. }
             | Self::Record { .. }
             | Self::Invariant(_) => None,
         }

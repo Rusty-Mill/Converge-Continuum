@@ -12,7 +12,8 @@ decision and edits no other crate.
 ```bash
 cargo run --locked -p continuum-telemetry -- history crates/continuum-history/fixtures/rusty-mill-2026w50
 cargo run --locked -p continuum-telemetry -- journal <journal_dir>
-cargo run --locked -p continuum-telemetry -- observations (journal|history) <dir>
+cargo run --locked -p continuum-telemetry -- mainline <mainline_dataset_dir>
+cargo run --locked -p continuum-telemetry -- observations (journal|history|mainline) <dir>
 cargo run --locked -p continuum-telemetry -- correlate <journal_dir> <dataset_dir>
 ```
 
@@ -33,24 +34,26 @@ An observation is one metric of one subject with:
   (`before_run_window`, `later_attempt`, ...).
 - **source**: the journal stream and every event used, each by sequence number,
   kind and payload schema; or the history file and record (`prs.jsonl` by PR
-  number, `runs.jsonl` by run id).
-- **clock**: `coordinator` (the injected clock stored in each event) or
-  `github` (API timestamps, whole seconds) or `process_cpu` (CPU time the
-  runner's system accounted to a check). Counts and sizes carry none.
+  number, `runs.jsonl` by run id); or the mainline landings by SHA and runs by id.
+- **clock**: `coordinator` or `promotion` (the injected clock each stores in
+  its journal events), `github` (API timestamps, whole seconds), `git_committer`
+  (commit dates, whole seconds) or `process_cpu` (CPU time the runner's system
+  accounted to a check). Counts and sizes carry none.
 - **revision**: the exact input it is about: a job's subject (for example
-  `group/<id>@<version>`), a check's validation key, a change ID, or a PR's or
-  run's head SHA.
+  `group/<id>@<version>`), a promotion's candidate commit, a check's validation
+  key, a change ID, a PR's or run's head SHA, or the integrated revision.
 
 Each metric has a role (wait, work, integration, rework, churn, volume,
 fairness, cost, outcome), so different sources can be compared by role.
 
 ### Live metrics
 
-Only `coordinator.*` events that the coordinator itself accepts on replay are
-observed. `Coordinator::load` re-checks every transition; the refused ones are
-listed in the snapshot's `rejected` and never observed. Resource use comes from
-the `validation.evidence` events that `EvidenceStore` accepts; the ones it
-cannot read are listed in `rejected` too.
+Only events that their owning crate accepts are observed. `Coordinator::load`
+re-checks every `coordinator.*` transition and
+`continuum_promotion::Timelines::read` every `promotion.*` one. Resource use
+comes from the `validation.evidence` events that `EvidenceStore` accepts. The
+refused or unreadable ones are listed in the snapshot's `rejected` and never
+observed.
 
 | Metric | Subject | Definition |
 |---|---|---|
@@ -65,8 +68,16 @@ cannot read are listed in `rejected` too.
 | `check_cpu` | check of one recorded run | user and kernel CPU time, rounded up to 1 ms |
 | `check_peak_resident` | check of one recorded run | largest resident set of any one process; n/a for a Windows runner |
 | `check_peak_committed` | check of one recorded run | most memory all its processes had committed at once; n/a for a Linux runner |
-| `promotion_attempts`, `merge_landings` | stream | `promotion.attempt` and `merge.landed` events |
+| `promotion_outcome` | promotion | `prepared`, `attempted`, `outcome_unknown`, `retry_eligible`, `confirmed`, `diverged`, `failed` or `cancelled` at the basis, citing the event that set it |
+| `promotion_attempts` | promotion | conditional ref updates recorded, citing the intent and each attempt |
+| `intent_to_outcome` | promotion | intent to the final outcome, citing both and the events that time them; `open` until one is recorded, `untimed` for events written before promotion stored times, `clock_order` if its clock went back |
+| `merge_landings` | stream | `merge.landed` events |
 | `reported_input_tokens`, `reported_output_tokens`, `reported_cache_read_tokens`, `reported_cache_write_tokens`, `reported_cost` | change, purpose and model | what agents reported spending ([agent-cost-v1.md](agent-cost-v1.md)); `not_reported` for a transaction's member without a report |
+
+A promotion's subject is its journal stream, `promotion/<operation id>`, and
+its revision is the candidate commit. The outcome is what promotion's own
+replay concludes (`promotion-v1.md`, "Phases"); a promotion confirmed with zero
+attempts was found already landed.
 
 A check's subject is the journal sequence of its evidence record and its name.
 A reading the runner could not take is `missing` with the reason in
@@ -79,7 +90,7 @@ Attempt subjects name the worker that held the lease, which gives fairness
 readiness order. The coordinator has no priorities by design; Mill Board
 remains the work authority, so `bypassed` describes callers' choices.
 
-Failure reasons, canceller names, integration record names and evidence
+Failure and unknown-outcome reasons, canceller names, integration record names and evidence
 artifacts are never copied: reasons are free text and could carry secrets.
 History records already hold only identities, times and outcomes (no bodies,
 logins or logs).
@@ -91,20 +102,28 @@ missingness, seconds converted to milliseconds. The basis records the
 dataset and the SHA-256 of its `manifest.json`; `history::load` refuses a
 dataset whose record files differ from the manifest's pins.
 
+### Mainline metrics
+
+What happened to each integrated revision after it landed: mainline CI, reverts
+and recovery, from a pinned mainline dataset (#1930). Definitions, reasons for
+missing values and limits are in
+[mainline-outcomes-v1.md](mainline-outcomes-v1.md).
+
 ## Coverage
 
 Each snapshot lists what it observes and what it cannot, so an absent measure
 reads as absent rather than zero:
 
-- Observed: coordinator jobs and attempts; CPU and memory of recorded
-  validation checks; PRs, merge queue and CI runs.
+- Observed: coordinator jobs and attempts; promotion operations; CPU and memory
+  of recorded validation checks; PRs, merge queue and CI runs.
 - Reported only: model and agent cost, by the agents themselves.
-- Counted only: promotions (`promotion.attempt` per stream; the payload codec
-  is private to `continuum-promotion`) and merge landings.
+- Counted only: merge landings.
 - Not recorded by any source: application attempts and integration groups
-  (pure and content-addressed, not journaled), and
-  correctness after integration. Recording them needs new events from their
-  owners, under their own cards.
+  (pure and content-addressed, not journaled).
+  Recording them needs new events from their owners, under their own cards.
+- In its own source only: correctness after integration. Neither the journal nor
+  a history dataset records it, so their snapshots still list it as not
+  recorded; a mainline snapshot observes it.
 
 ## Snapshots
 
@@ -136,8 +155,11 @@ name a possible cause the snapshot cannot establish.
 | `expiry_over_failure` | hypothesis | more lease expiries than failure reports |
 | `worker_share` | observed | one worker took at least `fairness_ratio` times another's claims |
 | `bypassed` | observed | claims passed over earlier-ready jobs |
+| `main_broken` | observed + hypothesis (`main_broken_cause`) | a landing turned the mainline red |
+| `reverted` | observed + hypothesis (`reverted_cause`) | a later landing reverted one |
 
-Rules other than `bypassed` and `expiry_over_failure` need `min_n` values.
+Rules other than `bypassed`, `expiry_over_failure`, `main_broken` and `reverted`
+need `min_n` values.
 
 On rusty-mill-2026w50 the rules report long tails in PR elapsed, review-ready
 to merge, integration latency and final queue wait; queue ejections in 32% of
@@ -158,14 +180,14 @@ and population, so the table is descriptive only.
 
 ## Limitations
 
-- Live coverage is what the journal holds today: coordinator jobs fully,
-  promotions and merges by count. Applications and groups are not journaled.
-- Promotion outcomes are not classified until `continuum-promotion` exposes
-  its codec (a shared-contract change for a later card).
+- Live coverage is what the journal holds today: coordinator jobs and
+  promotions fully, merges by count. Applications and groups are not journaled.
+- Earlier builds stored no `promotion.time` events, so `intent_to_outcome` is
+  `untimed` for an operation whose intent or outcome one of them wrote.
 - CPU and memory cover recorded validation checks only: a canceled run leaves
   no record, and history datasets have no such data. A reused record is one run,
   observed once however many jobs reused it.
-- Post-integration correctness has no source yet. Agent cost is only as good as
-  what agents report.
+- Agent cost is only as good as what agents report. Correctness after integration
+  is limited to what mainline CI and reverts show.
 - Times are the sources' clocks. Coordinator times are trustworthy within one
   journal; GitHub times are whole seconds.

@@ -10,6 +10,7 @@ continuum-cost = { path = "../continuum-cost" }
 continuum-history = { path = "../continuum-history" }
 continuum-journal = { path = "../continuum-journal" }
 continuum-kernel = { path = "../continuum-kernel" }
+continuum-promotion = { path = "../continuum-promotion" }
 continuum-transaction = { path = "../continuum-transaction" }
 continuum-validation = { path = "../continuum-validation" }
 # Observation lines and the config digest; both already locked by sibling crates.
@@ -18,11 +19,14 @@ sha2 = "0.10.9"
 
 [dev-dependencies]
 # tests/cost.rs publishes real changes and defines a transaction over them;
-# tests/usage.rs shares the validation fixture by path.
+# tests/promotion.rs and tests/usage.rs share the promotion and validation
+# fixtures by path.
 continuum-api = { path = "../continuum-api" }
 continuum-application = { path = "../continuum-application" }
+continuum-authority = { path = "../continuum-authority" }
 continuum-closure = { path = "../continuum-closure" }
 continuum-git = { path = "../continuum-git" }
+continuum-group = { path = "../continuum-group" }
 continuum-ports = { path = "../continuum-ports" }
 continuum-store = { path = "../continuum-store" }
 continuum-worktree = { path = "../continuum-worktree" }

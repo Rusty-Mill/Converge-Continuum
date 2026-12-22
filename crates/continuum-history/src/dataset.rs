@@ -4,9 +4,9 @@
 //! path with the SHA-256 and item count of its raw response) and the SHA-256
 //! of each record file. [`Dataset::load`] refuses records whose bytes differ.
 
-use crate::model::{DecodeError, Pr, Run, object, string, uint};
+use crate::model::{DecodeError, Pr, Run, array, object, string, uint};
 use crate::time::{self, Ts};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 pub const SCHEMA: &str = "continuum-history/v1";
 const PRS: &str = "prs.jsonl";
 const RUNS: &str = "runs.jsonl";
-const MANIFEST: &str = "manifest.json";
+pub(crate) const MANIFEST: &str = "manifest.json";
 
 /// One fetched page: the exact GET path, its raw bytes' SHA-256 and item count.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,21 +172,22 @@ impl Dataset {
     /// Reads a dataset directory, refusing any record file the manifest does not pin.
     pub fn load(dir: &Path) -> Result<Self, Error> {
         let manifest = Manifest::load(dir)?;
-        let prs = records(dir, PRS, &manifest, Pr::from_json)?;
-        let runs = records(dir, RUNS, &manifest, Run::from_json)?;
+        let prs = records(dir, PRS, &manifest.files, Pr::from_json)?;
+        let runs = records(dir, RUNS, &manifest.files, Run::from_json)?;
         Dataset::new(manifest, prs, runs)
     }
 }
 
-fn records<T>(
+/// Reads one record file, refusing bytes `files` does not pin.
+pub(crate) fn records<T>(
     dir: &Path,
     name: &str,
-    manifest: &Manifest,
+    files: &BTreeMap<String, String>,
     decode: fn(&Value) -> Result<T, DecodeError>,
 ) -> Result<Vec<T>, Error> {
     let path = dir.join(name);
     let bytes = read(&path)?;
-    let expected = manifest.files.get(name).cloned().unwrap_or_default();
+    let expected = files.get(name).cloned().unwrap_or_default();
     let actual = sha256(&bytes);
     if actual != expected {
         return Err(Error::Digest {
@@ -216,11 +217,6 @@ impl Manifest {
     }
 
     fn to_json(&self) -> Value {
-        let pages: Vec<Value> = self
-            .pages
-            .iter()
-            .map(|p| json!({"path": p.path, "sha256": p.sha256, "items": p.items}))
-            .collect();
         json!({
             "schema": SCHEMA,
             "dataset": self.dataset,
@@ -234,7 +230,7 @@ impl Manifest {
             "search_query": self.search_query,
             "search_total": self.search_total,
             "unlinked_runs": self.unlinked_runs,
-            "pages": pages,
+            "pages": pages_json(&self.pages),
             "files": self.files,
         })
     }
@@ -252,34 +248,9 @@ impl Manifest {
                 .ok_or_else(|| DecodeError(format!("missing `{key}`")))
                 .and_then(object)
         };
-        let pages = o
-            .get("pages")
-            .and_then(Value::as_array)
-            .ok_or_else(|| DecodeError("missing `pages`".into()))?
-            .iter()
-            .map(|p| {
-                let p = object(p)?;
-                Ok(Page {
-                    path: string(p, "path")?,
-                    sha256: string(p, "sha256")?,
-                    items: uint(p, "items")?,
-                })
-            })
-            .collect::<Result<_, DecodeError>>()?;
         let unlinked_runs = map("unlinked_runs")?
             .iter()
             .map(|(k, v)| Ok((k.clone(), v.as_u64().ok_or_else(|| DecodeError(k.clone()))?)))
-            .collect::<Result<_, DecodeError>>()?;
-        let files = map("files")?
-            .iter()
-            .map(|(k, v)| {
-                Ok((
-                    k.clone(),
-                    v.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| DecodeError(k.clone()))?,
-                ))
-            })
             .collect::<Result<_, DecodeError>>()?;
         Ok(Manifest {
             dataset: string(o, "dataset")?,
@@ -292,45 +263,76 @@ impl Manifest {
             search_query: string(o, "search_query")?,
             search_total: uint(o, "search_total")?,
             unlinked_runs,
-            pages,
-            files,
+            pages: pages_from(o)?,
+            files: files_from(o)?,
         })
     }
 }
 
-fn lines(values: impl Iterator<Item = Value>) -> String {
+pub(crate) fn pages_json(pages: &[Page]) -> Vec<Value> {
+    pages
+        .iter()
+        .map(|p| json!({"path": p.path, "sha256": p.sha256, "items": p.items}))
+        .collect()
+}
+
+pub(crate) fn pages_from(o: &Map<String, Value>) -> Result<Vec<Page>, DecodeError> {
+    array(o, "pages")?
+        .iter()
+        .map(|p| {
+            let p = object(p)?;
+            Ok(Page {
+                path: string(p, "path")?,
+                sha256: string(p, "sha256")?,
+                items: uint(p, "items")?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn files_from(o: &Map<String, Value>) -> Result<BTreeMap<String, String>, DecodeError> {
+    let files = o
+        .get("files")
+        .ok_or_else(|| DecodeError("missing `files`".into()))?;
+    object(files)?
+        .keys()
+        .map(|k| Ok((k.clone(), string(object(files)?, k)?)))
+        .collect()
+}
+
+pub(crate) fn lines(values: impl Iterator<Item = Value>) -> String {
     values.map(|v| format!("{v}\n")).collect()
 }
 
-fn pretty(v: &Value, path: &Path) -> Result<String, Error> {
+pub(crate) fn pretty(v: &Value, path: &Path) -> Result<String, Error> {
     serde_json::to_string_pretty(v).map_err(|source| Error::Json {
         path: path.to_owned(),
         source,
     })
 }
 
-fn parse(bytes: &[u8], path: &Path) -> Result<Value, Error> {
+pub(crate) fn parse(bytes: &[u8], path: &Path) -> Result<Value, Error> {
     serde_json::from_slice(bytes).map_err(|source| Error::Json {
         path: path.to_owned(),
         source,
     })
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, Error> {
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>, Error> {
     fs::read(path).map_err(|source| Error::Io {
         path: path.to_owned(),
         source,
     })
 }
 
-fn write(path: &Path, text: &str) -> Result<(), Error> {
+pub(crate) fn write(path: &Path, text: &str) -> Result<(), Error> {
     fs::write(path, text).map_err(|source| Error::Io {
         path: path.to_owned(),
         source,
     })
 }
 
-fn create_dir(dir: &Path) -> Result<(), Error> {
+pub(crate) fn create_dir(dir: &Path) -> Result<(), Error> {
     fs::create_dir_all(dir).map_err(|source| Error::Io {
         path: dir.to_owned(),
         source,

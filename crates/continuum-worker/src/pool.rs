@@ -2,7 +2,8 @@
 //! journal writer.
 
 use continuum_coordinator::{
-    Coordinator, CoordinatorError, JobId, JobSpec, Lease, MAX_ATTEMPTS, MAX_TTL, Name, Phase,
+    Coordinator, CoordinatorError, JobId, JobSpec, Lease, MAX_ATTEMPTS, MAX_TTL, Name, Outcome,
+    Phase,
 };
 use continuum_journal::{ArtifactId, Journal};
 use continuum_scheduler::{
@@ -278,6 +279,27 @@ impl Pool {
         self.coordinator.cancel(journal, id, by)?;
         self.signal();
         Ok(())
+    }
+
+    /// Record that a promotion performed outside the pool applied verified job
+    /// `id`'s result; `record` names that promotion. The pool neither promotes
+    /// nor checks the promotion. Refused, writing nothing, unless the job is
+    /// verified. A repeat is [`Outcome::Duplicate`] and writes nothing; a
+    /// repeat naming another promotion is [`PoolError::AlreadyIntegrated`].
+    pub fn integrated(
+        &mut self,
+        journal: &mut Journal,
+        id: JobId,
+        record: Name,
+    ) -> Result<Outcome, PoolError> {
+        let outcome = self.coordinator.integrated(journal, id, record.clone())?;
+        // The coordinator's duplicate check ignores the reference.
+        match self.phase(&id)? {
+            Phase::Integrated { record: by, .. } if *by != record => {
+                Err(PoolError::AlreadyIntegrated { by: by.clone() })
+            }
+            _ => Ok(outcome),
+        }
     }
 
     /// Expire, settle, release, admit, dispatch. Never blocks on a worker.

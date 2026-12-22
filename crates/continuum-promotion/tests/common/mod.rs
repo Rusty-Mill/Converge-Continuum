@@ -369,7 +369,8 @@ impl Fixture {
 
         let journal = Journal::open(repo.root.join("journal")).expect("journal").0;
         let authority = Authority::load(&journal, Box::new(FixedClock)).expect("authority");
-        let promotions = Promotions::load(&journal, retries(3)).expect("promotions");
+        let promotions =
+            Promotions::load(&journal, retries(3), Box::new(FixedClock)).expect("promotions");
         let mut f = Self {
             base: repo.oid(&main),
             repo,
@@ -554,7 +555,8 @@ impl Fixture {
             .0;
         self.journal = Journal::open(root).expect("reopen").0;
         self.authority = Authority::load(&self.journal, Box::new(FixedClock)).expect("authority");
-        self.promotions = Promotions::load(&self.journal, retries(3)).expect("promotions");
+        self.promotions =
+            Promotions::load(&self.journal, retries(3), Box::new(FixedClock)).expect("promotions");
     }
 
     pub fn phase(&self, id: &OperationId) -> Phase {

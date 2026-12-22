@@ -7,7 +7,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{LiveMetric, Metric, Observation, Role, Snapshot, Subject, Unit, Value};
+use crate::mainline::NEW_FAILURE;
+use crate::model::{
+    LiveMetric, MainlineMetric, Metric, Observation, Role, Snapshot, Subject, Unit, Value,
+};
 
 /// Whether the snapshot shows it or only suggests it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -110,6 +113,8 @@ pub fn findings(s: &Snapshot) -> Vec<Finding> {
     expiry_over_failure(s, &mut out);
     worker_share(s, &mut out);
     bypassed(s, &mut out);
+    main_broken(s, &mut out);
+    reverted(s, &mut out);
     out
 }
 
@@ -396,6 +401,96 @@ fn bypassed(s: &Snapshot, out: &mut Vec<Finding>) {
         s,
         Kind::Observed,
         "bypassed",
+        metric,
+        statement,
+        hit,
+    ));
+}
+
+/// Landings the mainline turned red at. One is worth reporting, so no `min_n`.
+fn main_broken(s: &Snapshot, out: &mut Vec<Finding>) {
+    let metric = Metric::Mainline(MainlineMetric::CiBreak);
+    let hit: Vec<usize> = s
+        .of(metric)
+        .filter(|(_, o)| o.value == Value::Class(NEW_FAILURE))
+        .map(|(i, _)| i)
+        .collect();
+    regression(
+        s,
+        metric,
+        ("main_broken", "main_broken_cause"),
+        "turned the mainline red after a passing predecessor",
+        "a defect in the landing, a flaky test and the environment are all possible; read \
+         the failed run before calling it a regression",
+        hit,
+        out,
+    );
+}
+
+/// Landings a later landing reverted, in whole or in part.
+fn reverted(s: &Snapshot, out: &mut Vec<Finding>) {
+    let metric = Metric::Mainline(MainlineMetric::Reverts);
+    let hit = measured(s, metric)
+        .into_iter()
+        .filter(|&(_, n)| n > 0)
+        .map(|(i, _)| i)
+        .collect();
+    regression(
+        s,
+        metric,
+        ("reverted", "reverted_cause"),
+        "were reverted by a later landing",
+        "a defect, a change of plan and a temporary back-out are all possible; the source \
+         does not record which",
+        hit,
+        out,
+    );
+}
+
+/// What was seen after `hit` landed, naming each integrated revision, and its
+/// unproven cause as a separate hypothesis over the same evidence.
+fn regression(
+    s: &Snapshot,
+    metric: Metric,
+    (rule, cause_rule): (&'static str, &'static str),
+    seen: &str,
+    causes: &str,
+    hit: Vec<usize>,
+    out: &mut Vec<Finding>,
+) {
+    if hit.is_empty() {
+        return;
+    }
+    let revisions: Vec<&str> = hit
+        .iter()
+        .take(s.config.max_support)
+        .filter_map(|&i| s.observations[i].revision.as_deref())
+        .map(|sha| sha.get(..12).unwrap_or(sha))
+        .collect();
+    let unobserved = s
+        .of(metric)
+        .filter(|(_, o)| matches!(o.value, Value::Missing(_)))
+        .count();
+    let statement = format!(
+        "{}: {} of {} landings {seen} ({unobserved} not observed): {}",
+        metric.name(),
+        hit.len(),
+        s.of(metric).count(),
+        revisions.join(" ")
+    );
+    out.push(finding(
+        s,
+        Kind::Observed,
+        rule,
+        metric,
+        statement,
+        hit.clone(),
+    ));
+    let statement = format!("{}: {causes}", metric.name());
+    out.push(finding(
+        s,
+        Kind::Hypothesis,
+        cause_rule,
         metric,
         statement,
         hit,
