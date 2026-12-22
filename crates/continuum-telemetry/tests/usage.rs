@@ -30,7 +30,7 @@ fn recorded_checks_report_cpu_and_peak_with_provenance() {
     let closure = fx.group();
     let worktree = fx.prepare(&closure);
     let application = applied(&closure, &worktree, "agent");
-    let spin = "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done";
+    let spin = "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done";
     let hang = Check::new("hang", &["sh", "-c", "sleep 30"], SECOND / 2).expect("check");
     let inputs = bind(
         &application,

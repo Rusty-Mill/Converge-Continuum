@@ -703,7 +703,7 @@ fn every_check_reports_its_usage_or_why_not() {
     let closure = fx.group();
     let worktree = fx.prepare(&closure);
     let application = applied(&closure, &worktree, "agent");
-    let spin = "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done";
+    let spin = "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done";
     let hang = Check::new("hang", &["sh", "-c", "sleep 30"], SECOND / 2).expect("check");
     let checks = vec![
         sh("spin", spin),

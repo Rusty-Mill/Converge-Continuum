@@ -17,7 +17,11 @@ fn child() {
         Ok("work") => work(),
         // The work is done by a grandchild that this process waits for.
         Ok("parent") => assert!(role("work").status().expect("grandchild").success()),
-        Ok("fail") => std::process::exit(3),
+        // Long enough to be in its job, and visible to a coarse CPU clock.
+        Ok("fail") => {
+            work();
+            std::process::exit(3)
+        }
         Ok("hang") => std::thread::sleep(Duration::from_secs(60)),
         _ => {}
     }
@@ -83,7 +87,7 @@ fn a_waited_for_grandchild_is_included() {
 fn a_failing_child_keeps_its_code_and_is_measured() {
     let (status, usage) = finish(&mut role("fail"));
     assert_eq!(status.code(), Some(3));
-    assert!(usage.cpu_us.is_ok(), "{usage:?}");
+    assert_worked(usage);
 }
 
 #[test]
