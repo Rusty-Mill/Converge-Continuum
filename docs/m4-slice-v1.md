@@ -122,7 +122,7 @@ of the bound environment, so reuse still keys on it.
 | Card asks for | Where |
 | --- | --- |
 | Changes from existing agents; Converge workers validate without owning agent environments | steps 2, 5 |
-| Exact transaction/group provenance | steps 3–4; asserted: inputs bind the group, every required check runs, target carries the group definition |
+| Exact transaction/group provenance | steps 3–4; asserted: every required check runs; `prepare` refuses a target or inputs of another group (#1923) |
 | Conservative/affected checks | step 4 (affected `tool`; full on an unowned path) |
 | Resource admission | step 5 (one slot, deferral journaled, every reservation released); prerequisites across restart (third test) |
 | Evidence reuse | step 6 |
@@ -191,10 +191,6 @@ model.
   the journal while `prepare` needs it mutably, so the harness reads the
   evidence's logs out first; the gate still verifies every byte. An owned log
   view would remove the copy (follow-up card proposed).
-- **Group check at promotion.** `Promotions::prepare` does not compare the
-  target's group definition with `Inputs::group`. The harness builds the target
-  from the validated group and asserts the binding; enforcing it in promotion
-  is a follow-up (proposed).
 - **Recording integration.** The pool owns its coordinator and has no
   integration call, so the harness records `integrated` through a second
   coordinator over the same journal; the pool replays it.

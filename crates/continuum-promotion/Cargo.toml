@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 continuum-authority = { path = "../continuum-authority" }
 continuum-git = { path = "../continuum-git" }
+continuum-group = { path = "../continuum-group" }
 continuum-journal = { path = "../continuum-journal" }
 continuum-kernel = { path = "../continuum-kernel" }
 continuum-ports = { path = "../continuum-ports" }
@@ -17,4 +18,5 @@ sha2 = "0.10.9"
 continuum-application = { path = "../continuum-application" }
 continuum-closure = { path = "../continuum-closure" }
 continuum-store = { path = "../continuum-store" }
+continuum-transaction = { path = "../continuum-transaction" }
 continuum-worktree = { path = "../continuum-worktree" }

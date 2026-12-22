@@ -2,6 +2,7 @@
 
 use continuum_authority::{Authority, Clock, GrantId, Millis, Permit, Target};
 use continuum_git::{ObjectReader, read_commit};
+use continuum_group::Group;
 use continuum_journal::{
     Command, CommandKey, Cursor, EventKind, ExpectedVersion, Journal, NewEvent, RecordedEvent,
     ReplayError, StreamId,
@@ -21,6 +22,8 @@ use crate::{
 pub struct Preparation<'a, A: Artifacts> {
     pub target: Target,
     pub grant: GrantId,
+    /// The group being promoted: the one `inputs` bind and `target` names.
+    pub group: &'a Group,
     /// The validation inputs the candidate was built and checked under.
     pub inputs: &'a Inputs,
     pub evidence: Option<&'a Evidence>,
@@ -84,12 +87,13 @@ impl Promotions {
         &self.rejected
     }
 
-    /// Gate readiness, check the candidate commit, authorize, and durably record
-    /// the intent. Nothing is recorded here unless all of that passes; the
+    /// Gate readiness, check the group and the candidate commit, authorize, and
+    /// durably record the intent. Nothing is recorded here unless all of that passes; the
     /// authority audits its own decision either way.
     ///
     /// The candidate must be a commit whose tree is the validated tree and whose
-    /// first parent is the expected base, so promotion is a fast-forward.
+    /// first parent is the expected base, so promotion is a fast-forward. The
+    /// inputs must bind exactly `group`, and the target must be that group's.
     pub fn prepare<A: Artifacts>(
         &mut self,
         journal: &mut Journal,
@@ -101,11 +105,13 @@ impl Promotions {
         let Preparation {
             target,
             grant,
+            group,
             inputs,
             evidence,
             artifacts,
         } = preparation;
         let ready = gate(inputs, evidence, artifacts).map_err(PromotionError::NotReady)?;
+        check_group(&target, group, inputs)?;
         check_candidate(&target, inputs, objects)?;
         let intent_request = continuum_authority::Request {
             target,
@@ -323,6 +329,28 @@ fn wrong(phase: Phase, command: &'static str) -> PromotionError {
 
 fn stream(id: &OperationId) -> Result<StreamId, PromotionError> {
     StreamId::new(format!("promotion/{}", id.hex())).map_err(|_| PromotionError::Invalid("stream"))
+}
+
+/// The evidence validated `group`, and `target` promotes exactly it. The inputs
+/// carry only the group's identity, a digest over its pins, so the group itself
+/// links that identity to the transaction versions the target names.
+fn check_group(target: &Target, group: &Group, inputs: &Inputs) -> Result<(), PromotionError> {
+    let validated = inputs.group().ok_or(PromotionError::Ungrouped)?;
+    if *validated != group.id() {
+        return Err(PromotionError::Mismatch("validated group"));
+    }
+    let pins = group.pins().iter().map(|p| (&p.transaction, p.version));
+    if !pins.eq(target.group.members().iter().map(|(t, v)| (t, *v))) {
+        return Err(PromotionError::Mismatch("target group"));
+    }
+    // A group names its full ref, a target the plain branch name.
+    if group.branch().as_str().strip_prefix("refs/heads/") != Some(target.branch.as_str()) {
+        return Err(PromotionError::Mismatch("group branch"));
+    }
+    if group.repository() != &target.repository || group.base() != &target.expected_base {
+        return Err(PromotionError::Mismatch("group base"));
+    }
+    Ok(())
 }
 
 fn check_candidate(

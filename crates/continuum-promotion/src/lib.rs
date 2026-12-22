@@ -39,8 +39,11 @@ pub enum PromotionError {
     Invalid(&'static str),
     /// The validation gate refused the evidence.
     NotReady(continuum_validation::Refusal),
-    /// The candidate commit or validation inputs disagree with the target.
+    /// The candidate commit, validation inputs or group disagree with the target.
     Mismatch(&'static str),
+    /// The validation inputs bind no integration group, so the evidence cannot
+    /// show which transaction versions it validated.
+    Ungrouped,
     /// The candidate commit could not be read from the local repository.
     Git(continuum_git::Error),
     /// Authorization was denied; the denial is audited by the authority.
@@ -73,6 +76,7 @@ impl fmt::Display for PromotionError {
             Self::Invalid(why) => write!(f, "promotion: invalid {why}"),
             Self::NotReady(why) => write!(f, "promotion: not ready: {why:?}"),
             Self::Mismatch(what) => write!(f, "promotion: mismatch: {what}"),
+            Self::Ungrouped => f.write_str("promotion: validation inputs bind no group"),
             Self::Git(e) => write!(f, "promotion: {e}"),
             Self::Denied(d) => write!(f, "promotion: denied by {}", d.id),
             Self::Authority(e) => write!(f, "promotion: {e}"),
