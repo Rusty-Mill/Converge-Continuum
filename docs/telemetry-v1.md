@@ -28,16 +28,18 @@ An observation is one metric of one subject with:
 - **value**: `measured` (milliseconds or a count), `reported` (a number an agent
   stated about itself, unchecked), `class` (such as
   `succeeded`), `not_applicable` (the activity did not happen), or `missing`
-  with its reason. Missing is never counted as zero. `open` means the interval
+  with its reason. Memory is bytes. Missing is never counted as zero. `open` means the interval
   had not ended at the basis; history gaps keep their #991 labels
   (`before_run_window`, `later_attempt`, ...).
 - **source**: the journal stream and every event used, each by sequence number,
   kind and payload schema; or the history file and record (`prs.jsonl` by PR
   number, `runs.jsonl` by run id).
 - **clock**: `coordinator` (the injected clock stored in each event) or
-  `github` (API timestamps, whole seconds). Counts no clock timed carry none.
+  `github` (API timestamps, whole seconds) or `process_cpu` (CPU time the
+  runner's system accounted to a check). Counts and sizes carry none.
 - **revision**: the exact input it is about: a job's subject (for example
-  `group/<id>@<version>`), a change ID, or a PR's or run's head SHA.
+  `group/<id>@<version>`), a check's validation key, a change ID, or a PR's or
+  run's head SHA.
 
 Each metric has a role (wait, work, integration, rework, churn, volume,
 fairness, cost, outcome), so different sources can be compared by role.
@@ -46,7 +48,9 @@ fairness, cost, outcome), so different sources can be compared by role.
 
 Only `coordinator.*` events that the coordinator itself accepts on replay are
 observed. `Coordinator::load` re-checks every transition; the refused ones are
-listed in the snapshot's `rejected` and never observed.
+listed in the snapshot's `rejected` and never observed. Resource use comes from
+the `validation.evidence` events that `EvidenceStore` accepts; the ones it
+cannot read are listed in `rejected` too.
 
 | Metric | Subject | Definition |
 |---|---|---|
@@ -58,8 +62,17 @@ listed in the snapshot's `rejected` and never observed.
 | `attempts`, `failed_attempts`, `expired_attempts` | job | claims; directly observed rework |
 | `integration_lag` | job | success to the `integrated` record |
 | `job_outcome` | job | the coordinator's phase at the basis, citing the event that set it |
+| `check_cpu` | check of one recorded run | user and kernel CPU time, rounded up to 1 ms |
+| `check_peak_resident` | check of one recorded run | largest resident set of any one process; n/a for a Windows runner |
+| `check_peak_committed` | check of one recorded run | most memory all its processes had committed at once; n/a for a Linux runner |
 | `promotion_attempts`, `merge_landings` | stream | `promotion.attempt` and `merge.landed` events |
 | `reported_input_tokens`, `reported_output_tokens`, `reported_cache_read_tokens`, `reported_cache_write_tokens`, `reported_cost` | change, purpose and model | what agents reported spending ([agent-cost-v1.md](agent-cost-v1.md)); `not_reported` for a transaction's member without a report |
+
+A check's subject is the journal sequence of its evidence record and its name.
+A reading the runner could not take is `missing` with the reason in
+[resource-usage-v1.md](resource-usage-v1.md); both peaks are missing when the
+record does not say which kind applies. CPU time is not elapsed time, so these
+metrics have the role `cost` and are never compared with waiting or work.
 
 Attempt subjects name the worker that held the lease, which gives fairness
 (claims per worker) and, with `bypassed`, how often callers took work out of
@@ -83,14 +96,15 @@ dataset whose record files differ from the manifest's pins.
 Each snapshot lists what it observes and what it cannot, so an absent measure
 reads as absent rather than zero:
 
-- Observed: coordinator jobs and attempts; PRs, merge queue and CI runs.
+- Observed: coordinator jobs and attempts; CPU and memory of recorded
+  validation checks; PRs, merge queue and CI runs.
 - Reported only: model and agent cost, by the agents themselves.
 - Counted only: promotions (`promotion.attempt` per stream; the payload codec
   is private to `continuum-promotion`) and merge landings.
 - Not recorded by any source: application attempts and integration groups
-  (pure and content-addressed, not journaled), resource use, and
-  correctness after integration. Recording them needs new events
-  from their owners, under their own cards.
+  (pure and content-addressed, not journaled), and
+  correctness after integration. Recording them needs new events from their
+  owners, under their own cards.
 
 ## Snapshots
 
@@ -148,7 +162,10 @@ and population, so the table is descriptive only.
   promotions and merges by count. Applications and groups are not journaled.
 - Promotion outcomes are not classified until `continuum-promotion` exposes
   its codec (a shared-contract change for a later card).
-- Resource use and post-integration correctness have no source yet. Agent cost
-  is only as good as what agents report.
+- CPU and memory cover recorded validation checks only: a canceled run leaves
+  no record, and history datasets have no such data. A reused record is one run,
+  observed once however many jobs reused it.
+- Post-integration correctness has no source yet. Agent cost is only as good as
+  what agents report.
 - Times are the sources' clocks. Coordinator times are trustworthy within one
   journal; GitHub times are whole seconds.

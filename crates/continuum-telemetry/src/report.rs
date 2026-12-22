@@ -110,6 +110,7 @@ fn unit_name(u: Unit) -> &'static str {
         Unit::Millis => "time",
         Unit::Count => "count",
         Unit::MicroUsd => "usd",
+        Unit::Bytes => "bytes",
         Unit::Class => "class",
     }
 }
@@ -128,7 +129,7 @@ fn counts(m: &std::collections::BTreeMap<&'static str, usize>) -> String {
 fn cells(u: Unit, st: &Stats) -> [String; 4] {
     let show = |v: Option<i64>| match (u, v) {
         (_, None) | (Unit::Class, _) => "-".to_owned(),
-        (Unit::Count, Some(v)) => v.to_string(),
+        (Unit::Count | Unit::Bytes, Some(v)) => v.to_string(),
         (Unit::MicroUsd, Some(v)) => format!("{}.{:06}", v / 1_000_000, v % 1_000_000),
         (Unit::Millis, Some(v)) => duration(v),
     };
@@ -176,6 +177,7 @@ fn observation_json(i: usize, o: &Observation) -> Json {
             "purpose": purpose.map(|p| p.name()),
             "model": model.as_ref().map(|m| m.as_str()),
         }),
+        Subject::Check { run, check } => json!({"validation": run, "check": check}),
         Subject::Pr(n) => json!({"pr": n}),
         Subject::Run(n) => json!({"run": n}),
     };
