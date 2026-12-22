@@ -108,9 +108,10 @@ set before the first check starts, including during the probe, is
 | `LogLimit` | wrote more than the limit; the log holds the first limit bytes |
 
 `Evidence` holds the inputs, one `CheckResult` (name, status, log reference,
-elapsed ms) per check run, the runner's name and version, and start and finish
+elapsed ms, CPU and memory usage) per check run, the runner's name and version, and start and finish
 times in Unix ms. Its key is derived from its inputs, so the two cannot
-disagree. The times are provenance and are bound into nothing. The same inputs
+disagree. The times and usage are provenance and are
+bound into nothing ([resource-usage-v1.md](resource-usage-v1.md)). The same inputs
 give equal inputs, statuses and log references in every run, as long as the
 checks print the same bytes.
 
@@ -147,7 +148,7 @@ promotion still needs authorization (#988) and an atomic expected-base check
 ## Limits
 
 - Bounds are wall-clock time and log size. CPU time and memory
-  (`continuum_ports::Limits`) are not enforced. The checks are not sandboxed:
+  (`continuum_ports::Limits`) are measured but not enforced. The checks are not sandboxed:
   they run as the caller's user and can reach the network and the file system.
 - The process group is killed with `kill -KILL -- -<pid>` on Unix. A process
   that starts its own session or process group escapes this. On other

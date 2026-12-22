@@ -5,6 +5,7 @@ observations 354 (dropped 0); rejected events 0
 coverage:
   mainline CI, reverts and recovery: observed
   causes of a red mainline or a revert: not recorded: CI and Git say what happened, not why
+  elapsed time until CI was green: not recorded: runs carry no completion time; only landing times are compared
   earlier attempts of re-run CI runs: not recorded: only the latest attempt's outcome is captured
   defects fixed without a red mainline or a revert: not recorded: nothing links such a fix to the revision it corrects
   defects CI does not check: not recorded: no issue, incident or runtime data
@@ -13,12 +14,12 @@ metric                             role         unit  n    n/a  missing         
 mainline.main_ci                   outcome      class 57   0    no_step_failed=1,run_unfinished=1 failed=7,passed=50 -         -         -
 mainline.ci_break                  outcome      class 7    50   no_step_failed=1,run_unfinished=1 already_red=2,new_failure=5 -         -         -
 mainline.recovery                  outcome      class 5    52   no_step_failed=1,run_unfinished=1 fix_forward=5 -         -         -
-mainline.time_to_green             outcome      time  5    52   no_step_failed=1,run_unfinished=1 3h35m11s  23h43m59s 7m58s     23h43m59s
+mainline.time_to_passing_landing   outcome      time  5    52   no_step_failed=1,run_unfinished=1 3h35m11s  23h43m59s 7m58s     23h43m59s
 mainline.reverts                   outcome      count 47   0    follow_up_open=12      0         0         0         0
 mainline.unlinked_reverts          volume       count 59   0    0                      0         0         0         0
 
 findings:
-  [observed] long_tail: mainline.time_to_green: p90 23h43m59s is at least 4x p50 3h35m11s; the slowest values dominate
+  [observed] long_tail: mainline.time_to_passing_landing: p90 23h43m59s is at least 4x p50 3h35m11s; the slowest values dominate
     evidence #333
   [observed] missing_share: mainline.reverts: 12 of 59 values missing (20%); conclusions on it are weak
     evidence #286 #292 #298 #304 #310 #316 #322 #328 #334 #340 (+2 more)

@@ -582,7 +582,7 @@ impl Experiment {
 }
 
 /// Measures over every job of `runs` pooled together.
-fn pooled_measures(runs: &[Run]) -> Measures {
+pub(crate) fn pooled_measures(runs: &[Run]) -> Measures {
     let mut all = Outcome::default();
     for (n, r) in runs.iter().enumerate() {
         let offset = u32::try_from(n).unwrap_or(u32::MAX).saturating_mul(1 << 16);

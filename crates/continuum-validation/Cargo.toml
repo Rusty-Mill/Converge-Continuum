@@ -12,6 +12,7 @@ continuum-group = { path = "../continuum-group" }
 continuum-journal = { path = "../continuum-journal" }
 continuum-kernel = { path = "../continuum-kernel" }
 continuum-store = { path = "../continuum-store" }
+continuum-usage = { path = "../continuum-usage" }
 continuum-worktree = { path = "../continuum-worktree" }
 sha2 = "0.10.9"
 

@@ -4,13 +4,16 @@ mod common;
 use common::*;
 use continuum_application::Application;
 use continuum_group::{GroupId, Pin, Provenance};
-use continuum_journal::{ArtifactId, Journal, Outcome};
+use continuum_journal::{
+    ArtifactId, Command, CommandKey, Cursor, EventKind, ExpectedVersion, Journal, NewEvent,
+    Outcome, RecordedEvent, StreamId,
+};
 use continuum_ports::{TransactionId, Version};
 use continuum_transaction::ManifestDigest;
 use continuum_validation::{
-    Coalescer, Error, Evidence, EvidenceStore, Field, FsArtifacts, Inputs, Lock, ObtainError,
-    Obtained, Policy, Refusal, Requirements, Scope, Status, StoreError, Toolchain, Turn, gate,
-    obtain, run,
+    Coalescer, EVIDENCE_KIND, EVIDENCE_SCHEMA, Error, Evidence, EvidenceStore, Field, FsArtifacts,
+    Inputs, Lock, ObtainError, Obtained, Policy, Refusal, Requirements, Scope, Status, StoreError,
+    Toolchain, Turn, Unmeasured, Usage, gate, obtain, run,
 };
 use continuum_worktree::CandidateWorktree;
 use std::path::{Path, PathBuf};
@@ -609,4 +612,90 @@ fn a_run_for_other_inputs_is_refused_and_not_recorded() {
     );
     assert!(matches!(result, Err(ObtainError::Mismatch(Field::Policy))));
     assert_eq!(journal.lock().expect("journal").head().seq, 0);
+}
+
+/// The one evidence event in `journal`.
+fn evidence_event(journal: &Journal) -> RecordedEvent {
+    let mut found = Vec::new();
+    journal
+        .replay(Cursor::START, |e| {
+            if e.kind.as_str() == EVIDENCE_KIND {
+                found.push(e.clone());
+            }
+            Ok::<(), ()>(())
+        })
+        .expect("replay");
+    assert_eq!(found.len(), 1);
+    found.remove(0)
+}
+
+/// A schema 2 payload with every check's usage cut out: schema 1.
+fn without_usage(payload: &[u8]) -> Vec<u8> {
+    let be = |at: usize, n: usize| {
+        payload[at..at + n]
+            .iter()
+            .fold(0usize, |v, b| v << 8 | usize::from(*b))
+    };
+    let mut at = 4 + be(0, 4); // inputs
+    at += 2 + be(at, 2) + 16; // runner, started, finished
+    let checks = be(at, 4);
+    at += 4;
+    let mut out = payload[..at].to_vec();
+    for _ in 0..checks {
+        let start = at;
+        at += 2 + be(at, 2); // name
+        assert_eq!(payload[at], 0, "passed");
+        at += 1 + 32 + 8 + 8 + 32; // status, log, elapsed, artifact
+        out.extend_from_slice(&payload[start..at]);
+        at += 1; // peak kind
+        for _ in 0..2 {
+            at += if payload[at] == 0 { 9 } else { 1 };
+        }
+    }
+    assert_eq!(at, payload.len());
+    out
+}
+
+#[test]
+fn evidence_recorded_before_usage_existed_is_still_reused() {
+    let bench = Bench::new();
+    let evidence = bench.run(&bench.inputs);
+    let (mut journal, mut store) = bench.open();
+    store
+        .record(&mut journal, &bench.logs, &evidence)
+        .expect("record");
+    let event = evidence_event(&journal);
+    assert_eq!(event.schema, EVIDENCE_SCHEMA);
+
+    let (mut old, _) = Journal::open(bench.root.with_extension("old")).expect("journal");
+    for id in &event.artifacts {
+        let bytes = journal.artifacts().get(id).expect("read").expect("log");
+        old.artifacts().put(&bytes).expect("put");
+    }
+    let payload = without_usage(&event.payload);
+    // The current payload under the old schema number is not readable as either.
+    for (key, payload) in [("v1", payload), ("mislabelled", event.payload.clone())] {
+        old.append(Command {
+            key: CommandKey::new(key).expect("key"),
+            stream: StreamId::new(event.stream.as_str()).expect("stream"),
+            expected: ExpectedVersion::Any,
+            events: vec![NewEvent {
+                kind: EventKind::new(EVIDENCE_KIND).expect("kind"),
+                schema: 1,
+                artifacts: event.artifacts.clone(),
+                payload,
+            }],
+        })
+        .expect("append");
+    }
+    let mut store = EvidenceStore::load(&old).expect("store");
+    assert_eq!(store.rejected().len(), 1);
+    let reused = store
+        .reusable(&old, &bench.inputs)
+        .expect("read")
+        .expect("reusable");
+    assert_eq!(reused.key(), evidence.key());
+    for result in reused.results() {
+        assert_eq!(result.usage, Usage::unmeasured(Unmeasured::NotRecorded));
+    }
 }

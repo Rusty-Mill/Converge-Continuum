@@ -108,6 +108,7 @@ fn unit_name(u: Unit) -> &'static str {
     match u {
         Unit::Millis => "time",
         Unit::Count => "count",
+        Unit::Bytes => "bytes",
         Unit::Class => "class",
     }
 }
@@ -126,7 +127,7 @@ fn counts(m: &std::collections::BTreeMap<&'static str, usize>) -> String {
 fn cells(u: Unit, st: &Stats) -> [String; 4] {
     let show = |v: Option<i64>| match (u, v) {
         (_, None) | (Unit::Class, _) => "-".to_owned(),
-        (Unit::Count, Some(v)) => v.to_string(),
+        (Unit::Count | Unit::Bytes, Some(v)) => v.to_string(),
         (Unit::Millis, Some(v)) => duration(v),
     };
     let first = match u {
@@ -163,6 +164,7 @@ fn observation_json(i: usize, o: &Observation) -> Json {
             json!({"job": job.to_hex(), "attempt": attempt, "worker": worker.as_ref().map(|w| w.as_str())})
         }
         Subject::Stream(s) => json!({"stream": s}),
+        Subject::Check { run, check } => json!({"validation": run, "check": check}),
         Subject::Pr(n) => json!({"pr": n}),
         Subject::Run(n) => json!({"run": n}),
         Subject::Landing(sha) => json!({"landing": sha}),

@@ -8,6 +8,7 @@
 use continuum_coordinator::{JobId, Name};
 use continuum_history::mainline;
 use continuum_history::metrics::{Gap, Metric as HistoryMetric, Unit as HistoryUnit};
+use continuum_validation::Unmeasured;
 use sha2::{Digest as _, Sha256};
 
 /// Snapshot schema written by this crate.
@@ -15,7 +16,8 @@ pub const SCHEMA: &str = "continuum-telemetry/v1";
 /// Analyzer name recorded in every snapshot.
 pub const ANALYZER: &str = "continuum-telemetry";
 
-/// A metric projected from `coordinator.*`, `promotion.*` and `merge.*` journal events.
+/// A metric projected from `coordinator.*`, `validation.*`, `promotion.*` and
+/// `merge.*` journal events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LiveMetric {
     /// Submission, or the end of the previous attempt, to this attempt's claim.
@@ -42,10 +44,16 @@ pub enum LiveMetric {
     PromotionAttempts,
     /// `merge.landed` events on one stream.
     MergeLandings,
+    /// User and kernel CPU time of one recorded check, rounded up to a millisecond.
+    CheckCpu,
+    /// Largest resident set of any one process of a check (runners on Linux).
+    CheckPeakResident,
+    /// Most memory a check's processes had committed at once (runners on Windows).
+    CheckPeakCommitted,
 }
 
 impl LiveMetric {
-    pub const ALL: [LiveMetric; 12] = [
+    pub const ALL: [LiveMetric; 15] = [
         LiveMetric::QueueWait,
         LiveMetric::StartDelay,
         LiveMetric::Execution,
@@ -58,6 +66,9 @@ impl LiveMetric {
         LiveMetric::JobOutcome,
         LiveMetric::PromotionAttempts,
         LiveMetric::MergeLandings,
+        LiveMetric::CheckCpu,
+        LiveMetric::CheckPeakResident,
+        LiveMetric::CheckPeakCommitted,
     ];
 
     pub fn name(self) -> &'static str {
@@ -74,6 +85,9 @@ impl LiveMetric {
             LiveMetric::JobOutcome => "job_outcome",
             LiveMetric::PromotionAttempts => "promotion_attempts",
             LiveMetric::MergeLandings => "merge_landings",
+            LiveMetric::CheckCpu => "check_cpu",
+            LiveMetric::CheckPeakResident => "check_peak_resident",
+            LiveMetric::CheckPeakCommitted => "check_peak_committed",
         }
     }
 }
@@ -131,6 +145,7 @@ pub enum Metric {
 pub enum Unit {
     Millis,
     Count,
+    Bytes,
     /// A label such as `succeeded`; never averaged.
     Class,
 }
@@ -152,6 +167,8 @@ pub enum Role {
     Volume,
     /// How work was shared out.
     Fairness,
+    /// Resources consumed. CPU time is not elapsed time, so it is not `Work`.
+    Cost,
     Outcome,
 }
 
@@ -165,6 +182,7 @@ impl Role {
             Role::Churn => "churn",
             Role::Volume => "volume",
             Role::Fairness => "fairness",
+            Role::Cost => "cost",
             Role::Outcome => "outcome",
         }
     }
@@ -186,7 +204,9 @@ impl Metric {
                 LiveMetric::QueueWait
                 | LiveMetric::StartDelay
                 | LiveMetric::Execution
-                | LiveMetric::IntegrationLag => Unit::Millis,
+                | LiveMetric::IntegrationLag
+                | LiveMetric::CheckCpu => Unit::Millis,
+                LiveMetric::CheckPeakResident | LiveMetric::CheckPeakCommitted => Unit::Bytes,
                 LiveMetric::AttemptEnd | LiveMetric::JobOutcome => Unit::Class,
                 _ => Unit::Count,
             },
@@ -217,6 +237,9 @@ impl Metric {
                 LiveMetric::Attempts
                 | LiveMetric::PromotionAttempts
                 | LiveMetric::MergeLandings => Role::Volume,
+                LiveMetric::CheckCpu
+                | LiveMetric::CheckPeakResident
+                | LiveMetric::CheckPeakCommitted => Role::Cost,
             },
             Metric::History(m) => match m {
                 H::FinalQueueWait | H::CiQueue | H::OutOfQueue => Role::Wait,
@@ -244,6 +267,8 @@ pub enum Missing {
     History(Gap),
     /// Nothing was observed after the landing, for this reason.
     Mainline(mainline::Gap),
+    /// The validation runner did not measure it, for this reason.
+    Usage(Unmeasured),
 }
 
 impl Missing {
@@ -253,11 +278,20 @@ impl Missing {
             Missing::ClockOrder => "clock_order",
             Missing::History(g) => g.label(),
             Missing::Mainline(g) => g.label(),
+            Missing::Usage(why) => match why {
+                Unmeasured::NotRun => "not_run",
+                Unmeasured::NotRecorded => "not_recorded",
+                Unmeasured::Unsupported => "unsupported_platform",
+                Unmeasured::Killed => "killed",
+                Unmeasured::BelowRunner => "below_runner",
+                Unmeasured::BelowResolution => "below_resolution",
+                Unmeasured::Refused => "refused_by_os",
+            },
         }
     }
 }
 
-/// One observation's value. Times are milliseconds.
+/// One observation's value. Times are milliseconds and memory is bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     Measured(i64),
@@ -279,6 +313,11 @@ pub enum Subject {
     },
     /// A journal stream, e.g. a promotion operation.
     Stream(String),
+    /// One required check of the recorded validation run at journal sequence `run`.
+    Check {
+        run: u64,
+        check: String,
+    },
     Pr(u64),
     Run(u64),
     /// An integrated revision, by commit SHA.
@@ -320,6 +359,8 @@ pub enum Clock {
     /// Committer dates of Git commits, whole seconds: GitHub's clock for a merge
     /// made there, the committer's own for a pushed commit.
     GitCommitter,
+    /// The runner's operating system, accounting CPU time to the check.
+    ProcessCpu,
 }
 
 impl Clock {
@@ -328,6 +369,7 @@ impl Clock {
             Clock::Coordinator => "coordinator",
             Clock::GitHub => "github",
             Clock::GitCommitter => "git_committer",
+            Clock::ProcessCpu => "process_cpu",
         }
     }
 }
@@ -337,11 +379,12 @@ pub struct Observation {
     pub metric: Metric,
     pub subject: Subject,
     pub value: Value,
-    /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`)
-    /// a PR's or run's head SHA, or the integrated revision. `None` when the source names none.
+    /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`),
+    /// a check's validation key, a PR's or run's head SHA, or the integrated revision.
+    /// `None` when the source names none.
     pub revision: Option<String>,
     pub source: Source,
-    /// `None` for counts that no clock timed.
+    /// `None` for counts and sizes, which no clock timed.
     pub clock: Option<Clock>,
 }
 
@@ -438,8 +481,9 @@ pub struct Snapshot {
     pub observations: Vec<Observation>,
     /// Observations not kept because `config.max_observations` was reached.
     pub dropped: usize,
-    /// Journal sequence numbers of `coordinator.*` events the coordinator refused on
-    /// replay; none of them is observed.
+    /// Journal sequence numbers, in order, of `coordinator.*` events the coordinator
+    /// refused on replay and `validation.evidence` events the evidence store could
+    /// not read; none of them is observed.
     pub rejected: Vec<u64>,
     pub coverage: Vec<(&'static str, Coverage)>,
 }
