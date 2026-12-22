@@ -142,15 +142,12 @@ impl World {
     }
 
     fn target(&self, a: usize, candidate: &GitObjectId) -> Target {
-        let tx = TransactionId::new(format!("T-{}", self.agents[a].name)).expect("tx");
-        let group =
-            GroupDefinition::new(vec![(tx, Version::new(1).expect("version"))]).expect("group");
         Target {
             repository: repo_id(),
             branch: Branch::new("main").expect("branch"),
             expected_base: self.f.base.clone(),
             candidate: candidate.clone(),
-            group,
+            group: self.agents[a].group.definition().expect("group"),
         }
     }
 
@@ -186,6 +183,7 @@ impl World {
                 agent.name,
                 target,
                 grant,
+                &agent.group,
                 &agent.inputs,
                 Some(&agent.evidence),
             )

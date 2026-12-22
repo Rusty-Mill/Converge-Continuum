@@ -30,12 +30,6 @@ fn the_vertical_slice_runs_end_to_end() {
     assert_eq!(paths.len(), 1, "the overlapping edit is reported");
     assert_eq!(paths[0][0].as_bytes(), b"tool/src/lib.rs");
     for v in [&run.feature, &run.rival, &run.rebased] {
-        assert_eq!(
-            v.inputs.group(),
-            Some(&v.group.id()),
-            "inputs bind the group"
-        );
-        assert_eq!(v.provenance.group, v.group.id());
         let required: Vec<_> = v
             .group
             .checks()

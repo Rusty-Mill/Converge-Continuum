@@ -869,6 +869,7 @@ impl Slice {
             Preparation {
                 target,
                 grant,
+                group: &validation.group,
                 inputs: &validation.inputs,
                 evidence,
                 artifacts: &logs,

@@ -304,6 +304,62 @@ fn nothing_is_recorded_without_readiness_authorization_or_a_matching_candidate()
 }
 
 #[test]
+fn only_the_validated_group_is_promoted_and_a_refusal_records_nothing() {
+    let mut f = Fixture::new();
+    let target = f.target(&f.candidate("c1"));
+    let grant = f.grant(&target);
+    let evidence = f.evidence.clone();
+    // Same transaction and version as the validated group, another manifest.
+    let remade = group_of("T-bot", &f.base, &f.change, &["extra"]);
+    assert_eq!(remade.definition(), f.group.definition());
+    let foreign = group_of("T-other", &f.base, &f.change, &[]);
+    let with_group = |group: &Group| Target {
+        group: group.definition().expect("definition"),
+        ..target.clone()
+    };
+    let release = Target {
+        branch: Branch::new("release").expect("branch"),
+        ..target.clone()
+    };
+    let (group, inputs) = (f.group.clone(), f.inputs.clone());
+    let before = f.journal.head();
+    for (target, group, what) in [
+        (with_group(&foreign), &group, "target group"),
+        (with_group(&foreign), &foreign, "validated group"),
+        (target.clone(), &foreign, "validated group"),
+        (target.clone(), &remade, "validated group"),
+        (release, &group, "group branch"),
+    ] {
+        match f.prepare_as("bot", target, grant, group, &inputs, Some(&evidence)) {
+            Err(PromotionError::Mismatch(found)) => assert_eq!(found, what),
+            other => panic!("expected a {what} mismatch, got {other:?}"),
+        }
+    }
+
+    // Passing evidence whose inputs never bound a group is refused too.
+    let ungrouped = f.ungrouped.clone();
+    let stop = AtomicBool::new(false);
+    let unbound = run(&f._worktree, &ungrouped, &f.artifacts, &stop).expect("run");
+    assert!(unbound.passed());
+    assert!(matches!(
+        f.prepare_as(
+            "bot",
+            target.clone(),
+            grant,
+            &group,
+            &ungrouped,
+            Some(&unbound)
+        ),
+        Err(PromotionError::Ungrouped)
+    ));
+
+    // Not even an audited authorization decision was written.
+    assert_eq!(f.journal.head(), before);
+    f.prepare_with(target, grant, Some(&evidence))
+        .expect("the validated group prepares");
+}
+
+#[test]
 fn retries_stop_at_the_policy_limit_and_permits_must_match_the_intent() {
     let mut f = Fixture::new();
     let (c1, c2) = (f.candidate("c1"), f.candidate("c2"));
