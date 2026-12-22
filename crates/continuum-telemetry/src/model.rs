@@ -37,14 +37,18 @@ pub enum LiveMetric {
     IntegrationLag,
     /// Where the job stands at the snapshot's basis.
     JobOutcome,
-    /// `promotion.attempt` events on one promotion stream.
+    /// Where the promotion operation stands at the snapshot's basis.
+    PromotionOutcome,
+    /// Conditional ref updates the promotion operation recorded.
     PromotionAttempts,
+    /// Durable intent to the operation's final outcome.
+    IntentToOutcome,
     /// `merge.landed` events on one stream.
     MergeLandings,
 }
 
 impl LiveMetric {
-    pub const ALL: [LiveMetric; 12] = [
+    pub const ALL: [LiveMetric; 14] = [
         LiveMetric::QueueWait,
         LiveMetric::StartDelay,
         LiveMetric::Execution,
@@ -55,7 +59,9 @@ impl LiveMetric {
         LiveMetric::ExpiredAttempts,
         LiveMetric::IntegrationLag,
         LiveMetric::JobOutcome,
+        LiveMetric::PromotionOutcome,
         LiveMetric::PromotionAttempts,
+        LiveMetric::IntentToOutcome,
         LiveMetric::MergeLandings,
     ];
 
@@ -71,7 +77,9 @@ impl LiveMetric {
             LiveMetric::ExpiredAttempts => "expired_attempts",
             LiveMetric::IntegrationLag => "integration_lag",
             LiveMetric::JobOutcome => "job_outcome",
+            LiveMetric::PromotionOutcome => "promotion_outcome",
             LiveMetric::PromotionAttempts => "promotion_attempts",
+            LiveMetric::IntentToOutcome => "intent_to_outcome",
             LiveMetric::MergeLandings => "merge_landings",
         }
     }
@@ -143,8 +151,11 @@ impl Metric {
                 LiveMetric::QueueWait
                 | LiveMetric::StartDelay
                 | LiveMetric::Execution
-                | LiveMetric::IntegrationLag => Unit::Millis,
-                LiveMetric::AttemptEnd | LiveMetric::JobOutcome => Unit::Class,
+                | LiveMetric::IntegrationLag
+                | LiveMetric::IntentToOutcome => Unit::Millis,
+                LiveMetric::AttemptEnd | LiveMetric::JobOutcome | LiveMetric::PromotionOutcome => {
+                    Unit::Class
+                }
                 _ => Unit::Count,
             },
             Metric::History(m) => match m.unit() {
@@ -160,10 +171,12 @@ impl Metric {
             Metric::Live(m) => match m {
                 LiveMetric::QueueWait | LiveMetric::StartDelay => Role::Wait,
                 LiveMetric::Execution => Role::Work,
-                LiveMetric::IntegrationLag => Role::Integration,
+                LiveMetric::IntegrationLag | LiveMetric::IntentToOutcome => Role::Integration,
                 LiveMetric::FailedAttempts | LiveMetric::ExpiredAttempts => Role::Rework,
                 LiveMetric::Bypassed => Role::Fairness,
-                LiveMetric::AttemptEnd | LiveMetric::JobOutcome => Role::Outcome,
+                LiveMetric::AttemptEnd | LiveMetric::JobOutcome | LiveMetric::PromotionOutcome => {
+                    Role::Outcome
+                }
                 LiveMetric::Attempts
                 | LiveMetric::PromotionAttempts
                 | LiveMetric::MergeLandings => Role::Volume,
@@ -188,6 +201,8 @@ pub enum Missing {
     Open,
     /// The interval would be negative: the clock readings disagree.
     ClockOrder,
+    /// An event that bounds the interval records no time.
+    Untimed,
     /// The history source cannot support it, for this reason.
     History(Gap),
 }
@@ -197,6 +212,7 @@ impl Missing {
         match self {
             Missing::Open => "open",
             Missing::ClockOrder => "clock_order",
+            Missing::Untimed => "untimed",
             Missing::History(g) => g.label(),
         }
     }
@@ -270,8 +286,8 @@ pub struct Observation {
     pub metric: Metric,
     pub subject: Subject,
     pub value: Value,
-    /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`)
-    /// or a PR's or run's head SHA. `None` when the source names none.
+    /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`),
+    /// a promotion's candidate commit, or a PR's or run's head SHA. `None` when the source names none.
     pub revision: Option<String>,
     pub source: Source,
     /// `None` for counts that no clock timed.
@@ -371,8 +387,8 @@ pub struct Snapshot {
     pub observations: Vec<Observation>,
     /// Observations not kept because `config.max_observations` was reached.
     pub dropped: usize,
-    /// Journal sequence numbers of `coordinator.*` events the coordinator refused on
-    /// replay; none of them is observed.
+    /// Journal sequence numbers, in order, of `coordinator.*` and `promotion.*` events
+    /// their owning crate refused on replay; none of them is observed.
     pub rejected: Vec<u64>,
     pub coverage: Vec<(&'static str, Coverage)>,
 }

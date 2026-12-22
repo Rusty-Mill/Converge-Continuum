@@ -1,16 +1,18 @@
 //! Observations of the live system, projected read-only from the journal.
 //!
-//! Only `coordinator.*` events the coordinator itself accepts on replay are
-//! observed: [`Coordinator::load`] re-checks every transition, and the ones it
-//! refuses are listed in [`Snapshot::rejected`] and skipped here. Times are the
-//! coordinator's own clock readings stored in the events. Failure reasons,
-//! cancellers, integration records and artifacts are never copied or read.
+//! Only events their owning crate accepts on replay are observed:
+//! [`Coordinator::load`] re-checks every `coordinator.*` transition and
+//! [`Timelines::read`] every `promotion.*` one. The ones they refuse are listed
+//! in [`Snapshot::rejected`] and skipped here. Job times are the coordinator's
+//! own clock readings stored in the events. Failure reasons, cancellers,
+//! integration records and artifacts are never copied or read.
 
 use continuum_coordinator::{
     Clock as CoordinatorClock, Coordinator, Event, JobId, JobSpec, KIND_PREFIX, Millis, Name,
     Phase, SCHEMA,
 };
 use continuum_journal::{Journal, RecordedEvent, ReplayError};
+use continuum_promotion::{Phase as PromotionPhase, Step, Timeline, Timelines};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
@@ -21,16 +23,13 @@ use crate::model::{
 };
 
 const JOB_STREAM: &str = "coordinator/job/";
-const PROMOTION_ATTEMPT: &str = "promotion.attempt";
+const ATTEMPT: &str = "promotion.attempt";
 const MERGE_LANDED: &str = "merge.landed";
 
 /// What the live projection covers, and what it cannot.
 pub const COVERAGE: [(&str, Coverage); 8] = [
     ("coordinator jobs and attempts", Coverage::Observed),
-    (
-        "promotions",
-        Coverage::CountedOnly("promotion.attempt counted per stream; its codec is private"),
-    ),
+    ("promotion operations", Coverage::Observed),
     (
         "merge landings",
         Coverage::CountedOnly("merge.landed counted per stream"),
@@ -69,14 +68,16 @@ impl CoordinatorClock for NoClock {
 /// Observe the journal as it stands. Reads only.
 pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryError> {
     let coordinator = Coordinator::load(journal, Box::new(NoClock))?;
-    let rejected: BTreeSet<u64> = coordinator.rejected().iter().copied().collect();
+    let promotions = Timelines::read(journal)?;
+    let refused = coordinator.rejected().iter().chain(&promotions.rejected);
+    let rejected: BTreeSet<u64> = refused.copied().collect();
     let mut flow = Flow::default();
-    let mut counted: BTreeMap<(String, &'static str), Vec<EventRef>> = BTreeMap::new();
+    let mut landings: BTreeMap<String, Vec<EventRef>> = BTreeMap::new();
     let cursor = journal
         .replay(continuum_journal::Cursor::START, |e| {
             if !rejected.contains(&e.seq) {
                 flow.apply(e);
-                count(&mut counted, e);
+                count_landing(&mut landings, e);
             }
             Ok::<(), Infallible>(())
         })
@@ -97,13 +98,12 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
         let phase = coordinator.job(id).map(|j| &j.phase);
         job_observations(&mut snapshot, *id, job, phase);
     }
-    for ((stream, kind), events) in counted {
-        let metric = match kind {
-            PROMOTION_ATTEMPT => LiveMetric::PromotionAttempts,
-            _ => LiveMetric::MergeLandings,
-        };
+    for promotion in &promotions.operations {
+        promotion_observations(&mut snapshot, promotion);
+    }
+    for (stream, events) in landings {
         snapshot.push(Observation {
-            metric: Metric::Live(metric),
+            metric: Metric::Live(LiveMetric::MergeLandings),
             subject: Subject::Stream(stream.clone()),
             value: Value::Measured(events.len() as i64),
             revision: None,
@@ -114,20 +114,74 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
     Ok(snapshot)
 }
 
-fn count(counted: &mut BTreeMap<(String, &'static str), Vec<EventRef>>, e: &RecordedEvent) {
-    let kind = match e.kind.as_str() {
-        PROMOTION_ATTEMPT => PROMOTION_ATTEMPT,
-        MERGE_LANDED => MERGE_LANDED,
-        _ => return,
-    };
-    counted
-        .entry((e.stream.as_str().to_owned(), kind))
+fn count_landing(landings: &mut BTreeMap<String, Vec<EventRef>>, e: &RecordedEvent) {
+    if e.kind.as_str() != MERGE_LANDED {
+        return;
+    }
+    landings
+        .entry(e.stream.as_str().to_owned())
         .or_default()
         .push(EventRef {
             seq: e.seq,
-            kind,
+            kind: MERGE_LANDED,
             schema: e.schema,
         });
+}
+
+/// Outcome, attempts and duration of one promotion operation. Reasons, the
+/// canceller and the observed foreign revision stay in the journal.
+fn promotion_observations(s: &mut Snapshot, promotion: &Timeline) {
+    let op = &promotion.operation;
+    let stream = format!("promotion/{}", op.id.hex());
+    let mut push = |metric: LiveMetric, value: Value, steps: &[Step], clock: Option<Clock>| {
+        s.push(Observation {
+            metric: Metric::Live(metric),
+            subject: Subject::Stream(stream.clone()),
+            value,
+            revision: Some(hex(op.intent.target.candidate.as_bytes())),
+            source: Source::Journal {
+                stream: stream.clone(),
+                events: steps
+                    .iter()
+                    .map(|step| EventRef {
+                        seq: step.seq,
+                        kind: step.kind,
+                        schema: step.schema,
+                    })
+                    .collect(),
+            },
+            clock,
+        });
+    };
+    let (intent, latest) = (promotion.intent, promotion.latest());
+    let class = Value::Class(promotion_class(&op.phase));
+    push(LiveMetric::PromotionOutcome, class, &[latest], None);
+
+    // The intent is cited too: it is what shows that zero attempts means none.
+    let sent = promotion.later.iter().filter(|step| step.kind == ATTEMPT);
+    let steps: Vec<Step> = std::iter::once(&intent).chain(sent).copied().collect();
+    let attempts = Value::Measured(i64::from(op.attempts));
+    push(LiveMetric::PromotionAttempts, attempts, &steps, None);
+
+    let (elapsed, steps) = if op.phase.is_final() {
+        (Value::Missing(Missing::Untimed), vec![intent, latest])
+    } else {
+        (Value::Missing(Missing::Open), vec![intent])
+    };
+    push(LiveMetric::IntentToOutcome, elapsed, &steps, None);
+}
+
+fn promotion_class(p: &PromotionPhase) -> &'static str {
+    match p {
+        PromotionPhase::Prepared => "prepared",
+        PromotionPhase::Attempted { .. } => "attempted",
+        PromotionPhase::OutcomeUnknown { .. } => "outcome_unknown",
+        PromotionPhase::RetryEligible { .. } => "retry_eligible",
+        PromotionPhase::Confirmed => "confirmed",
+        PromotionPhase::Diverged { .. } => "diverged",
+        PromotionPhase::Failed { .. } => "failed",
+        PromotionPhase::Canceled => "cancelled",
+    }
 }
 
 /// A timed point: the event that marks it and its coordinator time.

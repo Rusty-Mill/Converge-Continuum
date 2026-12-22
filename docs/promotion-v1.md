@@ -17,6 +17,10 @@ public `continuum_git::read_commit`.
 
 - `Promotions`: projection of the journal's `promotion.*` events plus the
   commands `prepare`, `promote`, `reconcile` and `cancel`.
+- `Timelines`: a read-only view for reporting (#1926): every operation with the
+  accepted events behind it (sequence, kind, schema), and the refused ones. It
+  replays by the same rules as `Promotions`; the encoding stays private and
+  the view cannot write.
 - `Remote`: the port to the authoritative remote (`read`, `compare_and_swap`).
 - `GitRemote`: the adapter over the `git` executable.
 

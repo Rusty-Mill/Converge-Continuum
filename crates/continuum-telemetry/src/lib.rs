@@ -17,6 +17,7 @@ pub mod report;
 
 use continuum_coordinator::CoordinatorError;
 use continuum_journal::JournalError;
+use continuum_promotion::PromotionError;
 use std::{fmt, io, path::PathBuf};
 
 /// Telemetry failure. Nothing is ever written, so no failure leaves partial state.
@@ -25,6 +26,8 @@ pub enum TelemetryError {
     Journal(JournalError),
     /// The coordinator could not re-check the journal's events.
     Coordinator(CoordinatorError),
+    /// The recorded promotions could not be read.
+    Promotion(PromotionError),
     History(continuum_history::dataset::Error),
     Io {
         path: PathBuf,
@@ -44,6 +47,12 @@ impl From<CoordinatorError> for TelemetryError {
     }
 }
 
+impl From<PromotionError> for TelemetryError {
+    fn from(e: PromotionError) -> Self {
+        Self::Promotion(e)
+    }
+}
+
 impl From<continuum_history::dataset::Error> for TelemetryError {
     fn from(e: continuum_history::dataset::Error) -> Self {
         Self::History(e)
@@ -55,6 +64,7 @@ impl fmt::Display for TelemetryError {
         match self {
             Self::Journal(e) => write!(f, "telemetry: {e}"),
             Self::Coordinator(e) => write!(f, "telemetry: {e}"),
+            Self::Promotion(e) => write!(f, "telemetry: {e}"),
             Self::History(e) => write!(f, "telemetry: {e}"),
             Self::Io { path, source } => write!(f, "telemetry: {}: {source}", path.display()),
         }
@@ -66,6 +76,7 @@ impl std::error::Error for TelemetryError {
         match self {
             Self::Journal(e) => Some(e),
             Self::Coordinator(e) => Some(e),
+            Self::Promotion(e) => Some(e),
             Self::History(e) => Some(e),
             Self::Io { source, .. } => Some(source),
         }

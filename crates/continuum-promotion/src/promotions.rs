@@ -285,7 +285,9 @@ impl Promotions {
         let mut rejected = self.rejected.clone();
         let cursor = journal
             .replay(self.cursor, |recorded| {
-                apply(&mut operations, &mut rejected, recorded);
+                if let Applied::Rejected = apply(&mut operations, recorded) {
+                    rejected.push(recorded.seq);
+                }
                 Ok::<(), std::convert::Infallible>(())
             })
             .map_err(|e| match e {
@@ -400,16 +402,23 @@ fn next(current: Option<(&Phase, u32)>, event: &Event) -> Result<(Phase, u32), &
     Ok((phase, attempts))
 }
 
-/// Apply one recorded event. A malformed or illegal `promotion.*` event, or one
-/// on the wrong stream, confers nothing and is listed as rejected; other kinds
-/// are skipped, so the journal is shared.
-fn apply(
+/// What replaying one recorded event did.
+pub(crate) enum Applied {
+    /// Not a `promotion.*` event: skipped, so the journal is shared.
+    Other,
+    /// Malformed, an illegal transition, or on the wrong stream: confers nothing.
+    Rejected,
+    /// A legal transition of this operation, of this event kind.
+    Accepted(OperationId, &'static str),
+}
+
+/// Apply one recorded event to `operations` if it is a legal transition.
+pub(crate) fn apply(
     operations: &mut BTreeMap<OperationId, Operation>,
-    rejected: &mut Vec<u64>,
     recorded: &RecordedEvent,
-) {
+) -> Applied {
     let Some(decoded) = Event::decode(recorded.kind.as_str(), &recorded.payload) else {
-        return;
+        return Applied::Other;
     };
     let accepted = decoded
         .ok()
@@ -432,9 +441,9 @@ fn apply(
             Some((id, event, phase, attempts))
         });
     let Some((id, event, phase, attempts)) = accepted else {
-        rejected.push(recorded.seq);
-        return;
+        return Applied::Rejected;
     };
+    let kind = event.kind();
     match event {
         Event::Intent(intent) => {
             operations.insert(
@@ -454,6 +463,7 @@ fn apply(
             }
         }
     }
+    Applied::Accepted(id, kind)
 }
 
 fn parse_hex(text: &str) -> Option<[u8; 32]> {
