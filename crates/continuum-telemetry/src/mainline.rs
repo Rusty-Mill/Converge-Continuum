@@ -92,10 +92,13 @@ impl View<'_> {
         };
         s.push(self.observation(M::CiBreak, breakage(&o.breakage), breaking));
 
-        let cited = match &o.breakage {
-            Breakage::New(Ok(r)) => vec![self.i, r.landing],
-            _ => vec![self.i],
+        // "First to pass" and "by revert" rest on every landing in between too.
+        let last = match &o.breakage {
+            Breakage::New(Ok(r)) => r.landing,
+            Breakage::New(Err(_)) => self.all.len() - 1,
+            _ => self.i,
         };
+        let cited: Vec<usize> = (self.i..=last).collect();
         let recovery = |v: fn(&Recovery) -> Value| match &o.breakage {
             Breakage::New(Ok(r)) => v(r),
             Breakage::New(Err(g)) | Breakage::Missing(g) => missing(*g),

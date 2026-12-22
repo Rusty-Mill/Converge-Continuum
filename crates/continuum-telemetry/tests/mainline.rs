@@ -181,6 +181,28 @@ fn causes_are_hypotheses_over_the_observed_evidence() {
 }
 
 #[test]
+fn a_recovery_cites_every_landing_up_to_the_green_one() {
+    // 3 reverts 2 but stays red; 4 passes.
+    let conclusions = ["success", "failure", "failure", "success", "success"];
+    let s = built(&conclusions, &[(3, 2)], 30 * DAY);
+    let sha = |i: usize| format!("{i:040x}");
+    for metric in [M::Recovery, M::TimeToGreen] {
+        let want = Source::Mainline {
+            landings: vec![sha(2), sha(3), sha(4)],
+            runs: vec![2, 3, 4],
+        };
+        assert_eq!(of(&s, metric, &sha(2)).source, want);
+    }
+    assert_eq!(of(&s, M::Recovery, &sha(2)).value, Value::Class("revert"));
+    // Still red rests on every later landing not having passed.
+    let s = built(&conclusions[..3], &[], 30 * DAY);
+    let Source::Mainline { landings, .. } = &of(&s, M::Recovery, &sha(2)).source else {
+        panic!("mainline source");
+    };
+    assert_eq!(landings, &[sha(2), sha(3)]);
+}
+
+#[test]
 fn a_green_mainline_reports_no_regression_finding() {
     let s = built(&["success"; 6], &[], 30 * DAY);
     assert_eq!(findings::findings(&s), Vec::new());

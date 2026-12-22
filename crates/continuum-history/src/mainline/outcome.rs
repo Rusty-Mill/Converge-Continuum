@@ -186,10 +186,16 @@ fn reverts(landings: &[Landing]) -> (Vec<Vec<RevertedBy>>, Vec<usize>) {
         for r in &l.reverts {
             match resolve(&r.target, &landings[..=j]) {
                 Some(i) if i == j => {}
-                Some(i) => reverted[i].push(RevertedBy {
-                    landing: j,
-                    commit: r.by.clone(),
-                }),
+                Some(i) => {
+                    let by = RevertedBy {
+                        landing: j,
+                        commit: r.by.clone(),
+                    };
+                    // One commit can name the same landing by SHA and by PR.
+                    if !reverted[i].contains(&by) {
+                        reverted[i].push(by);
+                    }
+                }
                 None => unlinked[j] += 1,
             }
         }

@@ -253,6 +253,19 @@ fn a_revert_names_the_landing_that_brought_the_commit_in() {
 }
 
 #[test]
+fn a_commit_naming_one_landing_by_sha_and_by_pr_reverts_it_once() {
+    let mut f = Fake::new();
+    f.land(1, "Add a (#41)");
+    let both = format!("Undo\n\nThis reverts commit {}.\n\nReverts #41", sha(1));
+    f.land(2, &both);
+    let want = RevertedBy {
+        landing: 1,
+        commit: sha(2),
+    };
+    assert_eq!(f.outcomes()[0].reverted, Ok(vec![want]));
+}
+
+#[test]
 fn a_revert_inside_one_landing_is_no_regression_and_an_unknown_target_is_counted() {
     let mut f = Fake::new();
     f.land(1, "base");

@@ -51,7 +51,9 @@ to the tip, and a run on no landing.
 ## Signals
 
 One observation of each metric per landing. All carry the integrated revision
-and cite the landing records by SHA and the run records by id.
+and cite the landing records by SHA and the run records by id. `recovery` and
+`time_to_green` cite every landing from the failure to the one that passed, or to
+the last one while it is still red.
 
 | Metric | Value |
 |---|---|
@@ -59,7 +61,7 @@ and cite the landing records by SHA and the run records by id.
 | `mainline.ci_break` | `new_failure` when it failed and its predecessor passed, `already_red` when both failed; n/a when it passed. Cites both landings |
 | `mainline.recovery` | For a new failure, how the first later landing that passed came about: `revert` when a landing up to it reverted this one, otherwise `fix_forward` |
 | `mainline.time_to_green` | For a new failure, that landing's time minus this one's |
-| `mainline.reverts` | Reverts of this landing, or of a commit it brought in, by later landings |
+| `mainline.reverts` | Reverts of this landing, or of a commit it brought in, by later landings. A commit that names one landing twice, by SHA and by PR, counts once |
 | `mainline.unlinked_reverts` | Reverts this landing carries whose target is not in the dataset, or is ambiguous |
 
 A revert of a commit in the same landing is not a regression: that commit never
