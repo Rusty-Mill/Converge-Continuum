@@ -75,7 +75,7 @@ merge is the only way the branch moves, and the provider decides it.
 ## Flow
 
 1. `Merges::prepare` reads the provider (`observe`), runs the gate, then
-   `Promotions::prepare` (validation gate, candidate commit check,
+   `Promotions::prepare` (validation gate, group and candidate check,
    `Authority::authorize`), then writes the link. A hold, a failed read or a
    denial records nothing here; the authority audits its own decision.
 2. `Merges::promote` reads again and re-runs the gate, then
