@@ -1,5 +1,6 @@
 //! Runs the protocol over the frozen baseline and renders the report.
 
+use crate::contention::Contention;
 use crate::protocol::{
     self, Arm, COMPRESSIONS, Cuts, DESIGN_SEEDS, HOLDOUT_SEEDS, Measures, Trip, Verdict, thresholds,
 };
@@ -16,9 +17,8 @@ use std::fmt::{self, Write as _};
 
 /// Version of the protocol, the simulator and the report layout.
 pub const SCHEMA: &str = "continuum-experiment/v1";
-/// How every simulated metric is estimated.
-pub const METHOD: &str =
-    "continuum-experiment discrete-event run of continuum-scheduler, no contention model";
+/// How every simulated metric is estimated, before its contention setting.
+pub const METHOD: &str = "continuum-experiment discrete-event run of continuum-scheduler";
 
 /// Which jobs a condition runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,6 +103,8 @@ pub struct Evaluation {
 
 /// Everything the protocol produced.
 pub struct Experiment {
+    /// How simulated runs slow each other.
+    pub contention: Contention,
     pub cuts: Cuts,
     pub historical: Historical,
     /// Holdout workload digests by seed.
@@ -112,7 +114,8 @@ pub struct Experiment {
     pub evaluations: BTreeMap<(Condition, Arm), Evaluation>,
 }
 
-fn conditions() -> Vec<Condition> {
+/// Every condition of the protocol, in report order.
+pub(crate) fn conditions() -> Vec<Condition> {
     Shape::ALL
         .iter()
         .flat_map(|&shape| {
@@ -123,8 +126,15 @@ fn conditions() -> Vec<Condition> {
         .collect()
 }
 
-fn simulate(cond: Condition, arm: Arm, jobs: &[Job], cuts: &Cuts) -> Result<Outcome, Error> {
-    sim::simulate(&protocol::policy(), &arm.jobs(jobs, cuts), arm.mode()).map_err(|source| {
+fn simulate(
+    cond: Condition,
+    arm: Arm,
+    jobs: &[Job],
+    cuts: &Cuts,
+    contention: &Contention,
+) -> Result<Outcome, Error> {
+    let jobs = arm.jobs(jobs, cuts);
+    sim::simulate_with(&protocol::policy(), &jobs, arm.mode(), contention).map_err(|source| {
         Error::Sim {
             condition: cond.to_string(),
             arm: arm.name(),
@@ -140,6 +150,7 @@ fn run_seeds(
     empirical: &Empirical,
     seeds: &[u64],
     cuts: &Cuts,
+    contention: &Contention,
     digests: &mut BTreeMap<u64, String>,
 ) -> Result<Runs, Error> {
     let mut runs: Runs = BTreeMap::new();
@@ -167,7 +178,7 @@ fn run_seeds(
         };
         for arm in Arm::ALL {
             for (label, jobs) in &workloads {
-                let outcome = simulate(cond, arm, jobs, cuts)?;
+                let outcome = simulate(cond, arm, jobs, cuts, contention)?;
                 let measures = Measures::of(&outcome);
                 runs.entry((cond, arm)).or_default().push(Run {
                     workload: label.clone(),
@@ -211,19 +222,40 @@ fn evaluate(runs: &Runs) -> BTreeMap<(Condition, Arm), Evaluation> {
     out
 }
 
-/// Runs every arm in every condition on the design and holdout workloads.
+/// Runs every arm in every condition on the design and holdout workloads, as
+/// #922 did: simulated runs never slow each other.
 pub fn run(frozen: &Frozen) -> Result<Experiment, Error> {
+    run_with(frozen, &Contention::None)
+}
+
+/// [`run`] with simulated runs slowing each other as `contention` says.
+pub fn run_with(frozen: &Frozen, contention: &Contention) -> Result<Experiment, Error> {
     let empirical = Empirical::from_frozen(frozen).map_err(Error::Workload)?;
     let cuts = Cuts {
         cost: workloads::quartiles(workloads::observed_gate_costs(frozen)),
         footprint: workloads::quartiles(workloads::observed_footprints(frozen)),
     };
     let mut scratch = BTreeMap::new();
-    let design = run_seeds(frozen, &empirical, &DESIGN_SEEDS, &cuts, &mut scratch)?;
+    let design = run_seeds(
+        frozen,
+        &empirical,
+        &DESIGN_SEEDS,
+        &cuts,
+        contention,
+        &mut scratch,
+    )?;
     let mut digests = BTreeMap::new();
-    let holdout = run_seeds(frozen, &empirical, &HOLDOUT_SEEDS, &cuts, &mut digests)?;
+    let holdout = run_seeds(
+        frozen,
+        &empirical,
+        &HOLDOUT_SEEDS,
+        &cuts,
+        contention,
+        &mut digests,
+    )?;
     let evaluations = evaluate(&holdout);
     Ok(Experiment {
+        contention: contention.clone(),
         cuts,
         historical: workloads::historical(frozen, 1),
         digests,
@@ -237,17 +269,21 @@ fn to_s(ms: u64) -> i64 {
     i64::try_from((ms + 500) / 1000).unwrap_or(i64::MAX)
 }
 
-fn metric(name: &str, unit: Unit) -> MetricId {
-    MetricId {
-        name: name.into(),
-        unit,
-        provenance: Provenance::Estimated {
-            method: METHOD.into(),
-        },
-    }
-}
-
 impl Experiment {
+    fn method(&self) -> String {
+        format!("{METHOD}, {}", self.contention)
+    }
+
+    fn metric(&self, name: &str, unit: Unit) -> MetricId {
+        MetricId {
+            name: name.into(),
+            unit,
+            provenance: Provenance::Estimated {
+                method: self.method(),
+            },
+        }
+    }
+
     fn holdout_pin(&self, cond: Condition) -> Option<Pin> {
         if cond.shape == Shape::Historical {
             return None;
@@ -291,21 +327,21 @@ impl Experiment {
         let dist = |v: Vec<i64>| Distribution::of(v, 0, missing.clone());
         let mut metrics = BTreeMap::new();
         metrics.insert(
-            metric("sim_latency", Unit::Seconds),
+            self.metric("sim_latency", Unit::Seconds),
             dist(pooled(&|o| o.latency.values().map(|v| to_s(*v)).collect())),
         );
         metrics.insert(
-            metric("sim_wait", Unit::Seconds),
+            self.metric("sim_wait", Unit::Seconds),
             dist(pooled(&|o| o.wait.values().map(|v| to_s(*v)).collect())),
         );
         metrics.insert(
-            metric("sim_runs", Unit::Count),
+            self.metric("sim_runs", Unit::Count),
             dist(pooled(&|o| {
                 o.runs.values().map(|v| i64::from(*v)).collect()
             })),
         );
         metrics.insert(
-            metric("sim_wasted_per_workload", Unit::Seconds),
+            self.metric("sim_wasted_per_workload", Unit::Seconds),
             Distribution::of(
                 runs.iter().map(|r| to_s(r.outcome.wasted_ms)).collect(),
                 0,
@@ -334,7 +370,7 @@ impl Experiment {
             c => format!("observed gaps / {c} (stress)"),
         };
         let environment = [
-            ("simulator", METHOD.to_owned()),
+            ("simulator", self.method()),
             ("arrivals", arrivals),
             (
                 "gate_cost",
