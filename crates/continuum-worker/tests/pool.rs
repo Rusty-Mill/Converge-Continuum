@@ -4,7 +4,9 @@
 mod common;
 
 use common::*;
-use continuum_coordinator::{AttemptEnd, Clock, Coordinator, JobId, Millis, Name, Phase};
+use continuum_coordinator::{
+    AttemptEnd, Clock, Coordinator, CoordinatorError, JobId, Millis, Name, Outcome, Phase, Refusal,
+};
 use continuum_journal::{ArtifactId, Journal};
 use continuum_scheduler::{Class, Deferral, Error as SchedulerError};
 use continuum_validation::{Check, EvidenceStore, Inputs};
@@ -1011,6 +1013,93 @@ fn admission_order_is_the_schedulers_and_reproducible_from_a_seed() {
 }
 
 #[test]
+fn a_verified_job_is_recorded_as_integrated_once_and_others_are_refused() {
+    let bench = Bench::new();
+    let mut journal = bench.journal();
+    let workers = || vec![bench.worker("local/0", Mode::Real)];
+    let config = Config {
+        max_attempts: 1,
+        ..CONFIG
+    };
+    let mut pool = bench.pool(&journal, workers(), config.clone());
+    let promotion = || worker_name("promotion/1");
+    let refusal = |result: Result<Outcome, PoolError>| match result {
+        Err(PoolError::Coordinator(CoordinatorError::Refused(why))) => why,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    let good = pool
+        .submit(&mut journal, distinct(&bench, 0), slot())
+        .expect("good");
+    let bad = pool
+        .submit(
+            &mut journal,
+            bench.group(vec![sh("fails", "exit 3")]),
+            slot(),
+        )
+        .expect("bad");
+    let before = journal.head();
+    assert_eq!(
+        refusal(pool.integrated(&mut journal, good, promotion())),
+        Refusal::NotVerified,
+        "queued"
+    );
+    assert_eq!(
+        refusal(pool.integrated(&mut journal, JobId([7; 32]), promotion())),
+        Refusal::UnknownJob
+    );
+    assert_eq!(journal.head(), before, "refusals write nothing");
+
+    drive(&mut pool, &mut journal, |p| {
+        p.busy() == 0 && verified(p, &good) && phase(p, &bad).is_terminal()
+    });
+    let evidence = evidence_of(&pool, &good);
+    let before = journal.head();
+    assert_eq!(
+        refusal(pool.integrated(&mut journal, bad, promotion())),
+        Refusal::Terminal,
+        "failed"
+    );
+    assert_eq!(journal.head(), before, "refusals write nothing");
+
+    assert_eq!(
+        pool.integrated(&mut journal, good, promotion())
+            .expect("integrated"),
+        Outcome::Committed
+    );
+    let integrated = Phase::Integrated {
+        evidence,
+        record: promotion(),
+    };
+    assert_eq!(phase(&pool, &good), integrated);
+    let after = journal.head();
+    assert_eq!(after.seq, before.seq + 1, "one event");
+
+    let check_repeats = |pool: &mut Pool, journal: &mut Journal| {
+        assert_eq!(
+            pool.integrated(journal, good, promotion()).expect("repeat"),
+            Outcome::Duplicate
+        );
+        match pool.integrated(journal, good, worker_name("promotion/2")) {
+            Err(PoolError::AlreadyIntegrated { by }) => assert_eq!(by, promotion()),
+            other => panic!("expected AlreadyIntegrated, got {other:?}"),
+        }
+        assert_eq!(journal.head(), after, "a repeat writes nothing");
+    };
+    check_repeats(&mut pool, &mut journal);
+
+    let live: Vec<_> = pool.coordinator().jobs().cloned().collect();
+    drop(pool);
+    drop(journal);
+    let mut journal = bench.journal();
+    let mut pool = bench.pool(&journal, workers(), config);
+    let restored: Vec<_> = pool.coordinator().jobs().cloned().collect();
+    assert_eq!(restored, live);
+    assert!(pool.coordinator().rejected().is_empty());
+    check_repeats(&mut pool, &mut journal);
+}
+
+#[test]
 fn a_restarted_pool_restores_ended_prerequisites_instead_of_cancelling_them() {
     let bench = Bench::new();
     let config = Config {
@@ -1028,9 +1117,7 @@ fn a_restarted_pool_restores_ended_prerequisites_instead_of_cancelling_them() {
         drive(&mut pool, &mut journal, |p| {
             p.busy() == 0 && verified(p, &a) && phase(p, &b).is_terminal()
         });
-        let mut coordinator = bench.coordinator(&journal);
-        coordinator
-            .integrated(&mut journal, a, worker_name("promotion/1"))
+        pool.integrated(&mut journal, a, worker_name("promotion/1"))
             .expect("integrated");
         (a, b)
     };
