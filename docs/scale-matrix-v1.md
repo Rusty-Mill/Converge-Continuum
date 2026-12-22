@@ -98,6 +98,13 @@ From Git, the journal and the admission log, not from the driver's own state:
   (plus the external one), and one update was sent per integration;
 - each path on the final head holds the content of the change integrated last
   that wrote it;
+- the result equals the frozen workload (#1907): read from Git alone, the
+  branch is a serial replay of the workload's changes. Leaving out the root
+  and the external commit, the k-th first-parent commit writes exactly the
+  paths of the k-th change to land, each holding exactly the bytes of the
+  revision admitted for it, and nothing else; every change lands once. The
+  admitted revision is the one the promoted validation was submitted with, so
+  a wrong revision is refused even when a later change overwrites it;
 - `stale-ref`: the external commit is an ancestor of the final head;
 - `restart`: it happens only once an attempt is executing (after the second
   integration); every interrupted job's lease expired and the job verified; the
@@ -110,6 +117,10 @@ From Git, the journal and the admission log, not from the driver's own state:
   remote at least once, and it confirmed with no second send;
 - after the run: a replay equals the live jobs, no promotion is left
   unfinished, no event is rejected and the journal verifies.
+
+The example lists every check by name with its outcome for each trial, and
+prints the source commit it was built from (`-dirty` when tracked files
+differ), so a pinned run shows what was checked and by which code.
 
 The tests assert these and the fault's own signal (rebases on overlapping,
 none on disjoint; an aborted attempt for `lost-lease`; a divergence for

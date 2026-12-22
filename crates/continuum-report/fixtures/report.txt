@@ -104,9 +104,29 @@ command cargo run --locked --release -p continuum-slice --example m5_matrix -- 9
   host overhead, not time-compressed: prepare p50 267 ms (222..324), 27 workload s per validation; promote p50 318 ms (306..348), 32 workload s per integration
   each cell is one run of 12 changes, so p95 is the largest value; int/h is integrations per workload hour over the makespan
 
+== 3 experimental, observed: scale, failure and recovery matrix (#923), 500 us per workload s
+file m5-matrix-923-12-2-500-exact-e7608ba.md sha256 eec151e6e8a53f648c4276d0567e4f9fa609bb79403f2479162c1119ea3c3c02
+source exact source e7608ba366d905ef6a4adbda075aa72e5d782529
+command cargo run --locked --release -p continuum-slice --example m5_matrix -- 923 12 2 500
+  shape       fault               int   lat p50/p95       est red/ch  reb util maxwait    ok   int/h ms prep/pro
+  disjoint    none              12/12    7718/17720  584/1284   1.75    0  46%    1872 11/11    0.99   288/361
+  disjoint    restart           12/12   27288/55984  584/1284   3.67    0  91%   24242 13/13    0.68   269/362
+  disjoint    lost-lease        12/12    4487/27517  584/1284   1.42    0  62%    1558 12/12    1.00   282/351
+  disjoint    stale-ref         12/12    7279/13275  584/1284   2.17    0  52%     494 12/12    1.00   253/379
+  disjoint    partition         12/12    3439/13200  584/1284   1.67    0  43%     688 12/12    1.01   285/367
+  disjoint    repeated-delivery 12/12    6335/15008  584/1284   1.83    0  51%     852 11/11    1.00   310/358
+  overlapping none              12/12    4503/22572  584/1284   1.67   20  54%     810 11/11    0.96   398/359
+  overlapping restart           12/12   33996/71781  584/1284   3.75   45  90%   24022 13/13    0.54   424/360
+  overlapping lost-lease        12/12    5627/27679  584/1284   1.42   17  61%    1596 12/12    0.96   399/357
+  overlapping stale-ref         12/12    8775/24332  584/1284   2.25   23  65%    1310 12/12    0.96   378/399
+  overlapping partition         12/12    7863/16430  584/1284   1.92   23  51%    2390 12/12    0.98   351/360
+  overlapping repeated-delivery 12/12    6998/20821  584/1284   1.83   22  61%     986 11/11    0.97   432/364
+  host overhead, not time-compressed: prepare p50 310 ms (253..432), 620 workload s per validation; promote p50 360 ms (351..399), 720 workload s per integration
+  each cell is one run of 12 changes, so p95 is the largest value; int/h is integrations per workload hour over the makespan
+
 == 4 criteria (matrix timings from the 10000 us run)
-  INSUFFICIENT correctness: an exact-source run of the corrected #923 matrix (#59 1c38ce2 predicates) covers every shape and fault and passes every check; no #923 trial fails; no #922 run breaks a scheduler invariant
-          observed: 0/12 shape-fault cells with corrected-predicate evidence; 0 failed trials; 0 invariant violations
+  met          correctness: an exact-source run of the corrected #923 matrix (#59 1c38ce2 and #1907 predicates) covers every shape and fault and passes every check, including that main equals a replay of the frozen workload; no #923 trial fails; no #922 run breaks a scheduler invariant
+          observed: 12/12 shape-fault cells with corrected-predicate evidence; 0 failed trials; 0 invariant violations
   met          overhead: fault-free latency p50 at most 2x the zero-overhead estimate, at 10000 us per workload s
           observed: disjoint 824 vs 584, overlapping 837 vs 584
   met          tail latency: fault-free latency p95 at most the merge queue's p95 (18784 s), at 10000 us per workload s; pairing by name only
@@ -115,9 +135,9 @@ command cargo run --locked --release -p continuum-slice --example m5_matrix -- 9
           observed: disjoint 0.67, overlapping 0.67; merge queue 0.11 extra anchor runs per PR
 
 == 5 recommendation
-  NO-GO stage 1: shadow: read-only on Rusty Mill: import PRs, plan and validate in Converge's own worktrees, record what it would have done beside the merge queue; no ref writes, no board moves
+  GO    stage 1: shadow: read-only on Rusty Mill: import PRs, plan and validate in Converge's own worktrees, record what it would have done beside the merge queue; no ref writes, no board moves
         needs: correctness
-  NO-GO stage 2: promoting pilot: a named PR subset lands through the #916 GitHub native merge path with exact-head evidence
+  GO IF stage 2: promoting pilot: a named PR subset lands through the #916 GitHub native merge path with exact-head evidence
         needs: every criterion; every precondition, confirmed by a person
   NO-GO stage 3: autonomous Level 3 or replacing Git: not proposed; out of scope for M5 and refused by continuum-authority
         needs: a separate decision; no M5 evidence bears on it

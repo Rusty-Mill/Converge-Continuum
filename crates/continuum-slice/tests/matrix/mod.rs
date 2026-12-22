@@ -234,6 +234,7 @@ impl Remote for Link {
 #[derive(Clone)]
 struct Promoting {
     validation: Validation,
+    rev: u32,
     job: JobId,
     op: OperationId,
     permit: continuum_authority::Permit,
@@ -245,6 +246,8 @@ enum Stage {
     Pending,
     Validating {
         validation: Box<Validation>,
+        /// The agent's revision this validation's candidate was built from.
+        rev: u32,
         job: JobId,
         submitted: u64,
     },
@@ -262,6 +265,8 @@ struct Item {
     stage: Stage,
     arrived: Option<Instant>,
     integrated: Option<Instant>,
+    /// The revision admitted with the validation that was promoted.
+    admitted_rev: Option<u32>,
     /// Distinct jobs submitted (each is one validation of distinct inputs).
     jobs: Vec<JobId>,
     rebases: u32,
@@ -270,18 +275,27 @@ struct Item {
 }
 
 impl Item {
-    /// The paths this change writes; a change with no path gets one marker
-    /// file so it has a commit (its own, so overlap is unchanged).
     fn paths(&self) -> Vec<String> {
-        if self.planned.paths.is_empty() {
-            return vec![format!("c{}/.marker", self.planned.index)];
-        }
-        self.planned.paths.clone()
+        written(&self.planned)
     }
 
     fn content(&self) -> String {
-        format!("change {} rev {}\n", self.planned.index, self.rev)
+        content(self.planned.index, self.rev)
     }
+}
+
+/// The bytes change `index` writes to each of its paths at revision `rev`.
+pub fn content(index: u32, rev: u32) -> String {
+    format!("change {index} rev {rev}\n")
+}
+
+/// The paths a workload change writes; a change with no path gets one marker
+/// file so it has a commit (its own, so overlap is unchanged).
+pub fn written(change: &Planned) -> Vec<String> {
+    if change.paths.is_empty() {
+        return vec![format!("c{}/.marker", change.index)];
+    }
+    change.paths.clone()
 }
 
 /// What one trial observed.
@@ -373,6 +387,7 @@ impl<'a> Driver<'a> {
                 stage: Stage::Pending,
                 arrived: None,
                 integrated: None,
+                admitted_rev: None,
                 jobs: Vec::new(),
                 rebases: 0,
                 landed: None,
@@ -760,6 +775,7 @@ fn revalidate(s: &mut Slice, item: &mut Item, trial: Trial, repeat: bool) {
     }
     item.stage = Stage::Validating {
         validation: Box::new(validation),
+        rev: item.rev,
         job,
         submitted,
     };
@@ -795,6 +811,7 @@ fn next_ready(s: &Slice, items: &[Item]) -> Option<usize> {
 fn start_promotion(s: &mut Slice, item: &mut Item) {
     let Stage::Validating {
         validation,
+        rev,
         job,
         submitted,
     } = item.stage.clone()
@@ -815,6 +832,7 @@ fn start_promotion(s: &mut Slice, item: &mut Item) {
     item.landed = Some(landed_times(s, &job, submitted));
     item.stage = Stage::Promoting(Box::new(Promoting {
         validation: *validation,
+        rev,
         job,
         op,
         permit,
@@ -856,7 +874,11 @@ fn settle_promotion(
         return;
     };
     let Promoting {
-        job, op, permit, ..
+        rev,
+        job,
+        op,
+        permit,
+        ..
     } = *p;
     let phase = s.promotions.get(&op).expect("operation").phase.clone();
     let phase = match phase {
@@ -903,6 +925,7 @@ fn settle_promotion(
                 assert_eq!(integrate(s, &job, &op), Outcome::Duplicate, "recorded once");
             }
             item.integrated = Some(Instant::now());
+            item.admitted_rev = Some(rev);
             item.stage = Stage::Integrated;
         }
         Phase::Diverged { observed } => {
@@ -1082,6 +1105,16 @@ fn finish(d: Driver, makespan: Duration, started: Instant) -> TrialRun {
         "main holds each path's last integrated content".to_owned(),
         contents_ok,
     ));
+    correctness.push((
+        REPLAY_CHECK.to_owned(),
+        replays_workload(
+            &s.repo,
+            &head_hex,
+            planned,
+            &admitted(&items),
+            external.as_ref().map(continuum_git::hex).as_deref(),
+        ),
+    ));
     if let Some(ext) = &external {
         let ok = support::run(
             &s.repo.dir(),
@@ -1191,6 +1224,99 @@ fn finish(d: Driver, makespan: Duration, started: Instant) -> TrialRun {
     }
 }
 
+/// The check [`replays_workload`] makes, as reported.
+const REPLAY_CHECK: &str = "main replays the frozen workload: one commit per change in landing order, writing exactly its paths and its admitted revision's bytes";
+
+/// Each integrated change and the revision admitted for it, in landing order.
+fn admitted(items: &[Item]) -> Vec<(u32, u32)> {
+    let mut landed: Vec<&Item> = items.iter().filter(|i| i.integrated.is_some()).collect();
+    landed.sort_by_key(|i| i.integrated);
+    landed
+        .iter()
+        .filter_map(|i| Some((i.planned.index, i.admitted_rev?)))
+        .collect()
+}
+
+/// Whether `head`'s first-parent chain, read from Git alone, is a serial
+/// replay of the frozen workload. `admitted` gives each change's index and
+/// admitted revision in landing order and must hold every change once. After
+/// the root and leaving out `external`, commit k must write exactly the k-th
+/// change's paths with exactly the bytes of that revision, and nothing else.
+pub fn replays_workload(
+    repo: &support::Repo,
+    head: &str,
+    workload: &[Planned],
+    admitted: &[(u32, u32)],
+    external: Option<&str>,
+) -> bool {
+    let mut left: BTreeMap<u32, &Planned> = workload.iter().map(|c| (c.index, c)).collect();
+    let mut expected = Vec::new();
+    for (index, rev) in admitted {
+        let Some(change) = left.remove(index) else {
+            return false;
+        };
+        let blob = repo.git(
+            &["hash-object", "--no-filters", "--stdin"],
+            content(*index, *rev).as_bytes(),
+        );
+        let entry = format!("100644 {blob}");
+        let files: BTreeMap<String, String> = written(change)
+            .into_iter()
+            .map(|path| (path, entry.clone()))
+            .collect();
+        expected.push(files);
+    }
+    left.is_empty() && steps(repo, head, external).is_some_and(|steps| steps == expected)
+}
+
+/// What each first-parent commit after the root wrote, `external` left out:
+/// path to mode and blob. `None` when a commit removes a path.
+fn steps(
+    repo: &support::Repo,
+    head: &str,
+    external: Option<&str>,
+) -> Option<Vec<BTreeMap<String, String>>> {
+    let chain = repo.git(&["rev-list", "--first-parent", "--reverse", head], b"");
+    let mut commits = chain.lines();
+    let mut before = tree(repo, commits.next()?);
+    let mut steps = Vec::new();
+    for commit in commits {
+        let after = tree(repo, commit);
+        if external != Some(commit) {
+            if before.keys().any(|path| !after.contains_key(path)) {
+                return None;
+            }
+            steps.push(
+                after
+                    .iter()
+                    .filter(|(path, entry)| before.get(*path) != Some(*entry))
+                    .map(|(path, entry)| (path.clone(), entry.clone()))
+                    .collect(),
+            );
+        }
+        before = after;
+    }
+    Some(steps)
+}
+
+/// Every path in a commit's tree with its mode and blob id.
+fn tree(repo: &support::Repo, commit: &str) -> BTreeMap<String, String> {
+    repo.git(
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--format=%(objectmode) %(objectname)%x09%(path)",
+            commit,
+        ],
+        b"",
+    )
+    .split('\0')
+    .filter_map(|e| e.split_once('\t'))
+    .map(|(entry, path)| (path.to_owned(), entry.to_owned()))
+    .collect()
+}
+
 /// Each path's content from the change integrated last that wrote it.
 fn last_writers(items: &[Item]) -> BTreeMap<String, String> {
     let mut order: Vec<&Item> = items.iter().filter(|i| i.integrated.is_some()).collect();
@@ -1279,6 +1405,26 @@ pub fn command(bench: &Bench, us_per_s: u64) -> String {
         "cargo run --locked --release -p continuum-slice --example m5_matrix -- {} {} {} {us_per_s}",
         s.seed, s.changes, s.shared_paths
     )
+}
+
+/// The commit this source was checked out at, `-dirty` when tracked files
+/// differ from it: what a pinned run was produced by.
+pub fn source_commit() -> String {
+    std::process::Command::new("git")
+        .args([
+            "describe",
+            "--always",
+            "--abbrev=40",
+            "--exclude=*",
+            "--dirty",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or("unknown".into(), |o| {
+            String::from_utf8_lossy(&o.stdout).trim().to_owned()
+        })
 }
 
 /// The host, as far as the run can tell.
