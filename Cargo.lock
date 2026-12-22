@@ -64,6 +64,7 @@ name = "continuum-application"
 version = "0.1.0"
 dependencies = [
  "continuum-closure",
+ "continuum-journal",
  "continuum-kernel",
  "continuum-ports",
  "continuum-store",
@@ -203,6 +204,7 @@ dependencies = [
  "continuum-api",
  "continuum-closure",
  "continuum-git",
+ "continuum-journal",
  "continuum-kernel",
  "continuum-ports",
  "continuum-store",
@@ -411,9 +413,16 @@ dependencies = [
 name = "continuum-telemetry"
 version = "0.1.0"
 dependencies = [
+ "continuum-application",
+ "continuum-closure",
  "continuum-coordinator",
+ "continuum-group",
  "continuum-history",
  "continuum-journal",
+ "continuum-kernel",
+ "continuum-ports",
+ "continuum-store",
+ "continuum-transaction",
  "serde_json",
  "sha2",
 ]

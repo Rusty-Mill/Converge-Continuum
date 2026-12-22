@@ -17,7 +17,7 @@ pub mod support;
 
 use continuum_affected::{Fallback, Selection, Template};
 use continuum_api::{ChangeApi, LocalCommandLog};
-use continuum_application::{Attempt, Report as Applied, Strategy};
+use continuum_application::{Application, Applications, Attempt, Report as Applied, Strategy};
 use continuum_authority::{
     Authority, Branch, Clock as AuthorityClock, Grant, GrantId, Level, Millis as AuthorityMillis,
     Permit, Policy, Target,
@@ -29,7 +29,7 @@ use continuum_closure::Closure;
 use continuum_coordinator::{Coordinator, JobId, Name, Phase as JobPhase, SystemClock};
 use continuum_deps::CargoMetadata;
 use continuum_git::GitCli;
-use continuum_group::{Group, Provenance};
+use continuum_group::{Group, Groups, Provenance};
 use continuum_journal::Journal;
 use continuum_kernel::{GitObjectId, PublishedChange};
 use continuum_planner::{Plan, Proposal};
@@ -281,6 +281,8 @@ pub struct Validation {
     pub group: Group,
     pub provenance: Provenance,
     pub closure: Closure,
+    /// The attempt that applied the closure onto the base.
+    pub application: Application,
     /// The candidate commit: the group's tree on the base.
     pub candidate: GitObjectId,
     /// The affected-scope plan the checks came from; `None` when the caller
@@ -297,7 +299,7 @@ pub struct Materialized {
     pub closure: Closure,
     pub candidate: GitObjectId,
     tree: continuum_worktree::Candidate,
-    application: continuum_application::Application,
+    application: Application,
     modifications: Vec<continuum_kernel::Modification>,
 }
 
@@ -683,6 +685,7 @@ impl Slice {
             group: m.group,
             provenance: m.provenance,
             closure: m.closure,
+            application: m.application,
             candidate: m.candidate,
             affected,
             inputs,
@@ -760,12 +763,19 @@ impl Slice {
     }
 
     /// Submit `validation`, admitted only once every job in `needs` verified.
+    /// Its group and application are recorded first, by the one journal writer.
     pub fn submit_after(
         &mut self,
         validation: &Validation,
         workstream: &str,
         needs: &[JobId],
     ) -> JobId {
+        Groups::load(&self.journal)
+            .and_then(|mut groups| groups.record(&mut self.journal, &validation.group))
+            .expect("record group");
+        Applications::load(&self.journal)
+            .and_then(|mut all| all.record(&mut self.journal, &validation.application))
+            .expect("record application");
         let mut admission = Admission::slot(Workstream::new(workstream).expect("workstream"));
         admission.needs = needs.iter().copied().collect();
         self.pool

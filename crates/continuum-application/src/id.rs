@@ -41,6 +41,11 @@ impl ApplicationId {
         Self(hash.finalize().into())
     }
 
+    /// The attempt a recorded retry names; checked against the record it names.
+    pub(crate) fn from_digest(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
     /// The raw SHA-256 digest.
     pub fn digest(&self) -> &[u8; 32] {
         &self.0

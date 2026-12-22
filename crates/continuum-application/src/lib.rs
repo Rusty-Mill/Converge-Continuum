@@ -7,12 +7,16 @@
 //! [`Application`] with its [`Outcome`]. A stale base is rejected, not applied.
 //! [`Application::retry`] starts a new attempt, a new identity, over the same
 //! source changes. Promotion authorization and the promotion operation are not
-//! part of an application (see `docs/application-v1.md`). Pure: no I/O.
+//! part of an application (see `docs/application-v1.md`). The records are pure;
+//! only [`Applications`] does I/O, keeping them in the shared journal.
 #![forbid(unsafe_code)]
 
+mod codec;
 mod id;
+mod store;
 
 pub use id::ApplicationId;
+pub use store::{Applications, EVENT_KIND, EVENT_SCHEMA, Recorded, StoreError};
 
 use continuum_closure::{Closure, ClosureId};
 use continuum_kernel::{ChangeId, GitObjectId, GitPath};
@@ -284,15 +288,23 @@ impl Application {
         closure: &Closure,
         actor: Principal,
     ) -> Result<Attempt, Error> {
-        if matches!(self.outcome, Outcome::Applied { .. }) {
-            return Err(Error::AlreadyApplied);
-        }
+        let mut inputs = Inputs::new(closure, self.inputs.strategy.clone(), actor);
+        self.allows_retry(&inputs)?;
         if self.inputs.attempt >= policy.max_attempts {
             return Err(Error::AttemptsExhausted {
                 max: policy.max_attempts,
             });
         }
-        let mut inputs = Inputs::new(closure, self.inputs.strategy.clone(), actor);
+        inputs.attempt = self.inputs.attempt + 1;
+        inputs.retry_of = Some(self.id.clone());
+        Ok(Attempt::with(inputs))
+    }
+
+    /// Whether `inputs` may retry this attempt, whatever the policy.
+    fn allows_retry(&self, inputs: &Inputs) -> Result<(), Error> {
+        if matches!(self.outcome, Outcome::Applied { .. }) {
+            return Err(Error::AlreadyApplied);
+        }
         if inputs.repository != self.inputs.repository || inputs.members != self.inputs.members {
             return Err(Error::MembersChanged);
         }
@@ -303,8 +315,14 @@ impl Application {
         if needs_new_base && inputs.expected_base == self.inputs.expected_base {
             return Err(Error::SameBase);
         }
-        inputs.attempt = self.inputs.attempt + 1;
-        inputs.retry_of = Some(self.id.clone());
-        Ok(Attempt::with(inputs))
+        Ok(())
+    }
+
+    /// Whether this record is one [`Application::retry`] of `previous` could have led to.
+    fn retries(&self, previous: &Application) -> bool {
+        self.inputs.retry_of.as_ref() == Some(&previous.id)
+            && previous.inputs.attempt.checked_add(1) == Some(self.inputs.attempt)
+            && self.inputs.strategy == previous.inputs.strategy
+            && previous.allows_retry(&self.inputs).is_ok()
     }
 }

@@ -7,10 +7,11 @@ outcome. It amends no approved decision.
 
 ## Scope
 
-`continuum-application` is a pure domain crate with no I/O. It models attempts
-and their records; it does not apply anything. The applier is
+`continuum-application` models attempts and their records; it does not apply
+anything. The records are pure; only `Applications` does I/O, keeping them in
+the shared journal (#1927). The applier is
 `continuum-worktree` (#908), whose `Candidate` maps onto a `Report`. Out of
-scope: persistence in the journal (#985), promotion authorization and the
+scope: promotion authorization and the
 promotion operation (#910), and validation (M4).
 
 ## Lifecycle
@@ -57,6 +58,39 @@ An `Application` has no mutators: a finalized record never changes.
   source change IDs, and therefore their bytes, never change across retries,
 - a stale or conflicted attempt is retried onto the same base (`SameBase`).
   A failed attempt may retry in place.
+
+## Journal
+
+`Applications` keeps finalized applications in the shared journal, one
+`application.recorded` event (payload schema 1) per identity, on the stream
+`application/<id hex>`. It borrows the journal for each call, like
+`EvidenceStore` and `Authority`, so **the host that owns the journal writer
+records an application once its attempt finishes**, whatever the outcome.
+Nothing in this crate opens a journal.
+
+`record` returns the event's sequence number, and:
+- recording the same application again, also after a restart, writes nothing;
+- another outcome for a recorded attempt is refused (`OutcomeConflict`): an
+  attempt ends once;
+- a retry is refused until the attempt it retries is recorded
+  (`UnrecordedRetry`), so a lineage in the journal has no gaps;
+- a record over the journal's 16 MiB body limit is refused whole.
+
+The payload holds every input and the outcome, including the actor and the
+failure reason. It has one encoding, given in `src/codec.rs`. On replay
+the identity is computed again from the inputs. `load` accepts an event only if
+it decodes, sits on the stream of that identity, is the first for it, and, for a
+retry, follows a recorded attempt under the rules above (except
+`max_attempts`, which is the caller's policy and is not recorded). Every other
+event is listed in `rejected()` and does not stop the real one being recorded.
+
+Limits: the closure is recorded by its ID, not its bytes. The identity covers the
+inputs, not the outcome, so replay cannot tell a false outcome written by
+someone with write access to the journal from a true one. Events carry no time.
+
+`application.recorded` is a new kind on new streams; no existing event format
+changed. A build without it skips the events and can append to the same journal
+(checked with the build at 7f88e11).
 
 ## Not an application
 

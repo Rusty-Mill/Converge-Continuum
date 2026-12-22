@@ -1,15 +1,18 @@
 //! Observations of the live system, projected read-only from the journal.
 //!
-//! Only `coordinator.*` events the coordinator itself accepts on replay are
-//! observed: [`Coordinator::load`] re-checks every transition, and the ones it
-//! refuses are listed in [`Snapshot::rejected`] and skipped here. Times are the
-//! coordinator's own clock readings stored in the events. Failure reasons,
-//! cancellers, integration records and artifacts are never copied or read.
+//! Only `coordinator.*`, `application.*` and `group.*` events their owning crate
+//! accepts on replay are observed: [`Coordinator::load`], [`Applications::load`]
+//! and [`Groups::load`] re-check every event, and the ones they refuse are listed
+//! in [`Snapshot::rejected`] and skipped here. Times are the coordinator's own
+//! clock readings stored in the events. Failure reasons, actors, cancellers,
+//! integration records and artifacts are never copied or read.
 
+use continuum_application::{Applications, Outcome, Recorded as RecordedApplication};
 use continuum_coordinator::{
     Clock as CoordinatorClock, Coordinator, Event, JobId, JobSpec, KIND_PREFIX, Millis, Name,
     Phase, SCHEMA,
 };
+use continuum_group::{Groups, Recorded as RecordedGroup};
 use continuum_journal::{Journal, RecordedEvent, ReplayError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -35,14 +38,8 @@ pub const COVERAGE: [(&str, Coverage); 8] = [
         "merge landings",
         Coverage::CountedOnly("merge.landed counted per stream"),
     ),
-    (
-        "applications",
-        Coverage::NotRecorded("application attempts are pure and not journaled"),
-    ),
-    (
-        "integration groups",
-        Coverage::NotRecorded("groups are content-addressed and not journaled"),
-    ),
+    ("application attempts", Coverage::Observed),
+    ("integration groups", Coverage::Observed),
     (
         "resource use",
         Coverage::NotRecorded("no CPU, memory or runner data in any event"),
@@ -69,7 +66,14 @@ impl CoordinatorClock for NoClock {
 /// Observe the journal as it stands. Reads only.
 pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryError> {
     let coordinator = Coordinator::load(journal, Box::new(NoClock))?;
-    let rejected: BTreeSet<u64> = coordinator.rejected().iter().copied().collect();
+    let applications = Applications::load(journal)?;
+    let groups = Groups::load(journal)?;
+    let refused = [
+        coordinator.rejected(),
+        applications.rejected(),
+        groups.rejected(),
+    ];
+    let rejected: BTreeSet<u64> = refused.into_iter().flatten().copied().collect();
     let mut flow = Flow::default();
     let mut counted: BTreeMap<(String, &'static str), Vec<EventRef>> = BTreeMap::new();
     let cursor = journal
@@ -111,7 +115,99 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
             clock: None,
         });
     }
+    for recorded in applications.iter() {
+        application_observations(&mut snapshot, &applications, recorded);
+    }
+    for recorded in groups.iter() {
+        group_observations(&mut snapshot, recorded);
+    }
     Ok(snapshot)
+}
+
+/// One attempt's outcome and whether it retried another. The failure reason,
+/// the actor and the conflicting paths stay in the journal.
+fn application_observations(
+    s: &mut Snapshot,
+    applications: &Applications,
+    recorded: &RecordedApplication,
+) {
+    let application = &recorded.application;
+    let class = match application.outcome() {
+        Outcome::Applied { .. } => "applied",
+        Outcome::Conflicted(_) => "conflicted",
+        Outcome::Failed(_) => "failed",
+        Outcome::StaleBase { .. } => "stale_base",
+    };
+    let retried = application.retry_of().and_then(|id| applications.get(id));
+    let own = application_event(recorded.seq);
+    let cited = retried.map(|r| application_event(r.seq)).into_iter();
+    for (metric, value, events) in [
+        (
+            LiveMetric::ApplicationOutcome,
+            Value::Class(class),
+            vec![own.clone()],
+        ),
+        (
+            LiveMetric::ApplicationRetry,
+            Value::Measured(i64::from(retried.is_some())),
+            cited.chain([own]).collect(),
+        ),
+    ] {
+        s.push(untimed(
+            metric,
+            format!("application/{}", hex(application.id().digest())),
+            value,
+            application.closure().to_string(),
+            events,
+        ));
+    }
+}
+
+fn application_event(seq: u64) -> EventRef {
+    EventRef {
+        seq,
+        kind: continuum_application::EVENT_KIND,
+        schema: continuum_application::EVENT_SCHEMA,
+    }
+}
+
+fn group_observations(s: &mut Snapshot, recorded: &RecordedGroup) {
+    let group = &recorded.group;
+    let event = EventRef {
+        seq: recorded.seq,
+        kind: continuum_group::EVENT_KIND,
+        schema: continuum_group::EVENT_SCHEMA,
+    };
+    for (metric, n) in [
+        (LiveMetric::GroupTransactions, group.pins().len()),
+        (LiveMetric::GroupChanges, group.changes().count()),
+    ] {
+        s.push(untimed(
+            metric,
+            format!("group/{}", hex(&group.id().0)),
+            Value::Measured(n as i64),
+            group.id().to_string(),
+            vec![event.clone()],
+        ));
+    }
+}
+
+/// An observation of one stream that no clock timed.
+fn untimed(
+    metric: LiveMetric,
+    stream: String,
+    value: Value,
+    revision: String,
+    events: Vec<EventRef>,
+) -> Observation {
+    Observation {
+        metric: Metric::Live(metric),
+        subject: Subject::Stream(stream.clone()),
+        value,
+        revision: Some(revision),
+        source: Source::Journal { stream, events },
+        clock: None,
+    }
 }
 
 fn count(counted: &mut BTreeMap<(String, &'static str), Vec<EventRef>>, e: &RecordedEvent) {

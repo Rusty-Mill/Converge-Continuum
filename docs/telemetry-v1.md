@@ -43,9 +43,10 @@ fairness, outcome), so different sources can be compared by role.
 
 ### Live metrics
 
-Only `coordinator.*` events that the coordinator itself accepts on replay are
-observed. `Coordinator::load` re-checks every transition; the refused ones are
-listed in the snapshot's `rejected` and never observed.
+Only `coordinator.*`, `application.*` and `group.*` events that their owning
+crate accepts on replay are observed. `Coordinator::load`, `Applications::load`
+and `Groups::load` re-check every event; the refused ones are listed in the
+snapshot's `rejected` and never observed.
 
 | Metric | Subject | Definition |
 |---|---|---|
@@ -58,14 +59,22 @@ listed in the snapshot's `rejected` and never observed.
 | `integration_lag` | job | success to the `integrated` record |
 | `job_outcome` | job | the coordinator's phase at the basis, citing the event that set it |
 | `promotion_attempts`, `merge_landings` | stream | `promotion.attempt` and `merge.landed` events |
+| `application_outcome` | stream | how the attempt ended: `applied`, `conflicted`, `failed` or `stale_base` |
+| `application_retry` | stream | 1 when the attempt retries another, citing both events, else 0; directly observed rework |
+| `group_transactions`, `group_changes` | stream | transactions the group pins and changes it carries |
+
+An application's or group's subject is its journal stream, which names its
+identity; the revision is the application's closure or the group itself. The
+conflict and stale-base rates are the class counts of `application_outcome`.
+These events carry no time, so nothing here times an application.
 
 Attempt subjects name the worker that held the lease, which gives fairness
 (claims per worker) and, with `bypassed`, how often callers took work out of
 readiness order. The coordinator has no priorities by design; Mill Board
 remains the work authority, so `bypassed` describes callers' choices.
 
-Failure reasons, canceller names, integration record names and evidence
-artifacts are never copied: reasons are free text and could carry secrets.
+Failure reasons, canceller names, application actors, conflicting paths,
+integration record names and evidence artifacts are never copied: reasons are free text and could carry secrets.
 History records already hold only identities, times and outcomes (no bodies,
 logins or logs).
 
@@ -81,12 +90,12 @@ dataset whose record files differ from the manifest's pins.
 Each snapshot lists what it observes and what it cannot, so an absent measure
 reads as absent rather than zero:
 
-- Observed: coordinator jobs and attempts; PRs, merge queue and CI runs.
+- Observed: coordinator jobs and attempts; application attempts and integration
+  groups, as far as the host records them (`application-v1.md`,
+  `integration-group-v1.md`); PRs, merge queue and CI runs.
 - Counted only: promotions (`promotion.attempt` per stream; the payload codec
   is private to `continuum-promotion`) and merge landings.
-- Not recorded by any source: application attempts and integration groups
-  (pure and content-addressed, not journaled), resource use, model and agent
-  cost, and correctness after integration. Recording them needs new events
+- Not recorded by any source: resource use, model and agent cost, and correctness after integration. Recording them needs new events
   from their owners, under their own cards.
 
 ## Snapshots
@@ -142,7 +151,9 @@ and population, so the table is descriptive only.
 ## Limitations
 
 - Live coverage is what the journal holds today: coordinator jobs fully,
-  promotions and merges by count. Applications and groups are not journaled.
+  application attempts and groups that the host recorded, promotions and merges
+  by count. An attempt the host did not record is not seen, so a rate is over
+  recorded attempts.
 - Promotion outcomes are not classified until `continuum-promotion` exposes
   its codec (a shared-contract change for a later card).
 - Resource use, model/agent cost and post-integration correctness have no

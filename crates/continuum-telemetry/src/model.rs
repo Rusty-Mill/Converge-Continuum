@@ -14,7 +14,7 @@ pub const SCHEMA: &str = "continuum-telemetry/v1";
 /// Analyzer name recorded in every snapshot.
 pub const ANALYZER: &str = "continuum-telemetry";
 
-/// A metric projected from `coordinator.*`, `promotion.*` and `merge.*` journal events.
+/// A metric projected from the journal events of their owning crates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LiveMetric {
     /// Submission, or the end of the previous attempt, to this attempt's claim.
@@ -41,10 +41,18 @@ pub enum LiveMetric {
     PromotionAttempts,
     /// `merge.landed` events on one stream.
     MergeLandings,
+    /// How an attempt to apply a closure onto its expected base ended.
+    ApplicationOutcome,
+    /// 1 when the attempt retries an earlier one, else 0: directly observed rework.
+    ApplicationRetry,
+    /// Transactions an integration group pins.
+    GroupTransactions,
+    /// Changes an integration group carries.
+    GroupChanges,
 }
 
 impl LiveMetric {
-    pub const ALL: [LiveMetric; 12] = [
+    pub const ALL: [LiveMetric; 16] = [
         LiveMetric::QueueWait,
         LiveMetric::StartDelay,
         LiveMetric::Execution,
@@ -57,6 +65,10 @@ impl LiveMetric {
         LiveMetric::JobOutcome,
         LiveMetric::PromotionAttempts,
         LiveMetric::MergeLandings,
+        LiveMetric::ApplicationOutcome,
+        LiveMetric::ApplicationRetry,
+        LiveMetric::GroupTransactions,
+        LiveMetric::GroupChanges,
     ];
 
     pub fn name(self) -> &'static str {
@@ -73,6 +85,10 @@ impl LiveMetric {
             LiveMetric::JobOutcome => "job_outcome",
             LiveMetric::PromotionAttempts => "promotion_attempts",
             LiveMetric::MergeLandings => "merge_landings",
+            LiveMetric::ApplicationOutcome => "application_outcome",
+            LiveMetric::ApplicationRetry => "application_retry",
+            LiveMetric::GroupTransactions => "group_transactions",
+            LiveMetric::GroupChanges => "group_changes",
         }
     }
 }
@@ -144,7 +160,9 @@ impl Metric {
                 | LiveMetric::StartDelay
                 | LiveMetric::Execution
                 | LiveMetric::IntegrationLag => Unit::Millis,
-                LiveMetric::AttemptEnd | LiveMetric::JobOutcome => Unit::Class,
+                LiveMetric::AttemptEnd
+                | LiveMetric::JobOutcome
+                | LiveMetric::ApplicationOutcome => Unit::Class,
                 _ => Unit::Count,
             },
             Metric::History(m) => match m.unit() {
@@ -161,12 +179,18 @@ impl Metric {
                 LiveMetric::QueueWait | LiveMetric::StartDelay => Role::Wait,
                 LiveMetric::Execution => Role::Work,
                 LiveMetric::IntegrationLag => Role::Integration,
-                LiveMetric::FailedAttempts | LiveMetric::ExpiredAttempts => Role::Rework,
+                LiveMetric::FailedAttempts
+                | LiveMetric::ExpiredAttempts
+                | LiveMetric::ApplicationRetry => Role::Rework,
                 LiveMetric::Bypassed => Role::Fairness,
-                LiveMetric::AttemptEnd | LiveMetric::JobOutcome => Role::Outcome,
+                LiveMetric::AttemptEnd
+                | LiveMetric::JobOutcome
+                | LiveMetric::ApplicationOutcome => Role::Outcome,
                 LiveMetric::Attempts
                 | LiveMetric::PromotionAttempts
-                | LiveMetric::MergeLandings => Role::Volume,
+                | LiveMetric::MergeLandings
+                | LiveMetric::GroupTransactions
+                | LiveMetric::GroupChanges => Role::Volume,
             },
             Metric::History(m) => match m {
                 H::FinalQueueWait | H::CiQueue | H::OutOfQueue => Role::Wait,
@@ -222,7 +246,7 @@ pub enum Subject {
         attempt: u8,
         worker: Option<Name>,
     },
-    /// A journal stream, e.g. a promotion operation.
+    /// A journal stream, e.g. a promotion operation, an application attempt or a group.
     Stream(String),
     Pr(u64),
     Run(u64),
@@ -270,8 +294,8 @@ pub struct Observation {
     pub metric: Metric,
     pub subject: Subject,
     pub value: Value,
-    /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`)
-    /// or a PR's or run's head SHA. `None` when the source names none.
+    /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`),
+    /// an application's closure, a group's identity, or a PR's or run's head SHA. `None` when the source names none.
     pub revision: Option<String>,
     pub source: Source,
     /// `None` for counts that no clock timed.
@@ -371,8 +395,8 @@ pub struct Snapshot {
     pub observations: Vec<Observation>,
     /// Observations not kept because `config.max_observations` was reached.
     pub dropped: usize,
-    /// Journal sequence numbers of `coordinator.*` events the coordinator refused on
-    /// replay; none of them is observed.
+    /// Journal sequence numbers, in order, of the events their owning crate refused
+    /// on replay; none of them is observed.
     pub rejected: Vec<u64>,
     pub coverage: Vec<(&'static str, Coverage)>,
 }

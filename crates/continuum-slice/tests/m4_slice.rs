@@ -4,11 +4,16 @@
 mod slice;
 
 use continuum_affected::{Fallback, Selection};
+use continuum_application::{Applications, Attempt, Conflict, Report, RetryPolicy, Strategy};
+use continuum_closure::{Target, resolve};
 use continuum_coordinator::Phase as JobPhase;
 use continuum_group::Combination;
 use continuum_planner::{Block, Contention};
 use continuum_promotion::{Disposition, Phase};
+use continuum_telemetry::live;
+use continuum_telemetry::model::{Config, LiveMetric, Metric, Snapshot, Value};
 use continuum_worker::{Ending, Scheduled};
+use continuum_worktree::prepare;
 use slice::*;
 
 #[test]
@@ -170,6 +175,12 @@ fn the_vertical_slice_runs_end_to_end() {
     // Telemetry from the first run.
     assert!(!run.telemetry.observations.is_empty());
     assert!(run.telemetry.rejected.is_empty());
+    let outcomes = observed(&run.telemetry, LiveMetric::ApplicationOutcome);
+    assert_eq!(outcomes, [Value::Class("applied"); 3], "one per candidate");
+    let mut changes = observed(&run.telemetry, LiveMetric::GroupChanges);
+    changes.sort_by_key(|v| matches!(v, Value::Measured(2)));
+    let expected = [1, 1, 2].map(Value::Measured);
+    assert_eq!(changes, expected, "rival, rebased rival, feature");
 
     // Event replay rebuilds the same state.
     let r = &run.replay;
@@ -178,6 +189,66 @@ fn the_vertical_slice_runs_end_to_end() {
     assert_eq!(r.operations_live, r.operations_replayed);
     assert_eq!(r.rejected, 0);
     assert!(r.verified);
+}
+
+/// The values of one live metric, in snapshot order.
+fn observed(s: &Snapshot, metric: LiveMetric) -> Vec<Value> {
+    s.of(Metric::Live(metric)).map(|(_, o)| o.value).collect()
+}
+
+/// A change that no longer applies, and a base that moves during the attempt,
+/// are recorded and observed as what they are, from real worktree results.
+#[test]
+fn conflicted_and_stale_attempts_are_recorded_and_observed() {
+    let mut s = Slice::new(1);
+    let (_, build) = s.publish(&[("tool/src/lib.rs", TOOL_EIGHT)]);
+    let (moved, _) = s.publish(&[("tool/src/lib.rs", TOOL_NINE)]);
+    let strategy = Strategy::new("exact-path", "git").expect("strategy");
+    let mut applications = Applications::load(&s.journal).expect("load");
+    let closure_at = |s: &Slice, base| {
+        let target = Target {
+            repository: repository().as_str().to_owned(),
+            revision: base,
+        };
+        resolve(&s.store, &target, &[build.id().clone()]).expect("closure")
+    };
+
+    // The base moves to a commit that edits the same file while applying.
+    let old = s.base();
+    let first = Attempt::begin(&closure_at(&s, old.clone()), strategy, who(BUILDER));
+    let applied = prepare(&s.repo.dir(), &s.repo.scratch(), &closure_at(&s, old)).expect("applies");
+    let report = Report::Applied {
+        tree: applied.candidate().tree.clone(),
+        evidence: Vec::new(),
+    };
+    applied.remove().expect("remove");
+    let new = s.repo.oid(&moved);
+    let stale = first.finish(&new, report).expect("finish");
+    applications.record(&mut s.journal, &stale).expect("record");
+
+    // The retry on the new base meets the other edit.
+    let closure = closure_at(&s, new.clone());
+    let policy = RetryPolicy::new(2).expect("policy");
+    let retry = stale.retry(policy, &closure, who(BUILDER)).expect("retry");
+    let report = match prepare(&s.repo.dir(), &s.repo.scratch(), &closure) {
+        Err(continuum_worktree::Error::Conflict { change, path, .. }) => {
+            Report::Conflicted(vec![Conflict { change, path }])
+        }
+        other => panic!("expected a conflict, got {other:?}"),
+    };
+    let conflicted = retry.finish(&new, report).expect("finish");
+    applications
+        .record(&mut s.journal, &conflicted)
+        .expect("record");
+
+    let seen = live::observe(&s.journal, Config::default()).expect("observe");
+    let mut outcomes: Vec<String> = observed(&seen, LiveMetric::ApplicationOutcome)
+        .iter()
+        .map(|v| format!("{v:?}"))
+        .collect();
+    outcomes.sort();
+    assert_eq!(outcomes, ["Class(\"conflicted\")", "Class(\"stale_base\")"]);
+    assert!(seen.rejected.is_empty());
 }
 
 #[test]

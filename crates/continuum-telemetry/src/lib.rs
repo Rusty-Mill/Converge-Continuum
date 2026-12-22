@@ -25,6 +25,10 @@ pub enum TelemetryError {
     Journal(JournalError),
     /// The coordinator could not re-check the journal's events.
     Coordinator(CoordinatorError),
+    /// The recorded application attempts could not be read.
+    Applications(continuum_application::StoreError),
+    /// The recorded integration groups could not be read.
+    Groups(continuum_group::StoreError),
     History(continuum_history::dataset::Error),
     Io {
         path: PathBuf,
@@ -44,6 +48,18 @@ impl From<CoordinatorError> for TelemetryError {
     }
 }
 
+impl From<continuum_application::StoreError> for TelemetryError {
+    fn from(e: continuum_application::StoreError) -> Self {
+        Self::Applications(e)
+    }
+}
+
+impl From<continuum_group::StoreError> for TelemetryError {
+    fn from(e: continuum_group::StoreError) -> Self {
+        Self::Groups(e)
+    }
+}
+
 impl From<continuum_history::dataset::Error> for TelemetryError {
     fn from(e: continuum_history::dataset::Error) -> Self {
         Self::History(e)
@@ -55,6 +71,8 @@ impl fmt::Display for TelemetryError {
         match self {
             Self::Journal(e) => write!(f, "telemetry: {e}"),
             Self::Coordinator(e) => write!(f, "telemetry: {e}"),
+            Self::Applications(e) => write!(f, "telemetry: {e}"),
+            Self::Groups(e) => write!(f, "telemetry: {e}"),
             Self::History(e) => write!(f, "telemetry: {e}"),
             Self::Io { path, source } => write!(f, "telemetry: {}: {source}", path.display()),
         }
@@ -66,6 +84,8 @@ impl std::error::Error for TelemetryError {
         match self {
             Self::Journal(e) => Some(e),
             Self::Coordinator(e) => Some(e),
+            Self::Applications(e) => Some(e),
+            Self::Groups(e) => Some(e),
             Self::History(e) => Some(e),
             Self::Io { source, .. } => Some(source),
         }
