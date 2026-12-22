@@ -49,6 +49,9 @@ and multi-node replication. Git stays the source-object store.
 `open` requires the root's parent to exist, creates and syncs the layout, and
 refuses a different `FORMAT` (`UnsupportedLayout`). One `Journal` per directory:
 a second open, in any process, fails with `Locked` until the first is dropped.
+Dropping unlocks explicitly rather than by closing the file, because a child
+process being spawned at that moment holds a copy of the descriptor until its
+`exec`.
 
 ## Ordering
 
@@ -210,7 +213,8 @@ bytes; mid-journal bit flips, a damaged length field and removed frames refused
 without repair; forged but chained frames with
 sequence gaps, version gaps and repeated keys; missing and corrupt artifacts
 blocking a commit; verify's missing, corrupt, unreferenced and stray lists;
-diverged cursors; the writer lock; foreign layouts and a missing parent.
+diverged cursors; the writer lock, also released while a copy of its descriptor
+is open; foreign layouts and a missing parent.
 
 Limitations: durability is tested by restart and file surgery, not power-loss
 injection; a failed `fsync` (the `Poisoned` path) is not injected.

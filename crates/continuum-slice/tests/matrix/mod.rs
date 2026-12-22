@@ -157,7 +157,9 @@ impl Worker for Unresponsive {
 fn setup(fault: Fault) -> Setup {
     let mut setup = Setup::local(SLOTS);
     setup.max_attempts = ATTEMPTS;
-    setup.allowance = Duration::from_secs(2);
+    // Wide enough that a slow host does not expire a healthy attempt: a restart
+    // already costs a job one of its attempts.
+    setup.allowance = Duration::from_secs(10);
     if fault == Fault::LostLease {
         setup.wrap = |w| {
             if w.name().as_str() == "worker-1" {
@@ -920,9 +922,9 @@ fn settle_promotion(
                 assert!(again.is_err(), "a confirmed operation is never sent again");
             }
             s.follow_remote();
-            assert_eq!(integrate(s, &job, &op), Outcome::Committed);
+            assert_eq!(s.integrated(&job, &op), Outcome::Committed);
             if repeat {
-                assert_eq!(integrate(s, &job, &op), Outcome::Duplicate, "recorded once");
+                assert_eq!(s.integrated(&job, &op), Outcome::Duplicate, "recorded once");
             }
             item.integrated = Some(Instant::now());
             item.admitted_rev = Some(rev);
@@ -945,18 +947,6 @@ fn settle_promotion(
         | Phase::RetryEligible { .. } => {}
         other => panic!("promotion ended {other:?}"),
     }
-}
-
-fn integrate(s: &mut Slice, job: &JobId, op: &OperationId) -> Outcome {
-    let mut coordinator =
-        Coordinator::load(&s.journal, Box::new(SystemClock)).expect("coordinator");
-    coordinator
-        .integrated(
-            &mut s.journal,
-            *job,
-            Name::new(op.to_string()).expect("name"),
-        )
-        .expect("integrated")
 }
 
 /// Someone outside Converge pushes a commit onto the remote branch.

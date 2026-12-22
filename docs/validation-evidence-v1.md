@@ -1,4 +1,4 @@
-# Validation evidence records and exact reuse, payload schema 1
+# Validation evidence records and exact reuse, payload schema 2
 
 Implementation contract for Mill Board #989. It applies the specification's
 rules that validation evidence is immutable and bound to exact inputs, that
@@ -48,7 +48,7 @@ call first catches up by replay.
    and length the evidence names (`LogMissing`, `LogCorrupt`,
    `LogUnreadable`).
 3. Each log is stored in the journal's artifact store (publish-once, synced).
-4. One event is appended: kind `validation.evidence`, payload schema 1, on
+4. One event is appended: kind `validation.evidence`, payload schema 2, on
    stream `validation/<key hex>`, expected version Any, referencing every log
    artifact. The journal itself refuses the commit unless every referenced
    artifact is stored and verifies.
@@ -64,17 +64,31 @@ Payload, big endian:
 | Inputs | u32 length and the canonical input encoding |
 | Runner | u16 length and text (name and version) |
 | Started, finished | u64 Unix ms each |
-| Results | u32 count, then per check: u16 length and name; status; 32-byte log SHA-256; u64 log length; u64 elapsed ms; 32-byte journal artifact ID |
+| Results | u32 count, then per check: u16 length and name; status; 32-byte log SHA-256; u64 log length; u64 elapsed ms; 32-byte journal artifact ID; usage |
 
 Status is a u8: 0 Passed, 1 Failed by a signal, 2 Failed followed by an i32
-exit code, 3 TimedOut, 4 Canceled, 5 LogLimit. Decoding is strict. On replay
-an event is admitted only if it decodes, its schema is 1, its stream is the
+exit code, 3 TimedOut, 4 Canceled, 5 LogLimit.
+
+Usage is a u8 peak kind (0 none, 1 ProcessResident, 2 JobCommitted), then a
+reading of CPU microseconds and one of peak bytes. A reading is a 0 byte and a
+u64 above zero, or one byte for the reason it is missing: 1 NotRun,
+2 NotRecorded, 3 Unsupported, 4 Killed, 5 BelowRunner, 6 BelowResolution,
+7 Refused ([resource-usage-v1.md](resource-usage-v1.md)). Schema 1 is the same
+payload without usage. It is no longer written, but it is still read and
+reused, with usage `NotRecorded`. A reader that knows only schema 1 rejects
+schema 2 records and validates again.
+
+Decoding is strict. On replay
+an event is admitted only if its schema is 1 or 2, it decodes, its stream is the
 key of its own inputs, and it references every log it names; any other
 `validation.evidence` event is listed by `rejected()` and never used.
 
 Each record keeps result, log digests and lengths, artifact IDs, the runner
-and its start and finish times. The times are provenance; they are in the
-payload but not in the key.
+and its start and finish times. The times and usage are
+provenance; they are in the payload but not in the key.
+
+`runs()` lists every admitted record with its sequence number and schema, for
+reporting such as telemetry.
 
 ## Reuse
 
@@ -146,6 +160,8 @@ processes:
 - missing or corrupt run logs: no event written; missing or corrupt journal
   logs: not reused and refused by the gate;
 - duplicate record writes once;
+- schema 1 evidence is still reused, and a payload under the wrong schema
+  number is rejected;
 - six concurrent equivalent requests run once and share one result; a later
   request reuses; other inputs run separately;
 - a failed or canceled leader gives waiters nothing and they run again;

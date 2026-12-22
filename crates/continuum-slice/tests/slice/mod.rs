@@ -26,7 +26,7 @@ use continuum_board::{
     Actor, Board, Card, CardId, ColumnId, CommentKind, Credentials, McpBoard, report,
 };
 use continuum_closure::Closure;
-use continuum_coordinator::{Coordinator, JobId, Name, Phase as JobPhase, SystemClock};
+use continuum_coordinator::{Coordinator, JobId, Name, Outcome, Phase as JobPhase, SystemClock};
 use continuum_deps::CargoMetadata;
 use continuum_git::GitCli;
 use continuum_group::{Group, Provenance};
@@ -387,7 +387,8 @@ impl Slice {
             .collect();
         let pool = new_pool(&repo, &journal, &setup, &workers);
         let authority = Authority::load(&journal, Box::new(AuthorityTime)).expect("authority");
-        let promotions = Promotions::load(&journal, retries()).expect("promotions");
+        let promotions =
+            Promotions::load(&journal, retries(), Box::new(AuthorityTime)).expect("promotions");
 
         let mill = mill::Fixture::default();
         mill.add(FEATURE_CARD, 1918, "ready", &[]);
@@ -899,17 +900,14 @@ impl Slice {
         self.main = head;
     }
 
-    /// Record on the coordinator that `job`'s result was integrated by `op`.
-    /// The pool owns its coordinator; a second one over the same journal
-    /// writes the event and the pool replays it on its next call.
-    pub fn integrated(&mut self, job: &JobId, op: &OperationId) {
-        let mut coordinator =
-            Coordinator::load(&self.journal, Box::new(SystemClock)).expect("coordinator");
-        coordinator
+    /// Record through the pool that `job`'s result was integrated by `op`.
+    pub fn integrated(&mut self, job: &JobId, op: &OperationId) -> Outcome {
+        self.pool
             .integrated(&mut self.journal, *job, name(&op.to_string()))
-            .expect("integrated");
+            .expect("integrated")
     }
 
+    /// The jobs as rebuilt from the journal, independent of the pool. Read only.
     pub fn coordinator(&self) -> Coordinator {
         Coordinator::load(&self.journal, Box::new(SystemClock)).expect("coordinator")
     }
@@ -926,28 +924,14 @@ impl Slice {
             .expect("scratch journal")
             .0;
         drop(std::mem::replace(&mut self.journal, scratch));
-        self.journal = reopen(&self.repo.root.join("journal"));
+        self.journal = Journal::open(self.repo.root.join("journal"))
+            .expect("reopen")
+            .0;
         self.pool = new_pool(&self.repo, &self.journal, &self.setup, &self.workers);
         self.authority =
             Authority::load(&self.journal, Box::new(AuthorityTime)).expect("authority");
-        self.promotions = Promotions::load(&self.journal, retries()).expect("promotions");
-    }
-}
-
-/// Open the journal just released. A worker thread spawning a check can fork
-/// while the old handle is dropped, and the child holds a copy of the lock's
-/// descriptor until it execs; so `Locked`, and only `Locked`, is retried
-/// briefly.
-fn reopen(root: &Path) -> Journal {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match Journal::open(root) {
-            Ok((journal, _)) => return journal,
-            Err(continuum_journal::JournalError::Locked { .. }) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => panic!("reopen: {e:?}"),
-        }
+        self.promotions = Promotions::load(&self.journal, retries(), Box::new(AuthorityTime))
+            .expect("promotions");
     }
 }
 

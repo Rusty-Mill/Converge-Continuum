@@ -8,7 +8,8 @@
 //! recorded as confirmed, base unchanged (retry eligible), diverged, failed or
 //! outcome unknown. [`Promotions::reconcile`] resolves an unknown outcome
 //! against the authoritative remote, and [`Promotions::recover`] settles every
-//! unfinished operation after a restart without sending anything. Git and the journal are never committed
+//! unfinished operation after a restart without sending anything. [`Timelines`]
+//! is the read-only view for reporting. Git and the journal are never committed
 //! together: the protocol records intent, attempts and observations instead.
 #![forbid(unsafe_code)]
 
@@ -18,12 +19,14 @@ mod model;
 mod promotions;
 mod recovery;
 mod remote;
+mod timeline;
 
 pub use git::GitRemote;
 pub use model::{Intent, Observed, Operation, OperationId, Phase, RetryPolicy};
 pub use promotions::{Preparation, Promotions};
 pub use recovery::{Blocker, Disposition, Recovered};
 pub use remote::{Cas, Remote, RemoteError};
+pub use timeline::{RecordedAt, Step, Timeline, Timelines};
 
 use continuum_authority::{AuthorityError, Decision};
 use continuum_journal::JournalError;

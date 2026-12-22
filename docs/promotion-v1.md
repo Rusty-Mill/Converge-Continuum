@@ -17,6 +17,10 @@ public `continuum_git::read_commit`.
 
 - `Promotions`: projection of the journal's `promotion.*` events plus the
   commands `prepare`, `promote`, `reconcile` and `cancel`.
+- `Timelines`: a read-only view for reporting (#1926): every operation with the
+  accepted events behind it (sequence, kind, schema, time), and the refused ones. It
+  replays by the same rules as `Promotions`; the encoding stays private and
+  the view cannot write.
 - `Remote`: the port to the authoritative remote (`read`, `compare_and_swap`).
 - `GitRemote`: the adapter over the `git` executable.
 
@@ -142,7 +146,7 @@ The default is `false`, so `GitRemote` is unchanged.
 
 | Stream | Events |
 | --- | --- |
-| `promotion/<operation id>` | `promotion.intent`, `promotion.attempt`, `promotion.outcome` |
+| `promotion/<operation id>` | `promotion.intent`, `promotion.attempt`, `promotion.outcome`, each followed by `promotion.time` |
 
 Payload schema 1: big endian, length-prefixed, strict. Every command checks
 the transition against the current phase and appends at the exact next stream
@@ -151,6 +155,22 @@ illegal transition, malformed payload, wrong schema or wrong stream confers
 nothing and is listed by `Promotions::rejected`. Other kinds are skipped. A
 written-in intent still needs a `Permit` (only `Authority::authorize` makes
 one) and an allowed `recheck` before anything is sent.
+
+### Times
+
+Each commit holds one transition and a `promotion.time` event (#1926): the time
+in milliseconds, u64 big endian, from the `Clock` given to `Promotions::load`.
+Times are for reporting. `Promotions` never reads them, no transition depends on
+one, and a clock that goes back never blocks an outcome. `Timelines` pairs a
+time with the transition directly before it in the same commit; any other time
+event is listed in `Timelines::rejected`.
+
+The time is its own event, not a new schema of the transitions, because builds
+from before it share journals with this one. Such a build refuses a transition
+schema it does not know, but then keeps the last phase it understood and can
+append or send from it. It skips an unknown kind, so it reads every transition
+here and stands in the same phase as this build. A change to the transitions'
+own encoding would first need a way to stop those builds from writing.
 
 ## Validation
 
