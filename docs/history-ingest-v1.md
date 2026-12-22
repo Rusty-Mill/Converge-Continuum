@@ -113,7 +113,8 @@ These are listed in every report and never estimated:
 - timings of earlier attempts of a re-run
 - job-level runner queue, CPU, memory, cache and cost
 - force-pushed commits
-- correctness and post-merge regressions
+- correctness and post-merge regressions (a separate dataset records what mainline
+  CI and reverts show: [mainline-outcomes-v1.md](mainline-outcomes-v1.md))
 - PRs closed without merging
 
 ## Limits on comparison

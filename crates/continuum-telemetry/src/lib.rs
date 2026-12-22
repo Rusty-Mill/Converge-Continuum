@@ -1,7 +1,8 @@
 //! Development-intelligence telemetry for Converge Continuum. See `docs/telemetry-v1.md`.
 //!
 //! Read-only projections turn the authoritative journal ([`live`]) and pinned
-//! #991 history datasets ([`history`]) into typed [`model::Observation`]s, each
+//! #991 history datasets ([`history`]) and mainline outcomes after integration
+//! ([`mainline`]) into typed [`model::Observation`]s, each
 //! with its source events or record, clock, revision and explicit missingness.
 //! A [`model::Snapshot`] is bounded and records the analyzer and configuration
 //! that produced it. [`findings`] derives advisory, evidence-citing bottleneck
@@ -12,6 +13,7 @@
 pub mod findings;
 pub mod history;
 pub mod live;
+pub mod mainline;
 pub mod model;
 pub mod report;
 

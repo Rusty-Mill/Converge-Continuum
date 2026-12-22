@@ -439,7 +439,7 @@ fn job_outcome_cites_the_event_that_set_its_phase() {
             .expect("outcome");
         match &o.source {
             Source::Journal { events, .. } => events.iter().map(|e| e.kind).collect(),
-            Source::History { .. } => Vec::new(),
+            Source::History { .. } | Source::Mainline { .. } => Vec::new(),
         }
     };
     assert_eq!(cited(p.a), ["coordinator.integrated"]);

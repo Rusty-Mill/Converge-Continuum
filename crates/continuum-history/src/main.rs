@@ -1,12 +1,13 @@
 //! `continuum-history capture …` pins a cohort; `continuum-history report <dir>`
-//! verifies a dataset and prints its report.
+//! verifies a dataset and prints its report; `continuum-history mainline …` pins
+//! what happened to a branch's landings.
 
 use continuum_history::capture::Fetch;
 use continuum_history::capture::{self, Request};
 use continuum_history::dataset::{Dataset, Manifest, sha256};
 use continuum_history::gh::GhCli;
 use continuum_history::raw::RawDir;
-use continuum_history::{report, time};
+use continuum_history::{mainline, report, time};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +17,7 @@ const USAGE: &str = "usage:
   continuum-history capture <owner/repo> <base> <window_start> <cutoff> <lookback_days> <dataset> <out_dir> [raw_dir]
   continuum-history reproject <dataset_dir> <raw_dir> <out_dir>
   continuum-history report <dataset_dir>
+  continuum-history mainline <owner/repo> <branch> <window_start> <follow_up_days> <dataset> <out_dir> [raw_dir]
 times are YYYY-MM-DDTHH:MM:SSZ; the cohort is PRs merged in [window_start, cutoff)";
 
 fn main() -> ExitCode {
@@ -24,6 +26,7 @@ fn main() -> ExitCode {
         Some("report") if args.len() == 2 => report_cmd(Path::new(&args[1])),
         Some("capture") if (8..=9).contains(&args.len()) => capture_cmd(&args[1..]),
         Some("reproject") if args.len() == 4 => reproject_cmd(&args[1..]),
+        Some("mainline") if (7..=8).contains(&args.len()) => mainline_cmd(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -64,6 +67,36 @@ fn capture_cmd(a: &[String]) -> Result<(), String> {
         keep_raw(Path::new(raw_dir), &cap.raw)?;
     }
     finish(&out)
+}
+
+fn mainline_cmd(a: &[String]) -> Result<(), String> {
+    let req = mainline::Request {
+        repo: a[0].clone(),
+        branch: a[1].clone(),
+        window_start: time::parse(&a[2]).ok_or_else(|| format!("bad time `{}`\n{USAGE}", a[2]))?,
+        follow_up_days: a[3]
+            .parse()
+            .map_err(|_| format!("bad follow-up days `{}`", a[3]))?,
+        dataset: a[4].clone(),
+        captured_at: now()?,
+    };
+    let mut cap = mainline::capture(&GhCli, &req).map_err(|e| e.to_string())?;
+    let out = Path::new(&a[5]);
+    cap.dataset.write(out).map_err(|e| e.to_string())?;
+    if let Some(raw_dir) = a.get(6) {
+        keep_raw(Path::new(raw_dir), &cap.raw)?;
+    }
+    let data = mainline::Dataset::load(out).map_err(|e| e.to_string())?;
+    println!(
+        "{}: {} landings, {} runs ({} unlinked) on {} {}",
+        data.manifest.dataset,
+        data.landings.len(),
+        data.runs.len(),
+        data.manifest.unlinked_runs,
+        data.manifest.repo,
+        data.manifest.branch
+    );
+    Ok(())
 }
 
 /// Re-projects a dataset offline from its kept raw responses, with the same

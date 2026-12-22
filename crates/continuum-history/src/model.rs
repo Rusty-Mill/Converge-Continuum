@@ -252,7 +252,10 @@ pub(crate) fn object(v: &Value) -> Result<&Map<String, Value>, DecodeError> {
         .ok_or_else(|| DecodeError("expected an object".into()))
 }
 
-fn array<'a>(o: &'a Map<String, Value>, key: &str) -> Result<&'a Vec<Value>, DecodeError> {
+pub(crate) fn array<'a>(
+    o: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a Vec<Value>, DecodeError> {
     o.get(key).and_then(Value::as_array).ok_or_else(|| err(key))
 }
 

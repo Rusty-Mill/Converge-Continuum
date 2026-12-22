@@ -223,7 +223,9 @@ Nothing here activates anything live.
 6. **Compute cost** is runner and slot time only. Neither source records CPU,
    memory or money.
 7. **Regressions.** The GitHub sources do not record post-merge regressions.
-   The matrix checks content and history, not semantic correctness.
+   The matrix checks content and history, not semantic correctness. Since #1930
+   [mainline-outcomes-v1.md](mainline-outcomes-v1.md) can record them; this report
+   uses no such dataset.
 
 ## Files
 

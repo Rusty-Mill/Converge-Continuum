@@ -1,10 +1,10 @@
-//! `continuum-telemetry journal|history <dir>` prints a snapshot's report;
-//! `observations journal|history <dir>` prints its observation lines;
+//! `continuum-telemetry journal|history|mainline <dir>` prints a snapshot's report;
+//! `observations journal|history|mainline <dir>` prints its observation lines;
 //! `correlate <journal_dir> <history_dir>` compares their timed roles.
 
 use continuum_journal::Journal;
 use continuum_telemetry::model::{Config, Snapshot};
-use continuum_telemetry::{TelemetryError, history, live, report};
+use continuum_telemetry::{TelemetryError, history, live, mainline, report};
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
@@ -12,7 +12,8 @@ use std::process::ExitCode;
 const USAGE: &str = "usage:
   continuum-telemetry journal <journal_dir>
   continuum-telemetry history <dataset_dir>
-  continuum-telemetry observations (journal|history) <dir>
+  continuum-telemetry mainline <dataset_dir>
+  continuum-telemetry observations (journal|history|mainline) <dir>
   continuum-telemetry correlate <journal_dir> <dataset_dir>
 reads only; the journal must not be open in another process";
 
@@ -20,8 +21,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match a.as_slice() {
-        ["journal", dir] => snapshot("journal", dir).map(|s| report::render(&s)),
-        ["history", dir] => snapshot("history", dir).map(|s| report::render(&s)),
+        [source @ ("journal" | "history" | "mainline"), dir] => {
+            snapshot(source, dir).map(|s| report::render(&s))
+        }
         ["observations", source, dir] => {
             snapshot(source, dir).map(|s| report::observations_jsonl(&s))
         }
@@ -57,6 +59,9 @@ fn snapshot(source: &str, dir: &str) -> Result<Snapshot, String> {
         }
         "history" => {
             history::load(dir).map(|(data, digest)| history::observe(&data, &digest, config))
+        }
+        "mainline" => {
+            mainline::load(dir).map(|(data, digest)| mainline::observe(&data, &digest, config))
         }
         _ => return Err(USAGE.to_owned()),
     };
