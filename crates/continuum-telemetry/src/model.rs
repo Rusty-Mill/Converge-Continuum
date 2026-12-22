@@ -87,8 +87,9 @@ pub enum MainlineMetric {
     CiBreak,
     /// How the first later landing that passed came about.
     Recovery,
-    /// That landing's time minus this one's.
-    TimeToGreen,
+    /// That landing's committer date minus this one's: a gap between landings,
+    /// not the time CI took to turn green.
+    TimeToPassingLanding,
     /// Later landings' reverts of it or of a commit it brought in.
     Reverts,
     /// Reverts it carries whose target is not in the dataset.
@@ -100,7 +101,7 @@ impl MainlineMetric {
         MainlineMetric::MainCi,
         MainlineMetric::CiBreak,
         MainlineMetric::Recovery,
-        MainlineMetric::TimeToGreen,
+        MainlineMetric::TimeToPassingLanding,
         MainlineMetric::Reverts,
         MainlineMetric::UnlinkedReverts,
     ];
@@ -110,7 +111,7 @@ impl MainlineMetric {
             MainlineMetric::MainCi => "main_ci",
             MainlineMetric::CiBreak => "ci_break",
             MainlineMetric::Recovery => "recovery",
-            MainlineMetric::TimeToGreen => "time_to_green",
+            MainlineMetric::TimeToPassingLanding => "time_to_passing_landing",
             MainlineMetric::Reverts => "reverts",
             MainlineMetric::UnlinkedReverts => "unlinked_reverts",
         }
@@ -197,7 +198,7 @@ impl Metric {
                 MainlineMetric::MainCi | MainlineMetric::CiBreak | MainlineMetric::Recovery => {
                     Unit::Class
                 }
-                MainlineMetric::TimeToGreen => Unit::Millis,
+                MainlineMetric::TimeToPassingLanding => Unit::Millis,
                 MainlineMetric::Reverts | MainlineMetric::UnlinkedReverts => Unit::Count,
             },
         }
@@ -316,6 +317,9 @@ pub enum Clock {
     Coordinator,
     /// GitHub's API timestamps, whole seconds.
     GitHub,
+    /// Committer dates of Git commits, whole seconds: GitHub's clock for a merge
+    /// made there, the committer's own for a pushed commit.
+    GitCommitter,
 }
 
 impl Clock {
@@ -323,6 +327,7 @@ impl Clock {
         match self {
             Clock::Coordinator => "coordinator",
             Clock::GitHub => "github",
+            Clock::GitCommitter => "git_committer",
         }
     }
 }

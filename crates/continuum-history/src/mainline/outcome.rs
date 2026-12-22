@@ -76,8 +76,9 @@ pub struct Recovery {
     pub landing: usize,
     /// Whether a landing up to it reverted the one that turned main red.
     pub by_revert: bool,
-    /// Seconds from one landing to the other.
-    pub after: Ts,
+    /// Seconds between the two landings' committer dates. Not when CI turned
+    /// green: the source has no completion time for a run.
+    pub landing_gap: Ts,
 }
 
 /// A later landing that reverts all or part of this one.
@@ -172,7 +173,7 @@ fn breakage(i: usize, checks: &[Check], reverted: &[RevertedBy], landings: &[Lan
     Breakage::New(green.ok_or(Gap::StillRed).map(|j| Recovery {
         landing: j,
         by_revert: reverted.iter().any(|r| r.landing <= j),
-        after: landings[j].landed_at - landings[i].landed_at,
+        landing_gap: landings[j].landed_at - landings[i].landed_at,
     }))
 }
 

@@ -52,7 +52,7 @@ to the tip, and a run on no landing.
 
 One observation of each metric per landing. All carry the integrated revision
 and cite the landing records by SHA and the run records by id. `recovery` and
-`time_to_green` cite every landing from the failure to the one that passed, or to
+`time_to_passing_landing` cite every landing from the failure to the one that passed, or to
 the last one while it is still red.
 
 | Metric | Value |
@@ -60,12 +60,19 @@ the last one while it is still red.
 | `mainline.main_ci` | `passed`, `passed_on_rerun` (a later attempt of the same revision passed) or `failed` (a step failed in any run) |
 | `mainline.ci_break` | `new_failure` when it failed and its predecessor passed, `already_red` when both failed; n/a when it passed. Cites both landings |
 | `mainline.recovery` | For a new failure, how the first later landing that passed came about: `revert` when a landing up to it reverted this one, otherwise `fix_forward` |
-| `mainline.time_to_green` | For a new failure, that landing's time minus this one's |
+| `mainline.time_to_passing_landing` | For a new failure, that landing's committer date minus this one's. A gap between landings, not the time CI took to turn green |
 | `mainline.reverts` | Reverts of this landing, or of a commit it brought in, by later landings. A commit that names one landing twice, by SHA and by PR, counts once |
 | `mainline.unlinked_reverts` | Reverts this landing carries whose target is not in the dataset, or is ambiguous |
 
 A revert of a commit in the same landing is not a regression: that commit never
 reached the mainline on its own.
+
+`time_to_passing_landing` never uses run times. In the pinned dataset, PR 45's
+failure and PR 46's pass landed 478 s apart, while their runs were last updated
+935 s apart. A run's `updated_at` is not its completion time either, so how long
+CI took to turn green is listed in the coverage as not recorded. Observing it
+needs completion receipts for each run. The clock is `git_committer`: GitHub's
+for a merge made there, the committer's own for a pushed commit.
 
 ### Missing is not "no regression"
 
@@ -98,15 +105,16 @@ a test regenerates it.
 - 50 landings passed, 7 failed and 2 are missing. In one of those two the jobs
   never started; the other was still running.
 - 5 landings turned `main` red and 2 more landed while it was red. All 5
-  recovered without a revert, after 8 minutes to 23 h 44 min of landing time.
+  recovered without a revert, after 8 minutes to 23 h 44 min between the two landings.
 - Two reverts exist, both inside the PR that also carried the reverted commit,
   so no landing was reverted. That is missing, not zero, for the 12 landings
   watched for under 3 days.
 
 ## Limits
 
-- One window of one repository. It is descriptive and supports no comparison
-  with a merge queue: Rusty Mill's `main` has not been captured.
+- One window of one repository with one `push` workflow. It is evidence about
+  `main` after a push, not about a protected merge group. It is descriptive and
+  supports no comparison with a merge queue: Rusty Mill's `main` has not been captured.
 - A defect that CI does not check, or that was fixed without turning `main` red
   and without a revert, is not seen. Zero reverts and a green run do not prove a
   revision correct.

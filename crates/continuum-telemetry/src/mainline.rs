@@ -18,11 +18,15 @@ use crate::model::{
 };
 
 /// What a mainline dataset covers, and what it cannot.
-pub const COVERAGE: [(&str, Coverage); 5] = [
+pub const COVERAGE: [(&str, Coverage); 6] = [
     ("mainline CI, reverts and recovery", Coverage::Observed),
     (
         "causes of a red mainline or a revert",
         Coverage::NotRecorded("CI and Git say what happened, not why"),
+    ),
+    (
+        "elapsed time until CI was green",
+        Coverage::NotRecorded("runs carry no completion time; only landing times are compared"),
     ),
     (
         "earlier attempts of re-run CI runs",
@@ -105,7 +109,11 @@ impl View<'_> {
             Breakage::None | Breakage::AlreadyRed => Value::NotApplicable,
         };
         s.push(self.observation(M::Recovery, recovery(recovered_by), &cited));
-        s.push(self.observation(M::TimeToGreen, recovery(time_to_green), &cited));
+        s.push(self.observation(
+            M::TimeToPassingLanding,
+            recovery(time_to_passing_landing),
+            &cited,
+        ));
 
         let (reverts, cited) = match &o.reverted {
             Ok(by) => {
@@ -144,7 +152,7 @@ impl View<'_> {
                     .flat_map(|&j| self.all[j].runs.iter().copied())
                     .collect(),
             },
-            clock: (metric == MainlineMetric::TimeToGreen).then_some(Clock::GitHub),
+            clock: (metric == MainlineMetric::TimeToPassingLanding).then_some(Clock::GitCommitter),
         }
     }
 }
@@ -174,11 +182,11 @@ fn recovered_by(r: &Recovery) -> Value {
     Value::Class(if r.by_revert { "revert" } else { "fix_forward" })
 }
 
-fn time_to_green(r: &Recovery) -> Value {
-    if r.after < 0 {
+fn time_to_passing_landing(r: &Recovery) -> Value {
+    if r.landing_gap < 0 {
         return Value::Missing(Missing::ClockOrder);
     }
-    Value::Measured(r.after.saturating_mul(1000))
+    Value::Measured(r.landing_gap.saturating_mul(1000))
 }
 
 fn count(n: usize) -> Value {

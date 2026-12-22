@@ -5,8 +5,8 @@ use continuum_history::time::DAY;
 use continuum_telemetry::findings::{self, Kind};
 use continuum_telemetry::mainline;
 use continuum_telemetry::model::{
-    Basis, Clock, Config, MainlineMetric as M, Metric, Observation, Snapshot, Source, Subject,
-    Value,
+    Basis, Clock, Config, Coverage, MainlineMetric as M, Metric, Observation, Snapshot, Source,
+    Subject, Value,
 };
 use continuum_telemetry::report;
 use std::collections::BTreeMap;
@@ -35,7 +35,7 @@ fn of<'a>(s: &'a Snapshot, metric: M, sha: &str) -> &'a Observation {
 }
 
 /// Landings `a`, `b`, … one hour apart, each with the given run conclusion.
-fn built(conclusions: &[&str], reverts: &[(usize, usize)], captured_after: i64) -> Snapshot {
+fn dataset(conclusions: &[&str], reverts: &[(usize, usize)], captured_after: i64) -> Dataset {
     let sha = |i: usize| format!("{i:040x}");
     let landings: Vec<Landing> = (1..=conclusions.len())
         .map(|i| Landing {
@@ -80,7 +80,12 @@ fn built(conclusions: &[&str], reverts: &[(usize, usize)], captured_after: i64) 
         pages: Vec::new(),
         files: BTreeMap::new(),
     };
-    let data = Dataset::new(manifest, landings, runs).expect("consistent");
+    Dataset::new(manifest, landings, runs).expect("consistent")
+}
+
+/// A snapshot of [`dataset`].
+fn built(conclusions: &[&str], reverts: &[(usize, usize)], captured_after: i64) -> Snapshot {
+    let data = dataset(conclusions, reverts, captured_after);
     mainline::observe(&data, "digest", Config::default())
 }
 
@@ -113,9 +118,9 @@ fn a_regression_cites_its_records_and_the_integrated_revision() {
     assert_eq!(landings[1], sha);
     assert!(runs.contains(&50081136525));
     assert_eq!(of(&s, M::Recovery, sha).value, Value::Class("fix_forward"));
-    let green = of(&s, M::TimeToGreen, sha);
+    let green = of(&s, M::TimeToPassingLanding, sha);
     assert_eq!(green.value, Value::Measured(12_911_000));
-    assert_eq!(green.clock, Some(Clock::GitHub));
+    assert_eq!(green.clock, Some(Clock::GitCommitter));
     let Source::Mainline { landings, .. } = &green.source else {
         panic!("{:?}", green.source);
     };
@@ -186,7 +191,7 @@ fn a_recovery_cites_every_landing_up_to_the_green_one() {
     let conclusions = ["success", "failure", "failure", "success", "success"];
     let s = built(&conclusions, &[(3, 2)], 30 * DAY);
     let sha = |i: usize| format!("{i:040x}");
-    for metric in [M::Recovery, M::TimeToGreen] {
+    for metric in [M::Recovery, M::TimeToPassingLanding] {
         let want = Source::Mainline {
             landings: vec![sha(2), sha(3), sha(4)],
             runs: vec![2, 3, 4],
@@ -200,6 +205,31 @@ fn a_recovery_cites_every_landing_up_to_the_green_one() {
         panic!("mainline source");
     };
     assert_eq!(landings, &[sha(2), sha(3)]);
+}
+
+#[test]
+fn time_to_passing_landing_ignores_when_the_runs_finished() {
+    // Landings 1 h apart whose runs were last updated days later and far apart.
+    let conclusions = ["success", "failure", "success"];
+    let at = |runs: [i64; 3]| {
+        let mut data = dataset(&conclusions, &[], 30 * DAY);
+        for (run, t) in data.runs.iter_mut().zip(runs) {
+            run.created_at = Some(t - 60);
+            run.updated_at = Some(t);
+        }
+        mainline::observe(&data, "digest", Config::default())
+    };
+    let broke = format!("{:040x}", 2);
+    for runs in [[4_000, 8_000, 12_000], [4_000, 2 * DAY, 9 * DAY]] {
+        let s = at(runs);
+        let gap = of(&s, M::TimeToPassingLanding, &broke);
+        assert_eq!(gap.value, Value::Measured(3_600_000));
+        assert_eq!(gap.clock, Some(Clock::GitCommitter));
+        // The time CI took to turn green is declared absent, never estimated.
+        assert!(s.coverage.iter().any(|(area, c)| {
+            *area == "elapsed time until CI was green" && matches!(c, Coverage::NotRecorded(_))
+        }));
+    }
 }
 
 #[test]

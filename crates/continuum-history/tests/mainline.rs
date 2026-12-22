@@ -153,7 +153,7 @@ fn recovery(landing: usize, by_revert: bool, hours: Ts) -> Breakage {
     Breakage::New(Ok(Recovery {
         landing,
         by_revert,
-        after: hours * HOUR,
+        landing_gap: hours * HOUR,
     }))
 }
 
