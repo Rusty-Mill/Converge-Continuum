@@ -175,8 +175,10 @@ Unit tests cover resource arithmetic and name bounds.
   [worker-v1.md](worker-v1.md#admission)): `Admitted` → `claim`, each decision
   acted on journaled. Pool requests carry no evidence key, so reuse and
   coalescing are not exercised there.
-- Demands are stated by callers; nothing estimates or measures them, and CPU
-  and memory are not enforced on processes (validation-v1 limits).
+- Demands are stated by callers; nothing estimates them or checks them
+  against the usage each validation check records
+  ([resource-usage-v1.md](resource-usage-v1.md)), and CPU and memory are not
+  enforced on processes (validation-v1 limits).
 - Settled requests are kept in memory for prerequisite lookups; there is no
   retention.
 - Each pass is linear in the number of requests; fine for a local pool.

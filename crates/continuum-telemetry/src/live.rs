@@ -1,10 +1,11 @@
 //! Observations of the live system, projected read-only from the journal.
 //!
-//! Only events their owning crate accepts on replay are observed:
-//! [`Coordinator::load`] re-checks every `coordinator.*` transition and
-//! [`Timelines::read`] every `promotion.*` one. The ones they refuse are listed
-//! in [`Snapshot::rejected`] and skipped here. Times are the
-//! owner's own clock readings stored in the events. Failure reasons, cancellers,
+//! Only events their owning crate accepts are observed: [`Coordinator::load`]
+//! re-checks every `coordinator.*` transition, [`Timelines::read`] every
+//! `promotion.*` one, and [`EvidenceStore`] every `validation.evidence` record,
+//! which holds the resource use its runner measured. The ones they refuse are
+//! listed in [`Snapshot::rejected`] and skipped here. Times are the owner's own
+//! clock readings stored in the events. Failure reasons, cancellers,
 //! integration records and artifacts are never copied or read.
 
 use continuum_coordinator::{
@@ -13,6 +14,7 @@ use continuum_coordinator::{
 };
 use continuum_journal::{Journal, RecordedEvent, ReplayError};
 use continuum_promotion::{Phase as PromotionPhase, RecordedAt, Step, Timeline, Timelines};
+use continuum_validation::{EVIDENCE_KIND, EvidenceStore, PeakKind, Reading, Recorded};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
@@ -43,8 +45,8 @@ pub const COVERAGE: [(&str, Coverage); 8] = [
         Coverage::NotRecorded("groups are content-addressed and not journaled"),
     ),
     (
-        "resource use",
-        Coverage::NotRecorded("no CPU, memory or runner data in any event"),
+        "CPU and memory of recorded validation checks",
+        Coverage::Observed,
     ),
     (
         "model and agent cost",
@@ -85,6 +87,7 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
             ReplayError::Journal(e) => TelemetryError::Journal(e),
             ReplayError::Apply(never) => match never {},
         })?;
+    let evidence = EvidenceStore::load(journal)?;
     let mut snapshot = Snapshot::new(
         Basis::Journal {
             seq: cursor.seq,
@@ -92,7 +95,11 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
         },
         config,
     );
-    snapshot.rejected = rejected.into_iter().collect();
+    snapshot.rejected = rejected
+        .into_iter()
+        .chain(evidence.rejected().iter().copied())
+        .collect();
+    snapshot.rejected.sort_unstable();
     snapshot.coverage = COVERAGE.to_vec();
     for (id, job) in &flow.jobs {
         let phase = coordinator.job(id).map(|j| &j.phase);
@@ -111,7 +118,62 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
             clock: None,
         });
     }
+    for run in evidence.runs() {
+        usage_observations(&mut snapshot, &run);
+    }
     Ok(snapshot)
+}
+
+/// CPU and peak memory of each check of one recorded run. The two kinds of
+/// peak count different things, so each is its own metric: the one the
+/// runner's platform does not measure is not applicable, and both are missing
+/// when the record does not say which platform it was.
+fn usage_observations(s: &mut Snapshot, run: &Recorded<'_>) {
+    for result in run.results() {
+        let usage = &result.usage;
+        let peak = |kind: PeakKind| match usage.peak_kind {
+            Some(measured) if measured != kind => Value::NotApplicable,
+            _ => measured(usage.peak_bytes, 1),
+        };
+        let resident = peak(PeakKind::ProcessResident);
+        let committed = peak(PeakKind::JobCommitted);
+        for (metric, value, clock) in [
+            (
+                LiveMetric::CheckCpu,
+                measured(usage.cpu_us, 1000),
+                Some(Clock::ProcessCpu),
+            ),
+            (LiveMetric::CheckPeakResident, resident, None),
+            (LiveMetric::CheckPeakCommitted, committed, None),
+        ] {
+            s.push(Observation {
+                metric: Metric::Live(metric),
+                subject: Subject::Check {
+                    run: run.seq,
+                    check: result.name.clone(),
+                },
+                value,
+                revision: Some(hex(run.key.digest())),
+                source: Source::Journal {
+                    stream: run.stream(),
+                    events: vec![EventRef {
+                        seq: run.seq,
+                        kind: EVIDENCE_KIND,
+                        schema: run.schema,
+                    }],
+                },
+                clock,
+            });
+        }
+    }
+}
+
+/// A reading in units of `per`, rounded up so that a measured value is never zero.
+fn measured(reading: Reading, per: u64) -> Value {
+    match reading {
+        Ok(v) => Value::Measured(i64::try_from(v.get().div_ceil(per)).unwrap_or(i64::MAX)),
+        Err(why) => Value::Missing(Missing::Usage(why)),
+    }
 }
 
 fn count_landing(landings: &mut BTreeMap<String, Vec<EventRef>>, e: &RecordedEvent) {

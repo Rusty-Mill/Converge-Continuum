@@ -1,6 +1,7 @@
 //! Immutable validation evidence and the content-addressed logs it points to.
 
 use continuum_store::durable::{FsError, Linked, Staging};
+use continuum_usage::Usage;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,9 @@ pub struct CheckResult {
     /// Combined stdout and stderr.
     pub log: LogRef,
     pub elapsed_ms: u64,
+    /// CPU and memory used. Provenance: bound into nothing, never a basis for
+    /// readiness or reuse.
+    pub usage: Usage,
 }
 
 /// The immutable record of one validation run over exact [`Inputs`].

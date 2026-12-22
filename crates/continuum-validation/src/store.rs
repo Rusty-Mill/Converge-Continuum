@@ -9,19 +9,23 @@ use continuum_journal::{
     ArtifactError, ArtifactId, Command, CommandKey, Cursor, EventKind, ExpectedVersion, Journal,
     JournalError, MAX_REFS, NewEvent, Receipt, RecordedEvent, ReplayError, StreamId,
 };
+use continuum_usage::{PeakKind, Reading, Unmeasured, Usage};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
+use std::num::NonZeroU64;
 
 use crate::evidence::{Artifacts, CheckResult, Evidence, LogRef, Status, verify};
 use crate::inputs::{Inputs, ValidationKey};
 
 /// Journal event kind of a recorded run.
 pub const EVIDENCE_KIND: &str = "validation.evidence";
-/// Payload schema of [`EVIDENCE_KIND`].
-pub const EVIDENCE_SCHEMA: u16 = 1;
+/// Payload schema written for [`EVIDENCE_KIND`].
+pub const EVIDENCE_SCHEMA: u16 = 2;
+/// Still read and reused; it has no resource usage.
+const SCHEMA_WITHOUT_USAGE: u16 = 1;
 
 const RECORD_DOMAIN: &[u8] = b"converge.continuum/validation-record\0";
 
@@ -103,6 +107,29 @@ struct Record {
     finished_ms: u64,
 }
 
+/// Where one recorded run stands in the journal, and what its checks reported.
+#[derive(Clone, Copy, Debug)]
+pub struct Recorded<'a> {
+    pub key: &'a ValidationKey,
+    /// Sequence number of its event.
+    pub seq: u64,
+    /// Payload schema of its event.
+    pub schema: u16,
+    record: &'a Record,
+}
+
+impl<'a> Recorded<'a> {
+    /// The journal stream its event is on.
+    pub fn stream(&self) -> String {
+        stream_name(self.key)
+    }
+
+    /// Each check's result, in check order.
+    pub fn results(&self) -> impl Iterator<Item = &'a CheckResult> + use<'a> {
+        self.record.results.iter().map(|(result, _)| result)
+    }
+}
+
 /// The evidence projection over a journal: every recorded run by key.
 ///
 /// It borrows the journal for each call, like `continuum-authority`, so one
@@ -110,7 +137,7 @@ struct Record {
 #[derive(Debug)]
 pub struct EvidenceStore {
     cursor: Cursor,
-    records: BTreeMap<ValidationKey, Vec<Record>>,
+    records: BTreeMap<ValidationKey, Vec<Entry>>,
     /// Log SHA-256 to the journal artifact holding it, for [`JournalLogs`].
     logs: BTreeMap<[u8; 32], ArtifactId>,
     rejected: Vec<u64>,
@@ -217,7 +244,8 @@ impl EvidenceStore {
         let Some(records) = self.records.get(&inputs.key()) else {
             return Ok(None);
         };
-        for record in records.iter().rev().filter(|r| r.inputs == encoded) {
+        let newest_first = records.iter().rev().map(|entry| &entry.record);
+        for record in newest_first.filter(|r| r.inputs == encoded) {
             let evidence = Evidence {
                 inputs: inputs.clone(),
                 results: record.results.iter().map(|(r, _)| r.clone()).collect(),
@@ -242,6 +270,25 @@ impl EvidenceStore {
         Ok(self.records.get(key).map_or(0, Vec::len))
     }
 
+    /// Every recorded run as of the last call that read the journal, in journal
+    /// order, passed or not: for reporting only. Logs are not checked.
+    pub fn runs(&self) -> Vec<Recorded<'_>> {
+        let mut runs: Vec<Recorded<'_>> = self
+            .records
+            .iter()
+            .flat_map(|(key, entries)| {
+                entries.iter().map(move |entry| Recorded {
+                    key,
+                    seq: entry.seq,
+                    schema: entry.schema,
+                    record: &entry.record,
+                })
+            })
+            .collect();
+        runs.sort_unstable_by_key(|run| run.seq);
+        runs
+    }
+
     /// Journal sequence numbers of evidence events that could not be read.
     pub fn rejected(&self) -> &[u64] {
         &self.rejected
@@ -258,11 +305,11 @@ impl EvidenceStore {
     fn sync(&mut self, journal: &Journal) -> Result<(), StoreError> {
         let kind = kind()?;
         // Applied only once replay completes, so a failure changes nothing.
-        let mut fresh: Vec<(u64, Option<Admitted>)> = Vec::new();
+        let mut fresh: Vec<(u64, u16, Option<Admitted>)> = Vec::new();
         let cursor = journal
             .replay(self.cursor, |event: &RecordedEvent| {
                 if event.kind == kind {
-                    fresh.push((event.seq, admit(event)));
+                    fresh.push((event.seq, event.schema, admit(event)));
                 }
                 Ok::<(), Infallible>(())
             })
@@ -270,13 +317,18 @@ impl EvidenceStore {
                 ReplayError::Journal(e) => StoreError::Journal(e),
                 ReplayError::Apply(never) => match never {},
             })?;
-        for (seq, admitted) in fresh {
+        for (seq, schema, admitted) in fresh {
             match admitted {
                 Some((key, record)) => {
                     for (result, id) in &record.results {
                         self.logs.insert(result.log.sha256, *id);
                     }
-                    self.records.entry(key).or_default().push(record);
+                    let entry = Entry {
+                        seq,
+                        schema,
+                        record,
+                    };
+                    self.records.entry(key).or_default().push(entry);
                 }
                 None => self.rejected.push(seq),
             }
@@ -288,13 +340,18 @@ impl EvidenceStore {
 
 type Admitted = (ValidationKey, Record);
 
-/// A readable record of this schema, on the stream of the key its inputs hash
+/// An admitted record and the event that holds it.
+#[derive(Debug)]
+struct Entry {
+    seq: u64,
+    schema: u16,
+    record: Record,
+}
+
+/// A readable record of a known schema, on the stream of the key its inputs hash
 /// to, whose event references every log it names. `None` otherwise.
 fn admit(event: &RecordedEvent) -> Option<Admitted> {
-    if event.schema != EVIDENCE_SCHEMA {
-        return None;
-    }
-    let record = decode(&event.payload)?;
+    let record = decode(event.schema, &event.payload)?;
     let key = ValidationKey::of_encoding(&record.inputs);
     let on_stream = stream(&key).is_ok_and(|s| s == event.stream);
     let referenced = record
@@ -378,8 +435,11 @@ fn kind() -> Result<EventKind, StoreError> {
 
 /// `validation/<64 hex>`: one stream per key.
 fn stream(key: &ValidationKey) -> Result<StreamId, StoreError> {
-    StreamId::new(format!("validation/{}", hex(key.digest())))
-        .map_err(|_| StoreError::Invalid("stream"))
+    StreamId::new(stream_name(key)).map_err(|_| StoreError::Invalid("stream"))
+}
+
+fn stream_name(key: &ValidationKey) -> String {
+    format!("validation/{}", hex(key.digest()))
 }
 
 /// Content-derived, so recording identical evidence again is a replay.
@@ -395,12 +455,16 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// Payload, schema 1, big endian:
+// Payload, schema 2, big endian:
 // u32 len + inputs encoding | u16 len + runner | u64 started | u64 finished |
 // u32 n | n x (u16 len + name, status, 32 log sha256, u64 log len,
-//              u64 elapsed ms, 32 artifact id)
+//              u64 elapsed ms, 32 artifact id, usage)
 // status: u8 0 Passed, 1 Failed by signal, 2 Failed + i32 code, 3 TimedOut,
 //         4 Canceled, 5 LogLimit.
+// usage: u8 peak kind (0 none, 1 ProcessResident, 2 JobCommitted) |
+//        reading of CPU microseconds | reading of peak bytes
+// reading: u8 0 + nonzero u64, or u8 reason (see `reason`).
+// Schema 1 is the same without usage.
 
 fn encode(record: &Record) -> Vec<u8> {
     let mut out = Vec::with_capacity(record.inputs.len() + 128);
@@ -427,12 +491,60 @@ fn encode(record: &Record) -> Vec<u8> {
         out.extend_from_slice(&result.log.len.to_be_bytes());
         out.extend_from_slice(&result.elapsed_ms.to_be_bytes());
         out.extend_from_slice(&id.0);
+        put_usage(&mut out, &result.usage);
     }
     out
 }
 
-/// Strict: every bound checked, no trailing bytes. `None` if malformed.
-fn decode(bytes: &[u8]) -> Option<Record> {
+fn put_usage(out: &mut Vec<u8>, usage: &Usage) {
+    out.push(match usage.peak_kind {
+        None => 0,
+        Some(PeakKind::ProcessResident) => 1,
+        Some(PeakKind::JobCommitted) => 2,
+    });
+    for reading in [usage.cpu_us, usage.peak_bytes] {
+        match reading {
+            Ok(value) => {
+                out.push(0);
+                out.extend_from_slice(&value.get().to_be_bytes());
+            }
+            Err(why) => out.push(reason(why)),
+        }
+    }
+}
+
+/// Every reason a reading can be missing.
+const REASONS: [Unmeasured; 7] = [
+    Unmeasured::NotRun,
+    Unmeasured::NotRecorded,
+    Unmeasured::Unsupported,
+    Unmeasured::Killed,
+    Unmeasured::BelowRunner,
+    Unmeasured::BelowResolution,
+    Unmeasured::Refused,
+];
+
+/// The wire code of a reason; 0 is a measured value.
+const fn reason(why: Unmeasured) -> u8 {
+    match why {
+        Unmeasured::NotRun => 1,
+        Unmeasured::NotRecorded => 2,
+        Unmeasured::Unsupported => 3,
+        Unmeasured::Killed => 4,
+        Unmeasured::BelowRunner => 5,
+        Unmeasured::BelowResolution => 6,
+        Unmeasured::Refused => 7,
+    }
+}
+
+/// Strict: a known schema, every bound checked, no trailing bytes. `None` if
+/// malformed.
+fn decode(schema: u16, bytes: &[u8]) -> Option<Record> {
+    let measured = match schema {
+        EVIDENCE_SCHEMA => true,
+        SCHEMA_WITHOUT_USAGE => false,
+        _ => return None,
+    };
     let mut r = Reader(bytes);
     let len = r.u32()?;
     let inputs = r.take(len)?.to_vec();
@@ -460,11 +572,16 @@ fn decode(bytes: &[u8]) -> Option<Record> {
         };
         let elapsed_ms = r.u64()?;
         let id = ArtifactId(r.array()?);
+        let usage = match measured {
+            true => r.usage()?,
+            false => Usage::unmeasured(Unmeasured::NotRecorded),
+        };
         let result = CheckResult {
             name,
             status,
             log,
             elapsed_ms,
+            usage,
         };
         results.push((result, id));
     }
@@ -512,11 +629,37 @@ impl<'a> Reader<'a> {
         let n = usize::from(u16::from_be_bytes(self.array()?));
         String::from_utf8(self.take(n)?.to_vec()).ok()
     }
+    fn usage(&mut self) -> Option<Usage> {
+        let peak_kind = match self.u8()? {
+            0 => None,
+            1 => Some(PeakKind::ProcessResident),
+            2 => Some(PeakKind::JobCommitted),
+            _ => return None,
+        };
+        Some(Usage {
+            cpu_us: self.reading()?,
+            peak_bytes: self.reading()?,
+            peak_kind,
+        })
+    }
+    fn reading(&mut self) -> Option<Reading> {
+        match self.u8()? {
+            0 => NonZeroU64::new(self.u64()?).map(Ok),
+            code => REASONS
+                .into_iter()
+                .find(|&why| reason(why) == code)
+                .map(Err),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn measured(value: u64) -> Reading {
+        NonZeroU64::new(value).ok_or(Unmeasured::BelowResolution)
+    }
 
     fn record() -> Record {
         let result = |name: &str, status| CheckResult {
@@ -527,6 +670,11 @@ mod tests {
                 len: 3,
             },
             elapsed_ms: 12,
+            usage: Usage {
+                cpu_us: measured(1500),
+                peak_bytes: measured(1 << 30),
+                peak_kind: Some(PeakKind::JobCommitted),
+            },
         };
         Record {
             inputs: b"inputs".to_vec(),
@@ -553,14 +701,44 @@ mod tests {
     fn payload_round_trips_and_rejects_damage() {
         let record = record();
         let bytes = encode(&record);
-        let back = decode(&bytes).expect("decode");
+        let back = decode(EVIDENCE_SCHEMA, &bytes).expect("decode");
         assert_eq!(encode(&back), bytes);
         assert_eq!(back.results, record.results);
         let mut longer = bytes.clone();
         longer.push(0);
-        assert!(decode(&longer).is_none(), "trailing byte");
+        assert!(decode(EVIDENCE_SCHEMA, &longer).is_none(), "trailing byte");
         for cut in 0..bytes.len() {
-            assert!(decode(&bytes[..cut]).is_none(), "truncated at {cut}");
+            assert!(
+                decode(EVIDENCE_SCHEMA, &bytes[..cut]).is_none(),
+                "truncated at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_missing_reason_round_trips_and_a_measured_zero_is_refused() {
+        for why in REASONS {
+            for peak_kind in [None, Some(PeakKind::ProcessResident)] {
+                let usage = Usage {
+                    peak_kind,
+                    ..Usage::unmeasured(why)
+                };
+                let mut bytes = Vec::new();
+                put_usage(&mut bytes, &usage);
+                assert_eq!(Reader(&bytes).usage(), Some(usage));
+            }
+        }
+        let zero = [&[0u8, 0][..], &[0; 8], &[1]].concat();
+        assert_eq!(Reader(&zero).usage(), None, "measured zero");
+        assert_eq!(Reader(&[0, 8, 1]).usage(), None, "unknown reason");
+        assert_eq!(Reader(&[3, 1, 1]).usage(), None, "unknown peak kind");
+    }
+
+    #[test]
+    fn schemas_are_never_read_as_each_other() {
+        let bytes = encode(&record());
+        for schema in [0, SCHEMA_WITHOUT_USAGE, 3] {
+            assert!(decode(schema, &bytes).is_none(), "schema {schema}");
         }
     }
 }
