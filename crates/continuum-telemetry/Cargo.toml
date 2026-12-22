@@ -19,8 +19,10 @@ continuum-application = { path = "../continuum-application" }
 continuum-authority = { path = "../continuum-authority" }
 continuum-closure = { path = "../continuum-closure" }
 continuum-git = { path = "../continuum-git" }
+continuum-group = { path = "../continuum-group" }
 continuum-kernel = { path = "../continuum-kernel" }
 continuum-ports = { path = "../continuum-ports" }
 continuum-store = { path = "../continuum-store" }
+continuum-transaction = { path = "../continuum-transaction" }
 continuum-validation = { path = "../continuum-validation" }
 continuum-worktree = { path = "../continuum-worktree" }
