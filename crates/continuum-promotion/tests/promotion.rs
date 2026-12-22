@@ -353,6 +353,30 @@ fn only_the_validated_group_is_promoted_and_a_refusal_records_nothing() {
         Err(PromotionError::Ungrouped)
     ));
 
+    // Evidence bound to a group of the same transaction elsewhere: the target
+    // names its versions and branch, but not its repository or base.
+    let elsewhere = RepositoryId::new("repo:elsewhere").expect("repository");
+    let moved_base = f.candidate("c2");
+    for group in [
+        group_in(elsewhere, "T-bot", &f.base, &f.change, &[]),
+        group_of("T-bot", &moved_base, &f.change, &[]),
+    ] {
+        let inputs = bind_group(&f.ungrouped, &group);
+        let evidence = run(&f._worktree, &inputs, &f.artifacts, &stop).expect("run");
+        assert!(evidence.passed());
+        assert!(matches!(
+            f.prepare_as(
+                "bot",
+                target.clone(),
+                grant,
+                &group,
+                &inputs,
+                Some(&evidence)
+            ),
+            Err(PromotionError::Mismatch("group base"))
+        ));
+    }
+
     // Not even an audited authorization decision was written.
     assert_eq!(f.journal.head(), before);
     f.prepare_with(target, grant, Some(&evidence))

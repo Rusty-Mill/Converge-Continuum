@@ -126,13 +126,7 @@ impl Agent {
         )
         .expect("bind");
         let group = group_of(&format!("T-{name}"), &repo.oid(main), &change, &[]);
-        let applied = (change.id().clone(), group.pins()[0].clone());
-        let provenance = Provenance {
-            group: group.id(),
-            closure: closure.id().clone(),
-            applied: vec![applied],
-        };
-        let inputs = ungrouped.clone().in_group(&provenance).expect("in group");
+        let inputs = bind_group(&ungrouped, &group);
         let evidence = run(&worktree, &inputs, artifacts, &AtomicBool::new(false)).expect("run");
         assert!(evidence.passed());
         Self {
@@ -149,6 +143,18 @@ impl Agent {
     }
 }
 
+/// `inputs` bound to the one-transaction `group`. The provenance is stated, not
+/// materialized, so a test can bind a group for another repository or base.
+pub fn bind_group(inputs: &Inputs, group: &Group) -> Inputs {
+    let pin = group.pins()[0].clone();
+    let provenance = Provenance {
+        group: group.id(),
+        closure: inputs.closure().clone(),
+        applied: vec![(inputs.members()[0].clone(), pin)],
+    };
+    inputs.clone().in_group(&provenance).expect("in group")
+}
+
 /// A group of version 1 of one transaction, carrying `change` onto `base` of
 /// `main` and requiring `checks`.
 pub fn group_of(
@@ -157,8 +163,19 @@ pub fn group_of(
     change: &PublishedChange,
     checks: &[&str],
 ) -> Group {
+    group_in(repo_id(), transaction, base, change, checks)
+}
+
+/// [`group_of`] in `repository`.
+pub fn group_in(
+    repository: RepositoryId,
+    transaction: &str,
+    base: &GitObjectId,
+    change: &PublishedChange,
+    checks: &[&str],
+) -> Group {
     let target = TransactionTarget {
-        repository: repo_id(),
+        repository: repository.clone(),
         branch: continuum_transaction::Branch::new("refs/heads/main").expect("ref"),
         base: base.clone(),
     };
@@ -166,7 +183,7 @@ pub fn group_of(
     let checks = checks.iter().map(|c| CheckName::new(*c).expect("check"));
     let manifest = Manifest::new(membership, checks, []).expect("manifest");
     let version = TransactionVersion {
-        repository: repo_id(),
+        repository,
         id: TransactionId::new(transaction).expect("tx"),
         version: Version::FIRST,
         digest: manifest.digest(),
