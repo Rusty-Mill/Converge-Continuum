@@ -168,7 +168,11 @@ log limit (see [validation-v1.md](validation-v1.md#running)).
 ## Restart
 
 The coordinator rebuilds from the journal. A new pool deletes `attempt-*`
-directories left in its scratch directory. A job a dead pool left `Claimed` or
+directories left in its scratch directory. One that a process of the old pool
+still has open (Windows refuses to delete it) does not stop the pool: it is
+listed by `Pool::leftovers()` and each step tries again, as for the workspace of
+any settled attempt. The list means deferred deletion, not proof of an open
+handle: Windows reports a permanent permission problem the same way. Attempt numbers only grow, so a leftover is never reused. A job a dead pool left `Claimed` or
 `Executing` keeps its lease until it runs out; then `expire` requeues it and a
 worker runs the next attempt. A dropped pool sets every running attempt's
 cancel flag and does not join threads.
@@ -192,7 +196,8 @@ worktrees and real processes, with test workers wrapping `LocalWorker`:
 - cancellation kills the running check and discards the result;
 - a panicking worker fails its attempt and the slot runs the next one;
 - restart: a new pool clears the leftover workspace, waits for the old lease,
-  then completes the job;
+  then completes the job; on Windows, a leftover held open is cleared by the
+  first step after it is released;
 - tampered logs refused and not recorded; evidence for other inputs refused;
 - every exit path journals its release (passed, failed for good, aborted then
   retried, expired, crashed, cancelled running or waiting) and the validation

@@ -399,3 +399,79 @@ fn planning_alone_gives_the_same_candidate_and_no_worktree() {
     assert_eq!(worktree.candidate(), &planned);
     worktree.remove().expect("remove");
 }
+
+/// Removal waits for a registration in progress, held open here at the point
+/// where Git has created another worktree's `commondir` but not written it.
+#[test]
+fn removal_waits_for_a_half_written_registration() {
+    let repo = Repo::new();
+    let m0 = repo.commit(None, &[put("100644", "a.txt", b"a0\n")]);
+    let feature = repo.commit(Some(&m0), &[put("100644", "a.txt", b"a1\n")]);
+    repo.set_main(&m0);
+    let change = repo.change(&feature, &[]);
+    let closure = resolve(
+        &Memory::with(&[&change]),
+        &repo.target(&m0),
+        &[change.id().clone()],
+    )
+    .expect("closure");
+    let worktree = prepare(&repo.dir(), &repo.scratch(), &closure).expect("prepare");
+
+    let git_dir = repo.dir().join(".git");
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(git_dir.join("continuum-worktree.lock"))
+        .expect("lock file");
+    lock.lock().expect("lock");
+    let other = git_dir.join("worktrees").join("other");
+    std::fs::create_dir(&other).expect("registration");
+    let gitdir = repo.scratch().join("other").join(".git");
+    std::fs::write(
+        other.join("gitdir"),
+        gitdir.to_str().expect("UTF-8").replace('\\', "/"),
+    )
+    .expect("gitdir");
+    std::fs::write(other.join("HEAD"), &m0).expect("HEAD");
+    std::fs::write(other.join("commondir"), b"").expect("commondir");
+
+    let removal = std::thread::spawn(move || worktree.remove());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!removal.is_finished(), "removal must wait for the lock");
+    std::fs::write(other.join("commondir"), b"../..\n").expect("commondir");
+    lock.unlock().expect("unlock");
+    removal.join().expect("join").expect("remove");
+}
+
+/// `git worktree add` and `remove` read every registered worktree's files, so
+/// unserialized ones fail on each other's half-written registrations.
+#[test]
+fn concurrent_candidates_in_one_repository_do_not_race() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 25;
+    let repo = Repo::new();
+    let m0 = repo.commit(None, &[put("100644", "a.txt", b"a0\n")]);
+    let feature = repo.commit(Some(&m0), &[put("100644", "a.txt", b"a1\n")]);
+    repo.set_main(&m0);
+    let change = repo.change(&feature, &[]);
+    let closure = resolve(
+        &Memory::with(&[&change]),
+        &repo.target(&m0),
+        &[change.id().clone()],
+    )
+    .expect("closure");
+
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                for round in 0..ROUNDS {
+                    let worktree = prepare(&repo.dir(), &repo.scratch(), &closure)
+                        .unwrap_or_else(|e| panic!("prepare, round {round}: {e}"));
+                    worktree
+                        .remove()
+                        .unwrap_or_else(|e| panic!("remove, round {round}: {e}"));
+                }
+            });
+        }
+    });
+    assert_eq!(repo.worktrees(), 1, "only the main worktree is left");
+}
