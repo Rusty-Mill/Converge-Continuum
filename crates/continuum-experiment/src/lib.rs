@@ -9,10 +9,16 @@
 //! the baseline on the same workload, and expresses the results as
 //! `continuum-bench` series compared with `Frozen::series`.
 //!
+//! [`contention`] models how parallel validations slow each other, from pinned
+//! measurements, and [`contention_trial`] reruns the protocol with that model
+//! (Mill Board #1933, `docs/contention-model-v1.md`).
+//!
 //! Nothing here touches a live scheduler, the worker pool, authority or any
 //! policy in use: a verdict is a report, never a change.
 #![forbid(unsafe_code)]
 
+pub mod contention;
+pub mod contention_trial;
 pub mod protocol;
 pub mod run;
 pub mod sim;

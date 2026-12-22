@@ -27,7 +27,9 @@ time. Every job is a one-slot validation run, so the treatment is the only
 thing that changes:
 
 - **Arrivals and costs** come from the workload. A run takes its gate cost
-  whatever else is running, because the simulator has **no contention model**.
+  whatever else is running: this report uses **no contention model**. #1933
+  added one as an explicit setting and reran every arm with it; see
+  [contention-model-v1.md](contention-model-v1.md) for what changes.
 - **Overlap.** In `Locked` mode each footprint key is an exclusive scheduler
   lock, so overlapping jobs never run at the same time. In `Speculative` mode
   there are no locks. When a job passes, every running job that shares a key
@@ -121,7 +123,9 @@ On top of the nine #919 declared confounders:
 
 1. **No contention model.** Run cost does not depend on concurrency, so
    speculative parallelism is judged only on waste and fairness, never on
-   slowed runs.
+   slowed runs. With measured contention its median win on overlapping work
+   disappears when each validation uses every core
+   ([contention-model-v1.md](contention-model-v1.md)).
 2. **Overlap in the historical workload is sampled.** Only the 18 pairs the
    #992 replay tested as `overlapping` become keys. Other real overlaps are
    invisible, so speculation's historical waste is a lower bound.
@@ -138,5 +142,6 @@ On top of the nine #919 declared confounders:
 - A cost predictor, learned from pre-run features, evaluated against the
   `cost-oracle` bound with this protocol.
 - A contention model measured on the local worker pool, before any further
-  parallelism trial.
+  parallelism trial. Done in #1933, for one host:
+  [contention-model-v1.md](contention-model-v1.md).
 - A live A/B trial of any candidate, which needs its own explicit permission.

@@ -1,8 +1,10 @@
 //! Discrete-event simulation of the #920 scheduler over a list of jobs. Pure.
 //!
-//! Every job is a one-slot validation run whose cost is fixed by the workload:
-//! the simulator has no contention model, so a run takes the same time however
-//! many run beside it. Two modes decide how overlapping jobs are kept apart:
+//! Every job is a one-slot validation run whose cost, the time it takes alone,
+//! is fixed by the workload. How runs slow each other is an explicit
+//! [`Contention`] setting: [`simulate`] uses none, so a run takes the same time
+//! however many run beside it, and [`simulate_with`] takes a measured model.
+//! Two modes decide how overlapping jobs are kept apart:
 //!
 //! - [`Mode::Locked`]: each footprint key is an exclusive scheduler lock, so
 //!   two jobs sharing a key never run at once (the deterministic baseline).
@@ -13,6 +15,7 @@
 //! Correctness is checked, not assumed: every job passes exactly once, no class
 //! exceeds its budget, locked runs never overlap, and no pass is stale.
 
+use crate::contention::{ALONE, Contention};
 use continuum_scheduler::{
     Class, Decision, Finished, Lock, Millis, Policy, Priority, Request, RequestId, Resources,
     Scheduler, Workstream,
@@ -79,6 +82,11 @@ pub struct Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Scheduler(continuum_scheduler::Error),
+    /// The policy can run more validations at once than the contention model
+    /// was measured for.
+    Unmeasured {
+        running: u32,
+    },
     /// The event loop exceeded its step bound (a scheduler that never drains).
     Stalled {
         steps: u64,
@@ -89,6 +97,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Scheduler(e) => write!(f, "scheduler: {e}"),
+            Error::Unmeasured { running } => write!(
+                f,
+                "the contention model has no slowdown for {running} runs at once"
+            ),
             Error::Stalled { steps } => write!(f, "simulation stalled after {steps} steps"),
         }
     }
@@ -129,9 +141,22 @@ fn request(job: &Job, mode: Mode) -> Result<Request, Error> {
     })
 }
 
+/// Work is counted in this many units per millisecond of a run alone, so that
+/// progress under contention stays in integers.
+const UNITS: u64 = 1_000_000;
+
 struct Running {
     start: Millis,
-    end: Millis,
+    /// Work left, in [`UNITS`].
+    left: u64,
+}
+
+/// Units each run completes per millisecond while `running` run at once.
+fn speed(contention: &Contention, running: usize) -> Result<u64, Error> {
+    let slowdown = contention.at(running).ok_or(Error::Unmeasured {
+        running: u32::try_from(running).unwrap_or(u32::MAX),
+    })?;
+    Ok((UNITS * ALONE / slowdown).max(1))
 }
 
 struct State<'a> {
@@ -170,12 +195,12 @@ impl State<'_> {
             id,
             Running {
                 start: now,
-                end: now.saturating_add(job.cost_ms),
+                left: job.cost_ms.saturating_mul(UNITS),
             },
         );
     }
 
-    fn pass(&mut self, job: &Job, run: &Running) {
+    fn pass(&mut self, job: &Job, run: &Running, now: Millis) {
         let stale = self
             .passed_at
             .iter()
@@ -187,18 +212,30 @@ impl State<'_> {
                 .violations
                 .push(format!("job {} passed on a stale base", job.index));
         }
-        if self.passed_at.insert(job.index, run.end).is_some() {
+        if self.passed_at.insert(job.index, now).is_some() {
             self.out
                 .violations
                 .push(format!("job {} passed twice", job.index));
         }
-        self.out.latency.insert(job.index, run.end - job.arrival_ms);
-        self.out.useful_ms += run.end - run.start;
+        self.out.latency.insert(job.index, now - job.arrival_ms);
+        self.out.useful_ms += now - run.start;
     }
 }
 
-/// Simulates `jobs` (sorted by arrival) under `policy` and `mode`.
+/// Simulates `jobs` under `policy` and `mode`, runs never slowing each other.
 pub fn simulate(policy: &Policy, jobs: &[Job], mode: Mode) -> Result<Outcome, Error> {
+    simulate_with(policy, jobs, mode, &Contention::None)
+}
+
+/// Simulates `jobs` under `policy` and `mode`, runs slowing each other as
+/// `contention` says. Whenever the number running changes, every run's speed
+/// changes with it.
+pub fn simulate_with(
+    policy: &Policy,
+    jobs: &[Job],
+    mode: Mode,
+    contention: &Contention,
+) -> Result<Outcome, Error> {
     let mut scheduler = Scheduler::new(policy.clone())?;
     let mut pending: Vec<(&Job, Request)> = jobs
         .iter()
@@ -233,13 +270,25 @@ pub fn simulate(policy: &Policy, jobs: &[Job], mode: Mode) -> Result<Outcome, Er
         if state.running.len() > policy.validation.slots as usize {
             state.out.violations.push(format!("over budget at {now}"));
         }
-        let next_end = state.running.values().map(|r| r.end).min();
+        let speed = match state.running.len() {
+            0 => UNITS,
+            running => speed(contention, running)?,
+        };
+        let next_end = state
+            .running
+            .values()
+            .map(|r| now.saturating_add(r.left.div_ceil(speed)))
+            .min();
         let next_arrival = pending.last().map(|(j, _)| j.arrival_ms);
-        now = match (next_end, next_arrival) {
+        let next = match (next_end, next_arrival) {
             (Some(e), Some(a)) => e.min(a),
             (Some(t), None) | (None, Some(t)) => t,
             (None, None) => return Ok(finish(state, jobs, &scheduler, now)),
         };
+        for run in state.running.values_mut() {
+            run.left = run.left.saturating_sub((next - now).saturating_mul(speed));
+        }
+        now = next;
         complete_due(&mut state, &mut scheduler, now, mode)?;
     }
     Err(Error::Stalled { steps: bound })
@@ -254,7 +303,7 @@ fn complete_due(
     let due: Vec<RequestId> = state
         .running
         .iter()
-        .filter(|(_, r)| r.end <= now)
+        .filter(|(_, r)| r.left == 0)
         .map(|(id, _)| *id)
         .collect();
     for id in due {
@@ -263,7 +312,7 @@ fn complete_due(
             continue;
         };
         scheduler.finish(&id, Finished::Passed)?;
-        state.pass(job, &run);
+        state.pass(job, &run, now);
         if mode == Mode::Speculative {
             abort_stale(state, scheduler, job, now)?;
         }
@@ -320,6 +369,7 @@ fn finish(mut state: State<'_>, jobs: &[Job], scheduler: &Scheduler, now: Millis
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contention::Slowdowns;
 
     fn policy(slots: u32) -> Policy {
         Policy {
@@ -399,5 +449,43 @@ mod tests {
             simulate(&policy(1), &jobs, Mode::Locked),
             Err(Error::Scheduler(_))
         ));
+    }
+
+    fn slowed(permille: &[u64]) -> Contention {
+        Contention::Measured(Slowdowns::new("test", permille.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn contention_slows_only_the_time_runs_share() {
+        // Alone until 40, then at half speed together: job 0 has 60 left, so it
+        // ends at 160; job 1 then has 40 left alone and ends at 200.
+        let jobs = [job(0, 0, 100, &["a"]), job(1, 40, 100, &["b"])];
+        let run = |c: &Contention| simulate_with(&policy(2), &jobs, Mode::Locked, c).unwrap();
+        let out = run(&slowed(&[1000, 2000]));
+        assert!(out.violations.is_empty(), "{:?}", out.violations);
+        assert_eq!(out.latency, [(0, 160), (1, 160)].into());
+        assert_eq!(out.useful_ms, 320);
+        assert_eq!(run(&slowed(&[1000, 1000])), run(&Contention::None));
+    }
+
+    #[test]
+    fn serialized_runs_do_not_slow_each_other() {
+        let jobs = [job(0, 0, 100, &["hot"]), job(1, 0, 100, &["hot"])];
+        let model = slowed(&[1000, 2000]);
+        let out = simulate_with(&policy(2), &jobs, Mode::Locked, &model).unwrap();
+        assert_eq!(out.latency, [(0, 100), (1, 200)].into());
+        let out = simulate_with(&policy(2), &jobs, Mode::Speculative, &model).unwrap();
+        // Both pass at 200 at the earliest: speculation wastes a slowed run.
+        assert_eq!(out.wasted_ms, 200);
+        assert_eq!(out.latency, [(0, 200), (1, 300)].into());
+    }
+
+    #[test]
+    fn a_level_without_a_measurement_is_refused() {
+        let jobs = [job(0, 0, 1, &["a"]), job(1, 0, 1, &["b"])];
+        assert_eq!(
+            simulate_with(&policy(2), &jobs, Mode::Locked, &slowed(&[1000])),
+            Err(Error::Unmeasured { running: 2 })
+        );
     }
 }
