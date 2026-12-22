@@ -101,7 +101,7 @@ struct Entry {
 pub struct Journal {
     root: PathBuf,
     file: File,
-    _lock: File,
+    _lock: WriterLock,
     artifacts: ArtifactStore,
     end: u64,
     head: Cursor,
@@ -740,7 +740,23 @@ fn create_layout(root: &Path) -> Result<(), JournalError> {
     Ok(())
 }
 
-fn lock(path: &Path) -> Result<File, JournalError> {
+/// The writer's exclusive OS lock, released when dropped.
+///
+/// Closing the file is not enough on Unix: the lock belongs to the open file
+/// description, and a child process that another thread is spawning holds a copy
+/// of the descriptor until its `exec`. Until then the lock would outlive the
+/// journal, and a reopen would fail with `Locked`.
+#[derive(Debug)]
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // On failure the lock still goes with the last copy of the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(path: &Path) -> Result<WriterLock, JournalError> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -748,7 +764,7 @@ fn lock(path: &Path) -> Result<File, JournalError> {
         .open(path)
         .map_err(io_err("open lock", path))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(WriterLock(file)),
         Err(TryLockError::WouldBlock) => Err(JournalError::Locked {
             path: path.to_path_buf(),
         }),
@@ -822,6 +838,27 @@ mod tests {
             Err(JournalError::Corrupt { reason, .. }) => reason,
             other => panic!("expected corruption, got {other:?}"),
         }
+    }
+
+    /// A child process being spawned holds a copy of the lock's descriptor until
+    /// its `exec`; the clone stands in for it.
+    #[test]
+    fn dropping_the_journal_unlocks_it_while_a_copy_of_the_lock_is_open() {
+        let dir = std::env::temp_dir().join(format!("journal-lock-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let root = dir.join("j");
+        let journal = Journal::open(&root).expect("create").0;
+        let copy = journal._lock.0.try_clone().expect("clone");
+        assert!(matches!(
+            Journal::open(&root),
+            Err(JournalError::Locked { .. })
+        ));
+        drop(journal);
+        let reopened = Journal::open(&root).map(|_| ());
+        drop(copy);
+        let _ = fs::remove_dir_all(&dir);
+        reopened.expect("reopen");
     }
 
     #[test]
