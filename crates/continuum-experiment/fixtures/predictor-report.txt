@@ -1,0 +1,58 @@
+cost predictor trial (continuum-experiment/predictor/v1), Mill Board #1932
+protocol: #922 baseline policy, guardrails, win rule and rollback (docs/policy-experiments-v1.md)
+cost-predictor priority: 3 - quartile of predicted gate cost among training gate costs
+synthetic: trained on design seeds [92101, 92102], judged on holdout seeds [92201, 92202, 92203, 92204, 92205, 92206, 92207, 92208]
+historical: trained on the first half of the cohort by merge-queue entry (0 dropped: cost not known before the holdout starts), judged on the second half
+
+== model, synthetic (96 training jobs, 384 holdout jobs)
+  training cross-validated mean abs error s: median 486, footprint 502, commits 486, pr-ci 486
+  uses no feature: none beat the median, so every job gets the same priority
+  training cost quartiles s [473, 554, 735]
+  holdout mean abs error s: model 360, training median 360; 113/384 jobs got the priority their real cost would earn
+
+== model, historical (104 training jobs, 104 holdout jobs)
+  training cross-validated mean abs error s: median 546, footprint 550, commits 550, pr-ci 497
+  uses pr-ci: cuts [508, 619, 1185] predict s [526, 560, 554, 1327]
+  training cost quartiles s [525, 575, 811]
+  holdout mean abs error s: model 244, training median 243; 23/104 jobs got the priority their real cost would earn
+
+== disjoint x1 (holdout)
+  arm                p50 s   p90 s  maxwait   wins trips  verdict
+  baseline             579    1948     2452      -     -  reference
+  cost-oracle          575    1832     1953    4/8     0  no effect (keep baseline)
+  cost-predictor       579    1948     2452    0/8     0  no effect (keep baseline)
+
+== disjoint x4 (holdout)
+  arm                p50 s   p90 s  maxwait   wins trips  verdict
+  baseline            1115    3533     5321      -     -  reference
+  cost-oracle          981    3675     5321    6/8     0  candidate (needs a live-trial permission)
+  cost-predictor      1115    3533     5321    0/8     0  no effect (keep baseline)
+
+== overlapping x1 (holdout)
+  arm                p50 s   p90 s  maxwait   wins trips  verdict
+  baseline            1263    4121     6568      -     -  reference
+  cost-oracle         1080    3774     6568    5/8     0  no effect (keep baseline)
+  cost-predictor      1263    4121     6568    0/8     0  no effect (keep baseline)
+
+== overlapping x4 (holdout)
+  arm                p50 s   p90 s  maxwait   wins trips  verdict
+  baseline            4874   11319    14783      -     -  reference
+  cost-oracle         3842   11387    14783    6/8     0  candidate (needs a live-trial permission)
+  cost-predictor      4874   11319    14783    0/8     0  no effect (keep baseline)
+
+== historical x1 (holdout)
+  arm                p50 s   p90 s  maxwait   wins trips  verdict
+  baseline             485     886     1627      -     -  reference
+  cost-oracle          485     886     1627    0/1     0  no effect (keep baseline)
+  cost-predictor       485     886     1627    0/1     0  no effect (keep baseline)
+
+== historical x4 (holdout)
+  arm                p50 s   p90 s  maxwait   wins trips  verdict
+  baseline             501    2318     2822      -     -  reference
+  cost-oracle          501    2082     3185    0/1     0  no effect (keep baseline)
+  cost-predictor       501    2318     3047    0/1     0  no effect (keep baseline)
+
+== overall verdicts (holdout)
+  cost-oracle      candidate (needs a live-trial permission); oracle: knows each run's cost in advance; bounds what a cost predictor could give, not deployable
+  cost-predictor   no effect (keep baseline)
+  baseline         retained: nothing here changes production scheduling
