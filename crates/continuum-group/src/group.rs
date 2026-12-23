@@ -4,7 +4,9 @@
 use continuum_closure::{Closure, ClosureId};
 use continuum_kernel::{ChangeId, GitObjectId, GitPath};
 use continuum_ports::{GroupDefinition, MAX_GROUP_MEMBERS, RepositoryId, TransactionId, Version};
-use continuum_transaction::{Branch, CheckName, ManifestDigest, PolicyRef, TransactionVersion};
+use continuum_transaction::{
+    Branch, CheckName, Manifest, ManifestDigest, PolicyRef, TransactionVersion,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -126,6 +128,15 @@ pub struct Group {
     sequence: Vec<(ChangeId, usize)>,
     checks: BTreeSet<CheckName>,
     policies: BTreeSet<PolicyRef>,
+    /// The pinned manifests, in pin order: what the group is rebuilt from.
+    manifests: Vec<Manifest>,
+}
+
+/// One member as a group sees it: a pin and the manifest it names.
+pub(crate) struct Member<'a> {
+    pub transaction: &'a TransactionId,
+    pub version: Version,
+    pub manifest: &'a Manifest,
 }
 
 impl Group {
@@ -139,26 +150,44 @@ impl Group {
         combination: Combination,
         members: &[TransactionVersion],
     ) -> Result<Self, GroupError> {
+        for member in members {
+            if member.manifest.digest() != member.digest {
+                return Err(GroupError::DigestMismatch(member.id.clone()));
+            }
+            if member.repository != member.manifest.target().repository {
+                return Err(GroupError::MixedTarget(member.id.clone()));
+            }
+        }
+        let members = members.iter().map(|m| Member {
+            transaction: &m.id,
+            version: m.version,
+            manifest: &m.manifest,
+        });
+        Self::of_members(combination, members.collect())
+    }
+
+    /// [`Group::assemble`] over members whose manifests are already known to be
+    /// the ones they name.
+    pub(crate) fn of_members(
+        combination: Combination,
+        mut members: Vec<Member<'_>>,
+    ) -> Result<Self, GroupError> {
         if members.is_empty() || members.len() > MAX_GROUP_MEMBERS {
             return Err(GroupError::MemberCount(members.len()));
         }
-        let mut members: Vec<&TransactionVersion> = members.iter().collect();
         if combination == Combination::Compatible {
-            members.sort_by(|a, b| a.id.cmp(&b.id));
+            members.sort_by(|a, b| a.transaction.cmp(b.transaction));
         }
         let target = members[0].manifest.target();
         let mut seen = BTreeSet::new();
         let mut carried = BTreeSet::new();
         let mut sequence = Vec::new();
         for (index, member) in members.iter().enumerate() {
-            if !seen.insert(&member.id) {
-                return Err(GroupError::DuplicateTransaction(member.id.clone()));
+            if !seen.insert(member.transaction) {
+                return Err(GroupError::DuplicateTransaction(member.transaction.clone()));
             }
-            if member.manifest.digest() != member.digest {
-                return Err(GroupError::DigestMismatch(member.id.clone()));
-            }
-            if member.manifest.target() != target || member.repository != target.repository {
-                return Err(GroupError::MixedTarget(member.id.clone()));
+            if member.manifest.target() != target {
+                return Err(GroupError::MixedTarget(member.transaction.clone()));
             }
             for change in member.manifest.membership().changes() {
                 if !carried.insert(change.clone()) {
@@ -176,9 +205,9 @@ impl Group {
         let pins: Vec<Pin> = members
             .iter()
             .map(|m| Pin {
-                transaction: m.id.clone(),
+                transaction: m.transaction.clone(),
                 version: m.version,
-                manifest: m.digest,
+                manifest: m.manifest.digest(),
             })
             .collect();
         let mut group = Self {
@@ -199,6 +228,7 @@ impl Group {
                 .flat_map(|m| m.manifest.policies())
                 .cloned()
                 .collect(),
+            manifests: members.iter().map(|m| m.manifest.clone()).collect(),
         };
         group.id = GroupId(
             Sha256::new()
@@ -249,6 +279,11 @@ impl Group {
     /// Policies the members name, as a union.
     pub fn policies(&self) -> &BTreeSet<PolicyRef> {
         &self.policies
+    }
+
+    /// Each pin with the manifest it names, in pin order.
+    pub(crate) fn members(&self) -> impl Iterator<Item = (&Pin, &Manifest)> {
+        self.pins.iter().zip(&self.manifests)
     }
 
     /// The Integration port's view: exact transaction versions, in pin order.

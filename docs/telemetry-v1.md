@@ -50,7 +50,9 @@ fairness, cost, outcome), so different sources can be compared by role.
 
 Only events that their owning crate accepts are observed. `Coordinator::load`
 re-checks every `coordinator.*` transition and
-`continuum_promotion::Timelines::read` every `promotion.*` one. Resource use
+`continuum_promotion::Timelines::read` every `promotion.*` one;
+`Applications::load` and `Groups::load` re-check every `application.*` and
+`group.*` event. Resource use
 comes from the `validation.evidence` events that `EvidenceStore` accepts. The
 refused or unreadable ones are listed in the snapshot's `rejected` and never
 observed.
@@ -72,12 +74,20 @@ observed.
 | `promotion_attempts` | promotion | conditional ref updates recorded, citing the intent and each attempt |
 | `intent_to_outcome` | promotion | intent to the final outcome, citing both and the events that time them; `open` until one is recorded, `untimed` for events written before promotion stored times, `clock_order` if its clock went back |
 | `merge_landings` | stream | `merge.landed` events |
+| `application_outcome` | stream | how the attempt ended: `applied`, `conflicted`, `failed` or `stale_base` |
+| `application_retry` | stream | 1 when the attempt retries another, citing both events, else 0; directly observed rework |
+| `group_transactions`, `group_changes` | stream | transactions the group pins and changes it carries |
 | `reported_input_tokens`, `reported_output_tokens`, `reported_cache_read_tokens`, `reported_cache_write_tokens`, `reported_cost` | change, purpose and model | what agents reported spending ([agent-cost-v1.md](agent-cost-v1.md)); `not_reported` for a transaction's member without a report |
 
 A promotion's subject is its journal stream, `promotion/<operation id>`, and
 its revision is the candidate commit. The outcome is what promotion's own
 replay concludes (`promotion-v1.md`, "Phases"); a promotion confirmed with zero
 attempts was found already landed.
+
+An application's or group's subject is its journal stream, which names its
+identity; the revision is the application's closure or the group itself. The
+conflict and stale-base rates are the class counts of `application_outcome`.
+These events carry no time, so nothing here times an application.
 
 A check's subject is the journal sequence of its evidence record and its name.
 A reading the runner could not take is `missing` with the reason in
@@ -90,8 +100,8 @@ Attempt subjects name the worker that held the lease, which gives fairness
 readiness order. The coordinator has no priorities by design; Mill Board
 remains the work authority, so `bypassed` describes callers' choices.
 
-Failure and unknown-outcome reasons, canceller names, integration record names and evidence
-artifacts are never copied: reasons are free text and could carry secrets.
+Failure and unknown-outcome reasons, canceller names, application actors,
+conflicting paths, integration record names and evidence artifacts are never copied: reasons are free text and could carry secrets.
 History records already hold only identities, times and outcomes (no bodies,
 logins or logs).
 
@@ -114,13 +124,12 @@ missing values and limits are in
 Each snapshot lists what it observes and what it cannot, so an absent measure
 reads as absent rather than zero:
 
-- Observed: coordinator jobs and attempts; promotion operations; CPU and memory
+- Observed: coordinator jobs and attempts; promotion operations; application
+  attempts and integration groups, as far as the host records them
+  (`application-v1.md`, `integration-group-v1.md`); CPU and memory
   of recorded validation checks; PRs, merge queue and CI runs.
 - Reported only: model and agent cost, by the agents themselves.
 - Counted only: merge landings.
-- Not recorded by any source: application attempts and integration groups
-  (pure and content-addressed, not journaled).
-  Recording them needs new events from their owners, under their own cards.
 - In its own source only: correctness after integration. Neither the journal nor
   a history dataset records it, so their snapshots still list it as not
   recorded; a mainline snapshot observes it.
@@ -181,7 +190,8 @@ and population, so the table is descriptive only.
 ## Limitations
 
 - Live coverage is what the journal holds today: coordinator jobs and
-  promotions fully, merges by count. Applications and groups are not journaled.
+  promotions fully, merges by count. An application attempt or group the host did not record
+  is not seen, so a rate is over recorded attempts.
 - Earlier builds stored no `promotion.time` events, so `intent_to_outcome` is
   `untimed` for an operation whose intent or outcome one of them wrote.
 - CPU and memory cover recorded validation checks only: a canceled run leaves

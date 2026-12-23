@@ -71,6 +71,7 @@ The repository holds a Cargo workspace (`kernel`, `app` depending on `kernel`,
    `tool` (`check:tool`, `test:tool`); the rival's `NOTES.md` belongs to no
    member, so it falls back to the full run (6 checks). Inputs bind the
    application, candidate and group (`Inputs::in_group`).
+   The group and the application are recorded in the journal at submission.
 5. **Admit and validate.** Both are submitted with `Admission::slot`. The
    scheduler admits the feature and defers the rival (`Capacity`, journaled
    once), then admits it when the slot is released. Workers run real
@@ -104,7 +105,11 @@ The second test prepares the feature alone, loses the reply of an update that
 landed (`OutcomeUnknown`), restarts, and recovers `Confirmed` from the remote
 alone with no update resent; the job is then recorded as integrated.
 
-The third test submits a passing prerequisite A, a failing one B and a
+Another test applies a change onto a base that moves meanwhile, then retries it
+where it conflicts, both with real worktrees, and observes `stale_base` and
+`conflicted` in telemetry.
+
+The prerequisites test submits a passing prerequisite A, a failing one B and a
 dependent D1 needing A on two slots: D1 is admitted only after A's release.
 After a restart, A and B are resubmitted and restored from the journal with
 their outcomes (#56); a new dependent of B is blocked and cancelled, a new
@@ -114,7 +119,7 @@ dependent of A runs, and neither prerequisite is admitted or run again.
 `CARGO_TARGET_DIR`. With one shared directory, two candidates of the same base
 validated at once in separate worktrees looked fresh to Cargo's mtime
 fingerprints, and the failing candidate's `test:tool` ran the passing one's
-test binary and passed (reproduced with the third test). The directory is part
+test binary and passed (reproduced with the prerequisites test). The directory is part
 of the bound environment, so reuse still keys on it.
 
 ## Acceptance
@@ -124,11 +129,11 @@ of the bound environment, so reuse still keys on it.
 | Changes from existing agents; Converge workers validate without owning agent environments | steps 2, 5 |
 | Exact transaction/group provenance | steps 3–4; asserted: every required check runs; `prepare` refuses a target or inputs of another group (#1923) |
 | Conservative/affected checks | step 4 (affected `tool`; full on an unowned path) |
-| Resource admission | step 5 (one slot, deferral journaled, every reservation released); prerequisites across restart (third test) |
+| Resource admission | step 5 (one slot, deferral journaled, every reservation released); prerequisites across restart (prerequisites test) |
 | Evidence reuse | step 6 |
 | Independent manual authorization | step 7 |
 | Conditional promotion, remote read-back | step 8 |
-| Recovery | lost-reply test; restored prerequisites (third test) |
+| Recovery | lost-reply test; restored prerequisites (prerequisites test) |
 | Event replay | step 11 |
 | Telemetry from the first run | step 10 |
 | Disjoint and conflicting workloads | disjoint paths inside `T-feature`; path conflict (step 8) and semantic conflict (step 9) |
@@ -137,7 +142,8 @@ of the bound environment, so reuse still keys on it.
 
 ## Report
 
-One run on the cloud container (Linux, debug build, 2026-12-20), abridged.
+One run on the cloud container (Linux, debug build, 2026-12-20), abridged; the event and
+observation counts are from 2026-12-23, with groups and applications recorded.
 Commit and tree ids are stable across runs (fixed fixture identity); job,
 artifact and operation ids bind temporary paths and change per run.
 
@@ -169,9 +175,9 @@ artifact and operation ids bind temporary paths and change per run.
 - feature #1918: v_and_ving: [note] verified, [note] integrated by promotion:…, [handoff]
 - rival #1919: building, claimed: [note] verified, [blocker] diverged, [blocker] failed after 1 attempts
 ## Replay
-- 39 journal events; jobs equal; admissions 7 = 7; operations equal; rejected 0; integrity verified
+- 50 journal events; jobs equal; admissions 7 = 7; operations equal; rejected 0; integrity verified
 ## Telemetry
-- 31 observations, 0 rejected; queue wait p50 2 ms / p90 394 ms; execution p50 391 ms;
+- 78 observations, 0 rejected; queue wait p50 2 ms / p90 394 ms; execution p50 391 ms;
   job outcomes failed=1, integrated=1, verified=1; integration lag 1 open; no findings (n < 5)
 ```
 
@@ -195,8 +201,8 @@ model.
   remote head, as a fetch would. Rebasing is the agent's work, not Converge's.
 - **Coalescing in flight.** Reuse is shown through the store and job identity;
   `Coalescer` (concurrent identical requests) is covered by #989's tests.
-- **Telemetry gaps.** Promotions are counted only; applications, groups
-  and agent cost are not journaled by this slice (`telemetry-v1.md`).
+- **Telemetry gaps.** Agent cost is not journaled by this slice
+  (`telemetry-v1.md`).
 - **Branch spelling.** Transactions and the planner name `refs/heads/main`;
   authority and promotion name `main`. The harness maps them.
 

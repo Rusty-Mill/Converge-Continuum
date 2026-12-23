@@ -70,6 +70,11 @@ pub struct ClosureId {
 }
 
 impl ClosureId {
+    /// Name a closure by its digest, for example one read back from a record.
+    /// Only [`resolve`] shows that a closure with this identity exists.
+    pub fn from_digest(digest: [u8; 32]) -> Self {
+        Self { digest }
+    }
     /// The raw SHA-256 digest.
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest

@@ -2,18 +2,21 @@
 //!
 //! Only events their owning crate accepts are observed: [`Coordinator::load`]
 //! re-checks every `coordinator.*` transition, [`Timelines::read`] every
-//! `promotion.*` one, and [`EvidenceStore`] every `validation.evidence` record,
+//! `promotion.*` one, [`Applications::load`] every `application.*` one,
+//! [`Groups::load`] every `group.*` one, and [`EvidenceStore`] every `validation.evidence` record,
 //! which holds the resource use its runner measured. The ones they refuse are
 //! listed in [`Snapshot::rejected`] and skipped here. Times are the owner's own
-//! clock readings stored in the events. Failure reasons, cancellers,
+//! clock readings stored in the events. Failure reasons, actors, cancellers,
 //! integration records and artifacts are never copied or read.
 //!
 //! Agent cost is what agents reported about themselves; see [`crate::cost`].
 
+use continuum_application::{Applications, Outcome, Recorded as RecordedApplication};
 use continuum_coordinator::{
     Clock as CoordinatorClock, Coordinator, Event, JobId, JobSpec, KIND_PREFIX, Millis, Name,
     Phase, SCHEMA,
 };
+use continuum_group::{Groups, Recorded as RecordedGroup};
 use continuum_journal::{Journal, RecordedEvent, ReplayError};
 use continuum_promotion::{Phase as PromotionPhase, RecordedAt, Step, Timeline, Timelines};
 use continuum_validation::{EVIDENCE_KIND, EvidenceStore, PeakKind, Reading, Recorded};
@@ -39,14 +42,8 @@ pub const COVERAGE: [(&str, Coverage); 8] = [
         "merge landings",
         Coverage::CountedOnly("merge.landed counted per stream"),
     ),
-    (
-        "applications",
-        Coverage::NotRecorded("application attempts are pure and not journaled"),
-    ),
-    (
-        "integration groups",
-        Coverage::NotRecorded("groups are content-addressed and not journaled"),
-    ),
+    ("application attempts", Coverage::Observed),
+    ("integration groups", Coverage::Observed),
     (
         "CPU and memory of recorded validation checks",
         Coverage::Observed,
@@ -93,6 +90,8 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
             ReplayError::Apply(never) => match never {},
         })?;
     let evidence = EvidenceStore::load(journal)?;
+    let applications = Applications::load(journal)?;
+    let groups = Groups::load(journal)?;
     let mut snapshot = Snapshot::new(
         Basis::Journal {
             seq: cursor.seq,
@@ -104,6 +103,8 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
         .into_iter()
         .chain(evidence.rejected().iter().copied())
         .chain(costs.rejected())
+        .chain(applications.rejected().iter().copied())
+        .chain(groups.rejected().iter().copied())
         .collect();
     snapshot.rejected.sort_unstable();
     snapshot.coverage = COVERAGE.to_vec();
@@ -128,7 +129,99 @@ pub fn observe(journal: &Journal, config: Config) -> Result<Snapshot, TelemetryE
     for run in evidence.runs() {
         usage_observations(&mut snapshot, &run);
     }
+    for recorded in applications.iter() {
+        application_observations(&mut snapshot, &applications, recorded);
+    }
+    for recorded in groups.iter() {
+        group_observations(&mut snapshot, recorded);
+    }
     Ok(snapshot)
+}
+
+/// One attempt's outcome and whether it retried another. The failure reason,
+/// the actor and the conflicting paths stay in the journal.
+fn application_observations(
+    s: &mut Snapshot,
+    applications: &Applications,
+    recorded: &RecordedApplication,
+) {
+    let application = &recorded.application;
+    let class = match application.outcome() {
+        Outcome::Applied { .. } => "applied",
+        Outcome::Conflicted(_) => "conflicted",
+        Outcome::Failed(_) => "failed",
+        Outcome::StaleBase { .. } => "stale_base",
+    };
+    let retried = application.retry_of().and_then(|id| applications.get(id));
+    let own = application_event(recorded.seq);
+    let cited = retried.map(|r| application_event(r.seq)).into_iter();
+    for (metric, value, events) in [
+        (
+            LiveMetric::ApplicationOutcome,
+            Value::Class(class),
+            vec![own.clone()],
+        ),
+        (
+            LiveMetric::ApplicationRetry,
+            Value::Measured(i64::from(retried.is_some())),
+            cited.chain([own]).collect(),
+        ),
+    ] {
+        s.push(untimed(
+            metric,
+            format!("application/{}", hex(application.id().digest())),
+            value,
+            application.closure().to_string(),
+            events,
+        ));
+    }
+}
+
+fn application_event(seq: u64) -> EventRef {
+    EventRef {
+        seq,
+        kind: continuum_application::EVENT_KIND,
+        schema: continuum_application::EVENT_SCHEMA,
+    }
+}
+
+fn group_observations(s: &mut Snapshot, recorded: &RecordedGroup) {
+    let group = &recorded.group;
+    let event = EventRef {
+        seq: recorded.seq,
+        kind: continuum_group::EVENT_KIND,
+        schema: continuum_group::EVENT_SCHEMA,
+    };
+    for (metric, n) in [
+        (LiveMetric::GroupTransactions, group.pins().len()),
+        (LiveMetric::GroupChanges, group.changes().count()),
+    ] {
+        s.push(untimed(
+            metric,
+            format!("group/{}", hex(&group.id().0)),
+            Value::Measured(n as i64),
+            group.id().to_string(),
+            vec![event.clone()],
+        ));
+    }
+}
+
+/// An observation of one stream that no clock timed.
+fn untimed(
+    metric: LiveMetric,
+    stream: String,
+    value: Value,
+    revision: String,
+    events: Vec<EventRef>,
+) -> Observation {
+    Observation {
+        metric: Metric::Live(metric),
+        subject: Subject::Stream(stream.clone()),
+        value,
+        revision: Some(revision),
+        source: Source::Journal { stream, events },
+        clock: None,
+    }
 }
 
 /// CPU and peak memory of each check of one recorded run. The two kinds of

@@ -19,7 +19,7 @@ pub const SCHEMA: &str = "continuum-telemetry/v1";
 pub const ANALYZER: &str = "continuum-telemetry";
 
 /// A metric projected from `coordinator.*`, `validation.*`, `promotion.*`,
-/// `merge.*` and `agent-cost.*` journal events.
+/// `merge.*`, `application.*`, `group.*` and `agent-cost.*` journal events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LiveMetric {
     /// Submission, or the end of the previous attempt, to this attempt's claim.
@@ -66,10 +66,18 @@ pub enum LiveMetric {
     ReportedCacheWriteTokens,
     /// Money agents reported spending on a change.
     ReportedCost,
+    /// How an attempt to apply a closure onto its expected base ended.
+    ApplicationOutcome,
+    /// 1 when the attempt retries an earlier one, else 0: directly observed rework.
+    ApplicationRetry,
+    /// Transactions an integration group pins.
+    GroupTransactions,
+    /// Changes an integration group carries.
+    GroupChanges,
 }
 
 impl LiveMetric {
-    pub const ALL: [LiveMetric; 22] = [
+    pub const ALL: [LiveMetric; 26] = [
         LiveMetric::QueueWait,
         LiveMetric::StartDelay,
         LiveMetric::Execution,
@@ -92,6 +100,10 @@ impl LiveMetric {
         LiveMetric::CheckCpu,
         LiveMetric::CheckPeakResident,
         LiveMetric::CheckPeakCommitted,
+        LiveMetric::ApplicationOutcome,
+        LiveMetric::ApplicationRetry,
+        LiveMetric::GroupTransactions,
+        LiveMetric::GroupChanges,
     ];
 
     pub fn name(self) -> &'static str {
@@ -118,6 +130,10 @@ impl LiveMetric {
             LiveMetric::CheckCpu => "check_cpu",
             LiveMetric::CheckPeakResident => "check_peak_resident",
             LiveMetric::CheckPeakCommitted => "check_peak_committed",
+            LiveMetric::ApplicationOutcome => "application_outcome",
+            LiveMetric::ApplicationRetry => "application_retry",
+            LiveMetric::GroupTransactions => "group_transactions",
+            LiveMetric::GroupChanges => "group_changes",
         }
     }
 }
@@ -240,9 +256,10 @@ impl Metric {
                 | LiveMetric::IntentToOutcome
                 | LiveMetric::CheckCpu => Unit::Millis,
                 LiveMetric::CheckPeakResident | LiveMetric::CheckPeakCommitted => Unit::Bytes,
-                LiveMetric::AttemptEnd | LiveMetric::JobOutcome | LiveMetric::PromotionOutcome => {
-                    Unit::Class
-                }
+                LiveMetric::AttemptEnd
+                | LiveMetric::JobOutcome
+                | LiveMetric::PromotionOutcome
+                | LiveMetric::ApplicationOutcome => Unit::Class,
                 LiveMetric::ReportedCost => Unit::MicroUsd,
                 _ => Unit::Count,
             },
@@ -267,14 +284,19 @@ impl Metric {
                 LiveMetric::QueueWait | LiveMetric::StartDelay => Role::Wait,
                 LiveMetric::Execution => Role::Work,
                 LiveMetric::IntegrationLag | LiveMetric::IntentToOutcome => Role::Integration,
-                LiveMetric::FailedAttempts | LiveMetric::ExpiredAttempts => Role::Rework,
+                LiveMetric::FailedAttempts
+                | LiveMetric::ExpiredAttempts
+                | LiveMetric::ApplicationRetry => Role::Rework,
                 LiveMetric::Bypassed => Role::Fairness,
-                LiveMetric::AttemptEnd | LiveMetric::JobOutcome | LiveMetric::PromotionOutcome => {
-                    Role::Outcome
-                }
+                LiveMetric::AttemptEnd
+                | LiveMetric::JobOutcome
+                | LiveMetric::PromotionOutcome
+                | LiveMetric::ApplicationOutcome => Role::Outcome,
                 LiveMetric::Attempts
                 | LiveMetric::PromotionAttempts
-                | LiveMetric::MergeLandings => Role::Volume,
+                | LiveMetric::MergeLandings
+                | LiveMetric::GroupTransactions
+                | LiveMetric::GroupChanges => Role::Volume,
                 LiveMetric::ReportedInputTokens
                 | LiveMetric::ReportedOutputTokens
                 | LiveMetric::ReportedCacheReadTokens
@@ -366,7 +388,7 @@ pub enum Subject {
         attempt: u8,
         worker: Option<Name>,
     },
-    /// A journal stream, e.g. a promotion operation.
+    /// A journal stream, e.g. a promotion operation, an application attempt or a group.
     Stream(String),
     /// Spend on one exact change revision, for one purpose on one model. Both are
     /// `None` when no agent reported any; `model` alone when a report names none.
@@ -445,7 +467,8 @@ pub struct Observation {
     pub subject: Subject,
     pub value: Value,
     /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`),
-    /// a promotion's candidate commit, a check's validation key, a change ID, a PR's or
+    /// a promotion's candidate commit, a check's validation key, a change ID,
+    /// an application's closure, a group's identity, a PR's or
     /// run's head SHA, or the integrated revision. `None` when the source names none.
     pub revision: Option<String>,
     pub source: Source,
@@ -548,10 +571,10 @@ pub struct Snapshot {
     pub observations: Vec<Observation>,
     /// Observations not kept because `config.max_observations` was reached.
     pub dropped: usize,
-    /// Journal sequence numbers, in order, of `coordinator.*` and `promotion.*` events
-    /// their owning crate refused on replay, `validation.evidence` events the evidence
-    /// store could not read, and cost and transaction events that do not decode; none
-    /// of them is observed.
+    /// Journal sequence numbers, in order, of `coordinator.*`, `promotion.*`,
+    /// `application.*` and `group.*` events their owning crate refused on replay,
+    /// `validation.evidence` events the evidence store could not read, and cost and
+    /// transaction events that do not decode; none of them is observed.
     pub rejected: Vec<u64>,
     pub coverage: Vec<(&'static str, Coverage)>,
 }

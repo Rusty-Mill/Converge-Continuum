@@ -5,8 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
+continuum-application = { path = "../continuum-application" }
 continuum-coordinator = { path = "../continuum-coordinator" }
 continuum-cost = { path = "../continuum-cost" }
+continuum-group = { path = "../continuum-group" }
 continuum-history = { path = "../continuum-history" }
 continuum-journal = { path = "../continuum-journal" }
 continuum-kernel = { path = "../continuum-kernel" }
@@ -22,11 +24,9 @@ sha2 = "0.10.9"
 # tests/promotion.rs and tests/usage.rs share the promotion and validation
 # fixtures by path.
 continuum-api = { path = "../continuum-api" }
-continuum-application = { path = "../continuum-application" }
 continuum-authority = { path = "../continuum-authority" }
 continuum-closure = { path = "../continuum-closure" }
 continuum-git = { path = "../continuum-git" }
-continuum-group = { path = "../continuum-group" }
 continuum-ports = { path = "../continuum-ports" }
 continuum-store = { path = "../continuum-store" }
 continuum-worktree = { path = "../continuum-worktree" }

@@ -9,7 +9,8 @@ architecture v3's "transactions and integration groups reference changes; they
 never mutate a published change". It amends no approved decision.
 
 Crate: `crates/continuum-group`. It depends on `continuum-transaction`
-([transaction-v1.md](transaction-v1.md)), `continuum-closure`
+([transaction-v1.md](transaction-v1.md)), `continuum-journal`
+([journal-v1.md](journal-v1.md)), `continuum-closure`
 ([dependency-closure-v1.md](dependency-closure-v1.md)), `continuum-worktree`
 ([worktree-v1.md](worktree-v1.md)), `continuum-git`, `continuum-store`,
 `continuum-ports` and `continuum-kernel`, and edits none of them.
@@ -118,13 +119,28 @@ source changes are only read.
 
 ## Persistence and the shared journal
 
-Groups are not persisted here. A group is fully determined by its pins, so its
-identity can be recomputed and checked again from the transaction history at
-any time, as `resolve` does. This keeps the slice free of a second journal
-writer: `Transactions` owns its journal, one writer per directory.
-The first card that records group-level facts (validation evidence in #989,
-integration intent in #910) needs a shared writer; the authority crate's
-borrowed `&mut Journal` pattern (PR #30) is the candidate.
+`Groups` keeps groups in the shared journal (#1927), one `group.recorded` event
+(payload schema 1) per identity, on the stream `group/<id hex>`. It borrows the
+journal for each call, like `EvidenceStore` and `Authority`, so **the host that
+owns the journal writer records a group before it uses one**. `Transactions`
+still owns its own journal; nothing here writes to that one.
+
+Recording a group again, also after a restart, writes nothing. The payload is
+the combination and, in pin order, each transaction ID, version and canonical
+manifest (layout in `src/store.rs`). The manifests are included so that replay
+assembles the group again under every rule of `assemble` and gets an equal
+group, changes, checks and policies included, without reading the transaction
+journal. `load` accepts an event only if it decodes, assembles, sits on the
+stream of the resulting identity and is the first for it. Every other event is
+listed in `rejected()` and does not stop the real one being recorded.
+
+A record says that a group was formed, not that it is current: `resolve` still
+decides that. It carries no time and no outcome. A group whose manifests exceed
+the journal's 16 MiB body limit is refused whole.
+
+`group.recorded` is a new kind on new streams; no existing event format changed.
+A build without it skips the events and can append to the same journal (checked
+with the build at 7f88e11).
 
 ## Limits
 
@@ -153,5 +169,8 @@ change store and real transactions:
 - one target, distinct changes and distinct transactions;
 - hand-built records and manifests that do not match their digest refused,
   `AssessIntegration` required, and the port view.
+
+`tests/store.rs`: once per identity, equal rebuild after reopening, and forged
+events refused.
 
 `src/group.rs` unit test: the identity encoding against the hand-assembled layout.
