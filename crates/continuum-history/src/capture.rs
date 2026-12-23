@@ -96,14 +96,23 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-struct Session<'a> {
+/// Fetches pages in order, digesting each raw response.
+pub(crate) struct Session<'a> {
     fetch: &'a dyn Fetch,
-    pages: Vec<Page>,
-    raw: Vec<(String, Vec<u8>)>,
+    pub(crate) pages: Vec<Page>,
+    pub(crate) raw: Vec<(String, Vec<u8>)>,
 }
 
-impl Session<'_> {
-    fn get(&mut self, path: String) -> Result<Value, Error> {
+impl<'a> Session<'a> {
+    pub(crate) fn new(fetch: &'a dyn Fetch) -> Self {
+        Session {
+            fetch,
+            pages: Vec::new(),
+            raw: Vec::new(),
+        }
+    }
+
+    pub(crate) fn get(&mut self, path: String) -> Result<Value, Error> {
         let bytes = self.fetch.get(&path).map_err(|message| Error::Fetch {
             path: path.clone(),
             message,
@@ -129,11 +138,7 @@ impl Session<'_> {
 
 /// Captures the cohort of `req`.
 pub fn capture(fetch: &dyn Fetch, req: &Request) -> Result<Capture, Error> {
-    let mut s = Session {
-        fetch,
-        pages: Vec::new(),
-        raw: Vec::new(),
-    };
+    let mut s = Session::new(fetch);
     let pulls = merged_pulls(&mut s, req)?;
     let (search_query, search_total) = search_count(&mut s, req)?;
     let mut prs = Vec::with_capacity(pulls.len());
@@ -218,11 +223,12 @@ fn search_count(s: &mut Session, req: &Request) -> Result<(String, u64), Error> 
     Ok((query, total))
 }
 
-/// Every page of a list endpoint, until a short page.
-fn list(s: &mut Session, path: &str) -> Result<Vec<Value>, Error> {
+/// Every page of a list endpoint, until a short page. `path` may carry a query.
+pub(crate) fn list(s: &mut Session, path: &str) -> Result<Vec<Value>, Error> {
+    let sep = if path.contains('?') { '&' } else { '?' };
     let mut all = Vec::new();
     for page in 1.. {
-        let paged = format!("{path}?per_page={PER_PAGE}&page={page}");
+        let paged = format!("{path}{sep}per_page={PER_PAGE}&page={page}");
         let items = array(s.get(paged.clone())?, &paged)?;
         let short = items.len() < PER_PAGE;
         all.extend(items);
@@ -255,7 +261,12 @@ fn runs(s: &mut Session, req: &Request, from: Ts) -> Result<BTreeMap<u64, Value>
     Ok(out)
 }
 
-fn day_runs(s: &mut Session, query: &str, out: &mut BTreeMap<u64, Value>) -> Result<(), Error> {
+/// Every page of one runs query, added to `out` by id.
+pub(crate) fn day_runs(
+    s: &mut Session,
+    query: &str,
+    out: &mut BTreeMap<u64, Value>,
+) -> Result<(), Error> {
     let mut listed = 0;
     for page in 1.. {
         let path = format!("{query}&per_page={PER_PAGE}&page={page}");
@@ -345,7 +356,7 @@ fn field_time(v: &Value, key: &str, path: &str) -> Result<Option<Ts>, Error> {
     }
 }
 
-fn decode(path: &str, what: &str) -> Error {
+pub(crate) fn decode(path: &str, what: &str) -> Error {
     Error::Decode {
         path: path.to_owned(),
         source: DecodeError(format!("bad or missing `{what}`")),

@@ -86,7 +86,7 @@ The repository holds a Cargo workspace (`kernel`, `app` depending on `kernel`,
    authorized for the same base too.
 8. **Promote.** The feature's conditional update lands and is read back
    (`Confirmed`). The rival reads the moved branch first and diverges without
-   sending. The coordinator records the job as integrated by the promotion; the
+   sending. The pool records the job as integrated by the promotion; the
    builder hands the card off (building → v_and_ving) with a handoff comment.
    The rival's card gets a blocker.
 9. **Conflict in meaning.** On the new base both old transactions are
@@ -143,7 +143,7 @@ of the bound environment, so reuse still keys on it.
 ## Report
 
 One run on the cloud container (Linux, debug build, 2026-12-20), abridged; the event and
-observation counts are from 2026-12-22, when groups and applications were added.
+observation counts are from 2026-12-23, with groups and applications recorded.
 Commit and tree ids are stable across runs (fixed fixture identity); job,
 artifact and operation ids bind temporary paths and change per run.
 
@@ -175,9 +175,9 @@ artifact and operation ids bind temporary paths and change per run.
 - feature #1918: v_and_ving: [note] verified, [note] integrated by promotion:…, [handoff]
 - rival #1919: building, claimed: [note] verified, [blocker] diverged, [blocker] failed after 1 attempts
 ## Replay
-- 45 journal events; jobs equal; admissions 7 = 7; operations equal; rejected 0; integrity verified
+- 50 journal events; jobs equal; admissions 7 = 7; operations equal; rejected 0; integrity verified
 ## Telemetry
-- 43 observations, 0 rejected; queue wait p50 2 ms / p90 394 ms; execution p50 391 ms;
+- 78 observations, 0 rejected; queue wait p50 2 ms / p90 394 ms; execution p50 391 ms;
   job outcomes failed=1, integrated=1, verified=1; integration lag 1 open; no findings (n < 5)
 ```
 
@@ -193,13 +193,6 @@ model.
 - **Hosted merge path.** The remote is a local bare repository updated by
   `GitRemote` compare-and-swap. The GitHub merge-API path (#916) needs a strict
   ruleset on a real repository; not exercised.
-- **Evidence logs into `Promotions::prepare`.** `EvidenceStore::logs` borrows
-  the journal while `prepare` needs it mutably, so the harness reads the
-  evidence's logs out first; the gate still verifies every byte. An owned log
-  view would remove the copy (follow-up card proposed).
-- **Recording integration.** The pool owns its coordinator and has no
-  integration call, so the harness records `integrated` through a second
-  coordinator over the same journal; the pool replays it.
 - **Pool behind `ExecutionPort` / MCP job tools.** Not used; resolving a task
   name to a pool task needs a decision (see #1887 notes).
 - **Graph evidence.** The planner runs without a graph, so related-change
@@ -208,7 +201,8 @@ model.
   remote head, as a fetch would. Rebasing is the agent's work, not Converge's.
 - **Coalescing in flight.** Reuse is shown through the store and job identity;
   `Coalescer` (concurrent identical requests) is covered by #989's tests.
-- **Telemetry gaps.** Promotions are counted only; resource use and agent cost are not journaled (`telemetry-v1.md`).
+- **Telemetry gaps.** Agent cost is not journaled by this slice
+  (`telemetry-v1.md`).
 - **Branch spelling.** Transactions and the planner name `refs/heads/main`;
   authority and promotion name `main`. The harness maps them.
 

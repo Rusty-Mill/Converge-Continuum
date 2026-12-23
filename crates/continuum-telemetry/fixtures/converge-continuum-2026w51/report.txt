@@ -1,0 +1,32 @@
+continuum-telemetry/v1 by continuum-telemetry 0.1.0
+basis history converge-continuum-2026w51 manifest sha256 908ccff9b8ca90079240fecb480e7e668c3eefbf2907fe739758eb3c7b8f4355
+config sha256 c8101eb5a619f02ca164eca7bb45f5aeaf4883921006b3cb96c32b9e90a7eb76 Config { max_observations: 100000, max_support: 10, min_n: 5, wait_over_work: 2, tail_ratio: 4, share_pct: 20, missing_pct: 10, fairness_ratio: 2 }
+observations 354 (dropped 0); rejected events 0
+coverage:
+  mainline CI, reverts and recovery: observed
+  causes of a red mainline or a revert: not recorded: CI and Git say what happened, not why
+  elapsed time until CI was green: not recorded: runs carry no completion time; only landing times are compared
+  earlier attempts of re-run CI runs: not recorded: only the latest attempt's outcome is captured
+  defects fixed without a red mainline or a revert: not recorded: nothing links such a fix to the revision it corrects
+  defects CI does not check: not recorded: no issue, incident or runtime data
+
+metric                             role         unit  n    n/a  missing                p50       p90       min       max
+mainline.main_ci                   outcome      class 57   0    no_step_failed=1,run_unfinished=1 failed=7,passed=50 -         -         -
+mainline.ci_break                  outcome      class 7    50   no_step_failed=1,run_unfinished=1 already_red=2,new_failure=5 -         -         -
+mainline.recovery                  outcome      class 5    52   no_step_failed=1,run_unfinished=1 fix_forward=5 -         -         -
+mainline.time_to_passing_landing   outcome      time  5    52   no_step_failed=1,run_unfinished=1 3h35m11s  23h43m59s 7m58s     23h43m59s
+mainline.reverts                   outcome      count 47   0    follow_up_open=12      0         0         0         0
+mainline.unlinked_reverts          volume       count 59   0    0                      0         0         0         0
+
+findings:
+  [observed] long_tail: mainline.time_to_passing_landing: p90 23h43m59s is at least 4x p50 3h35m11s; the slowest values dominate
+    evidence #333
+  [observed] missing_share: mainline.reverts: 12 of 59 values missing (20%); conclusions on it are weak
+    evidence #286 #292 #298 #304 #310 #316 #322 #328 #334 #340 (+2 more)
+  [observed] main_broken: mainline.ci_break: 5 of 59 landings turned the mainline red after a passing predecessor (2 not observed): e47dc8be0bb7 45186d338e9c 43997ad0d974 42972ccb56c1 b3f91b215d8a
+    evidence #175 #187 #217 #247 #331
+  [hypothesis] main_broken_cause: mainline.ci_break: a defect in the landing, a flaky test and the environment are all possible; read the failed run before calling it a regression
+    evidence #175 #187 #217 #247 #331
+
+Advisory only: findings cite observations and change no policy. A hypothesis needs a controlled
+experiment before it informs a decision. Compare snapshots only under equivalent policy and inputs.

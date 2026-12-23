@@ -78,12 +78,13 @@ struct Pilot {
     c: JobId,
     d: JobId,
     e: JobId,
-    forged: u64,
+    /// Events their owners refuse: a job event, then two promotion attempts.
+    forged: Vec<u64>,
 }
 
 /// Five jobs: A integrates, C fails with a reason that must never be copied,
 /// B expires once and is running again, D waits, E is cancelled while queued.
-/// Plus one forged event, and promotion and merge events to count.
+/// Plus forged coordinator and promotion events, and a merge event to count.
 fn pilot(journal: &mut Journal) -> Pilot {
     let clock = TestClock::default();
     let mut co = Coordinator::load(journal, Box::new(clock.clone())).expect("load");
@@ -135,28 +136,34 @@ fn pilot(journal: &mut Journal) -> Pilot {
         at: Millis(500),
         evidence,
     };
-    let forged = append(
+    let mut refused = vec![append(
         journal,
         "forged",
         &format!("coordinator/job/{ghost}"),
         forged.kind(),
         forged.encode(),
         vec![evidence],
-    );
-    for (key, kind) in [
-        ("p1", "promotion.attempt"),
-        ("p2", "promotion.attempt"),
-        ("m1", "merge.landed"),
-    ] {
-        append(journal, key, "promotion/op-1", kind, vec![1], vec![]);
+    )];
+    for key in ["p1", "p2"] {
+        let stream = "promotion/op-1";
+        let seq = append(journal, key, stream, "promotion.attempt", vec![1], vec![]);
+        refused.push(seq);
     }
+    append(
+        journal,
+        "m1",
+        "promotion/op-1",
+        "merge.landed",
+        vec![1],
+        vec![],
+    );
     Pilot {
         a,
         b,
         c,
         d,
         e,
-        forged,
+        forged: refused,
     }
 }
 
@@ -247,20 +254,14 @@ fn pilot_jobs_are_observed_with_times_outcomes_and_missingness() {
     // E was cancelled while queued: no attempt, no open wait.
     assert_eq!(value(&s, L::JobOutcome, p.e, None), Class("cancelled"));
     assert_eq!(value(&s, L::Attempts, p.e, None), Measured(0));
-    // Promotion and merge events are counted per stream.
+    // Merge events are counted per stream; forged promotion attempts are not.
     let counted: Vec<(Metric, Value)> = s
         .observations
         .iter()
         .filter(|o| matches!(o.subject, Subject::Stream(_)))
         .map(|o| (o.metric, o.value))
         .collect();
-    assert_eq!(
-        counted,
-        vec![
-            (Metric::Live(L::MergeLandings), Measured(1)),
-            (Metric::Live(L::PromotionAttempts), Measured(2)),
-        ]
-    );
+    assert_eq!(counted, vec![(Metric::Live(L::MergeLandings), Measured(1))]);
 }
 
 #[test]
@@ -314,7 +315,7 @@ fn provenance_names_events_schema_clock_and_revision() {
         s.coverage
             .iter()
             .any(|(area, c)| *area == "model and agent cost"
-                && matches!(c, Coverage::NotRecorded(_)))
+                && matches!(c, Coverage::ReportedOnly(_)))
     );
 }
 
@@ -324,10 +325,10 @@ fn refused_events_are_listed_and_never_observed() {
     let mut journal = dir.journal();
     let p = pilot(&mut journal);
     let s = live::observe(&journal, Config::default()).expect("observe");
-    assert_eq!(s.rejected, vec![p.forged]);
+    assert_eq!(s.rejected, p.forged);
     for o in &s.observations {
         if let Source::Journal { events, .. } = &o.source {
-            assert!(events.iter().all(|e| e.seq != p.forged));
+            assert!(events.iter().all(|e| !p.forged.contains(&e.seq)));
         }
     }
     let ghost = spec("group/ghost@1", 1).id();
@@ -438,7 +439,7 @@ fn job_outcome_cites_the_event_that_set_its_phase() {
             .expect("outcome");
         match &o.source {
             Source::Journal { events, .. } => events.iter().map(|e| e.kind).collect(),
-            Source::History { .. } => Vec::new(),
+            Source::History { .. } | Source::Mainline { .. } => Vec::new(),
         }
     };
     assert_eq!(cited(p.a), ["coordinator.integrated"]);

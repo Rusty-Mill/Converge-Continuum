@@ -5,6 +5,8 @@
 mod common;
 
 use common::*;
+use continuum_journal::{ArtifactId, Cursor};
+use continuum_validation::{Artifacts, EVIDENCE_KIND, EvidenceStore, Refusal};
 
 #[test]
 fn intent_is_durable_before_the_update_and_the_real_remote_confirms() {
@@ -398,7 +400,7 @@ fn retries_stop_at_the_policy_limit_and_permits_must_match_the_intent() {
     f.promotions
         .reconcile(&mut f.journal, &mut remote, &id)
         .expect("reconcile");
-    f.promotions = Promotions::load(&f.journal, retries(1)).expect("reload");
+    f.promotions = Promotions::load(&f.journal, retries(1), Box::new(FixedClock)).expect("reload");
     assert!(matches!(
         f.promote(&permit, &mut remote, &id),
         Err(PromotionError::RetryLimit { attempts: 1 })
@@ -529,4 +531,127 @@ fn a_head_the_remote_says_lands_the_candidate_confirms_and_others_diverge() {
             observed: Some(merge)
         }
     );
+}
+
+/// Prepare with the logs exactly as `EvidenceStore` serves them: the view is
+/// passed straight in while `prepare` holds the journal mutably.
+fn prepare_recorded(
+    f: &mut Fixture,
+    store: &EvidenceStore,
+    target: &Target,
+    grant: GrantId,
+) -> Result<(OperationId, Permit), PromotionError> {
+    let mut objects = GitCli::open(&f.repo.dir()).expect("open");
+    let logs = store.logs(&f.journal);
+    f.promotions.prepare(
+        &mut f.journal,
+        &mut f.authority,
+        &auth("bot", true),
+        &mut objects,
+        Preparation {
+            target: target.clone(),
+            grant,
+            group: &f.group,
+            inputs: &f.inputs,
+            evidence: Some(&f.evidence),
+            artifacts: &logs,
+        },
+    )
+}
+
+#[test]
+fn recorded_logs_are_read_from_the_journal_and_refused_when_missing_or_tampered() {
+    let mut f = Fixture::new();
+    let mut store = EvidenceStore::load(&f.journal).expect("store");
+    store
+        .record(&mut f.journal, &f.artifacts, &f.evidence)
+        .expect("record");
+    let log = f.evidence.results()[0].log.clone();
+    let bytes = f.artifacts.read(&log).expect("read").expect("log");
+    // Only the journal's copy is left.
+    std::fs::remove_dir_all(f.artifacts.dir()).expect("drop run logs");
+
+    let target = f.target(&f.candidate("c1"));
+    let grant = f.grant(&target);
+    let hex = ArtifactId::of(&bytes).to_hex();
+    let path = f
+        .journal
+        .root()
+        .join("artifacts/sha256")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    let head = f.journal.head();
+
+    std::fs::write(&path, b"forged").expect("tamper");
+    assert!(matches!(
+        prepare_recorded(&mut f, &store, &target, grant),
+        Err(PromotionError::NotReady(Refusal::LogCorrupt { .. }))
+    ));
+    std::fs::remove_file(&path).expect("remove");
+    assert!(matches!(
+        prepare_recorded(&mut f, &store, &target, grant),
+        Err(PromotionError::NotReady(Refusal::LogMissing { .. }))
+    ));
+    assert_eq!(f.journal.head(), head, "a refusal records nothing");
+
+    std::fs::write(&path, &bytes).expect("restore");
+    let (id, _) = prepare_recorded(&mut f, &store, &target, grant).expect("prepare");
+    assert_eq!(f.phase(&id), Phase::Prepared);
+}
+
+#[test]
+fn a_record_pointing_a_log_at_another_intact_artifact_is_refused() {
+    let mut f = Fixture::new();
+    let mut store = EvidenceStore::load(&f.journal).expect("store");
+    store
+        .record(&mut f.journal, &f.artifacts, &f.evidence)
+        .expect("record");
+    let target = f.target(&f.candidate("c1"));
+    let grant = f.grant(&target);
+
+    // Replay the record with its first log's artifact swapped for a valid one.
+    let mut recorded = None;
+    f.journal
+        .replay(Cursor::START, |e| {
+            if e.kind.as_str() == EVIDENCE_KIND {
+                recorded = Some(e.clone());
+            }
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("replay");
+    let recorded = recorded.expect("evidence event");
+    let real = recorded.artifacts[0];
+    let (swap, _) = f.journal.artifacts().put(b"other bytes").expect("put");
+    let mut payload = recorded.payload.clone();
+    let mut swapped = 0;
+    for at in 0..=payload.len() - 32 {
+        if payload[at..at + 32] == real.0 {
+            payload[at..at + 32].copy_from_slice(&swap.0);
+            swapped += 1;
+        }
+    }
+    assert!(swapped > 0, "the payload names its artifact");
+    let mut artifacts = recorded.artifacts.clone();
+    artifacts[0] = swap;
+    f.journal
+        .append(Command {
+            key: CommandKey::new("forged").expect("key"),
+            stream: recorded.stream,
+            expected: ExpectedVersion::Any,
+            events: vec![NewEvent {
+                kind: recorded.kind,
+                schema: recorded.schema,
+                artifacts,
+                payload,
+            }],
+        })
+        .expect("append");
+    let store = EvidenceStore::load(&f.journal).expect("reload");
+    assert!(store.rejected().is_empty(), "the forgery is well formed");
+    let head = f.journal.head();
+    assert!(matches!(
+        prepare_recorded(&mut f, &store, &target, grant),
+        Err(PromotionError::NotReady(Refusal::LogCorrupt { .. }))
+    ));
+    assert_eq!(f.journal.head(), head, "a refusal records nothing");
 }

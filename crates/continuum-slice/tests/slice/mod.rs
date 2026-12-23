@@ -26,7 +26,7 @@ use continuum_board::{
     Actor, Board, Card, CardId, ColumnId, CommentKind, Credentials, McpBoard, report,
 };
 use continuum_closure::Closure;
-use continuum_coordinator::{Coordinator, JobId, Name, Phase as JobPhase, SystemClock};
+use continuum_coordinator::{Coordinator, JobId, Name, Outcome, Phase as JobPhase, SystemClock};
 use continuum_deps::CargoMetadata;
 use continuum_git::GitCli;
 use continuum_group::{Group, Groups, Provenance};
@@ -44,14 +44,14 @@ use continuum_promotion::{
 use continuum_store::{ChangeStore, LocalChangeStore};
 use continuum_transaction::{CheckName, Manifest, Membership, PolicyRef, Transactions};
 use continuum_validation::{
-    Artifacts, Evidence, EvidenceStore, Inputs, Lock, LogRef, Policy as CheckPolicy, Requirements,
+    Artifacts, Evidence, EvidenceStore, Inputs, Lock, Policy as CheckPolicy, Requirements,
     Toolchain,
 };
 use continuum_worker::{
     Admission, Capabilities, Config, LocalWorker, Policy as Admit, Pool, Record, Resources,
     Scheduled, Task, Worker, Workstream, records,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -250,30 +250,6 @@ impl Remote for Wire {
     }
 }
 
-/// Logs read out of the journal once, so the gate inside
-/// `Promotions::prepare` can read them while the journal is borrowed mutably.
-/// The gate still verifies every byte against the evidence.
-struct Logs(BTreeMap<[u8; 32], Vec<u8>>);
-
-impl Logs {
-    fn of(store: &EvidenceStore, journal: &Journal, evidence: &Evidence) -> Self {
-        let source = store.logs(journal);
-        let mut logs = BTreeMap::new();
-        for result in evidence.results() {
-            if let Some(bytes) = source.read(&result.log).expect("read log") {
-                logs.insert(result.log.sha256, bytes);
-            }
-        }
-        Self(logs)
-    }
-}
-
-impl Artifacts for Logs {
-    fn read(&self, log: &LogRef) -> std::io::Result<Option<Vec<u8>>> {
-        Ok(self.0.get(&log.sha256).cloned())
-    }
-}
-
 /// One proposal made ready for validation: its group's exact candidate, the
 /// affected-scope plan for it and the inputs bound to both.
 #[derive(Clone)]
@@ -413,7 +389,8 @@ impl Slice {
             .collect();
         let pool = new_pool(&repo, &journal, &setup, &workers);
         let authority = Authority::load(&journal, Box::new(AuthorityTime)).expect("authority");
-        let promotions = Promotions::load(&journal, retries()).expect("promotions");
+        let promotions =
+            Promotions::load(&journal, retries(), Box::new(AuthorityTime)).expect("promotions");
 
         let mill = mill::Fixture::default();
         mill.add(FEATURE_CARD, 1918, "ready", &[]);
@@ -866,10 +843,7 @@ impl Slice {
         evidence: Option<&Evidence>,
     ) -> Result<(OperationId, Permit), PromotionError> {
         let store = self.evidence();
-        let logs = match evidence {
-            Some(e) => Logs::of(&store, &self.journal, e),
-            None => Logs(BTreeMap::new()),
-        };
+        let logs = store.logs(&self.journal);
         let mut objects = GitCli::open(&self.repo.dir()).expect("open");
         self.promotions.prepare(
             &mut self.journal,
@@ -936,17 +910,14 @@ impl Slice {
         self.main = head;
     }
 
-    /// Record on the coordinator that `job`'s result was integrated by `op`.
-    /// The pool owns its coordinator; a second one over the same journal
-    /// writes the event and the pool replays it on its next call.
-    pub fn integrated(&mut self, job: &JobId, op: &OperationId) {
-        let mut coordinator =
-            Coordinator::load(&self.journal, Box::new(SystemClock)).expect("coordinator");
-        coordinator
+    /// Record through the pool that `job`'s result was integrated by `op`.
+    pub fn integrated(&mut self, job: &JobId, op: &OperationId) -> Outcome {
+        self.pool
             .integrated(&mut self.journal, *job, name(&op.to_string()))
-            .expect("integrated");
+            .expect("integrated")
     }
 
+    /// The jobs as rebuilt from the journal, independent of the pool. Read only.
     pub fn coordinator(&self) -> Coordinator {
         Coordinator::load(&self.journal, Box::new(SystemClock)).expect("coordinator")
     }
@@ -963,28 +934,14 @@ impl Slice {
             .expect("scratch journal")
             .0;
         drop(std::mem::replace(&mut self.journal, scratch));
-        self.journal = reopen(&self.repo.root.join("journal"));
+        self.journal = Journal::open(self.repo.root.join("journal"))
+            .expect("reopen")
+            .0;
         self.pool = new_pool(&self.repo, &self.journal, &self.setup, &self.workers);
         self.authority =
             Authority::load(&self.journal, Box::new(AuthorityTime)).expect("authority");
-        self.promotions = Promotions::load(&self.journal, retries()).expect("promotions");
-    }
-}
-
-/// Open the journal just released. A worker thread spawning a check can fork
-/// while the old handle is dropped, and the child holds a copy of the lock's
-/// descriptor until it execs; so `Locked`, and only `Locked`, is retried
-/// briefly.
-fn reopen(root: &Path) -> Journal {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match Journal::open(root) {
-            Ok((journal, _)) => return journal,
-            Err(continuum_journal::JournalError::Locked { .. }) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => panic!("reopen: {e:?}"),
-        }
+        self.promotions = Promotions::load(&self.journal, retries(), Box::new(AuthorityTime))
+            .expect("promotions");
     }
 }
 

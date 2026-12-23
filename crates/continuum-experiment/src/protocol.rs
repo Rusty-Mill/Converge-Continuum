@@ -129,7 +129,7 @@ pub struct Cuts {
 
 /// Smaller values rank higher: priority 3 at or below the first cut, 0 above
 /// the last.
-fn bucket(value: i64, cuts: [i64; 3]) -> Priority {
+pub(crate) fn bucket(value: i64, cuts: [i64; 3]) -> Priority {
     let above = cuts.iter().filter(|c| value > **c).count();
     Priority(u8::try_from(3 - above).unwrap_or(0))
 }

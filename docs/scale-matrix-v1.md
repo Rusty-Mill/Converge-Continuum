@@ -177,7 +177,7 @@ the update was sent, so those runs show the lost reply recovered without a
 resend but not necessarily an unreadable remote after the send; it is now
 counted in reads from the send, and checked. These runs also used a 0.5 s
 lease allowance, a 1 s probe timeout and check timeouts
-of twice the cost plus 1 s. The code now uses 2 s, 5 s and twice the cost plus
+of twice the cost plus 1 s. The code now uses 10 s, 5 s and twice the cost plus
 5 s, so the slower Windows runners don't expire healthy attempts. Only the lease
 lengths change: restart and lost-lease rows wait longer for an expired lease,
 and nothing else moves. Latency, queue and execution are workload

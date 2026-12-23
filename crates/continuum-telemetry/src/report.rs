@@ -59,6 +59,7 @@ fn header(out: &mut String, s: &Snapshot) {
     for (area, c) in &s.coverage {
         let line = match c {
             Coverage::Observed => "observed".to_owned(),
+            Coverage::ReportedOnly(why) => format!("reported only: {why}"),
             Coverage::CountedOnly(why) => format!("counted only: {why}"),
             Coverage::NotRecorded(why) => format!("not recorded: {why}"),
         };
@@ -108,6 +109,8 @@ fn unit_name(u: Unit) -> &'static str {
     match u {
         Unit::Millis => "time",
         Unit::Count => "count",
+        Unit::MicroUsd => "usd",
+        Unit::Bytes => "bytes",
         Unit::Class => "class",
     }
 }
@@ -126,7 +129,8 @@ fn counts(m: &std::collections::BTreeMap<&'static str, usize>) -> String {
 fn cells(u: Unit, st: &Stats) -> [String; 4] {
     let show = |v: Option<i64>| match (u, v) {
         (_, None) | (Unit::Class, _) => "-".to_owned(),
-        (Unit::Count, Some(v)) => v.to_string(),
+        (Unit::Count | Unit::Bytes, Some(v)) => v.to_string(),
+        (Unit::MicroUsd, Some(v)) => format!("{}.{:06}", v / 1_000_000, v % 1_000_000),
         (Unit::Millis, Some(v)) => duration(v),
     };
     let first = match u {
@@ -149,6 +153,7 @@ pub fn observations_jsonl(s: &Snapshot) -> String {
 fn observation_json(i: usize, o: &Observation) -> Json {
     let value = match o.value {
         Value::Measured(v) => json!({"measured": v}),
+        Value::Reported(v) => json!({"reported": v}),
         Value::Class(c) => json!({"class": c}),
         Value::NotApplicable => json!("not_applicable"),
         Value::Missing(m) => json!({"missing": m.label()}),
@@ -163,8 +168,19 @@ fn observation_json(i: usize, o: &Observation) -> Json {
             json!({"job": job.to_hex(), "attempt": attempt, "worker": worker.as_ref().map(|w| w.as_str())})
         }
         Subject::Stream(s) => json!({"stream": s}),
+        Subject::Spend {
+            change,
+            purpose,
+            model,
+        } => json!({
+            "change": change.to_string(),
+            "purpose": purpose.map(|p| p.name()),
+            "model": model.as_ref().map(|m| m.as_str()),
+        }),
+        Subject::Check { run, check } => json!({"validation": run, "check": check}),
         Subject::Pr(n) => json!({"pr": n}),
         Subject::Run(n) => json!({"run": n}),
+        Subject::Landing(sha) => json!({"landing": sha}),
     };
     let source = match &o.source {
         Source::Journal { stream, events } => json!({
@@ -172,6 +188,9 @@ fn observation_json(i: usize, o: &Observation) -> Json {
             "events": events.iter().map(|e| json!({"seq": e.seq, "kind": e.kind, "schema": e.schema})).collect::<Vec<_>>(),
         }),
         Source::History { file, record } => json!({"file": file, "record": record}),
+        Source::Mainline { landings, runs } => {
+            json!({"landings.jsonl": landings, "main_runs.jsonl": runs})
+        }
     };
     json!({
         "i": i,

@@ -6,7 +6,11 @@
 //! measured, a class, not applicable, or missing with its reason.
 
 use continuum_coordinator::{JobId, Name};
+use continuum_cost::{Model, Purpose};
+use continuum_history::mainline;
 use continuum_history::metrics::{Gap, Metric as HistoryMetric, Unit as HistoryUnit};
+use continuum_kernel::ChangeId;
+use continuum_validation::Unmeasured;
 use sha2::{Digest as _, Sha256};
 
 /// Snapshot schema written by this crate.
@@ -14,7 +18,8 @@ pub const SCHEMA: &str = "continuum-telemetry/v1";
 /// Analyzer name recorded in every snapshot.
 pub const ANALYZER: &str = "continuum-telemetry";
 
-/// A metric projected from the journal events of their owning crates.
+/// A metric projected from `coordinator.*`, `validation.*`, `promotion.*`,
+/// `merge.*`, `application.*`, `group.*` and `agent-cost.*` journal events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LiveMetric {
     /// Submission, or the end of the previous attempt, to this attempt's claim.
@@ -37,10 +42,30 @@ pub enum LiveMetric {
     IntegrationLag,
     /// Where the job stands at the snapshot's basis.
     JobOutcome,
-    /// `promotion.attempt` events on one promotion stream.
+    /// Where the promotion operation stands at the snapshot's basis.
+    PromotionOutcome,
+    /// Conditional ref updates the promotion operation recorded.
     PromotionAttempts,
+    /// Durable intent to the operation's final outcome.
+    IntentToOutcome,
     /// `merge.landed` events on one stream.
     MergeLandings,
+    /// User and kernel CPU time of one recorded check, rounded up to a millisecond.
+    CheckCpu,
+    /// Largest resident set of any one process of a check (runners on Linux).
+    CheckPeakResident,
+    /// Most memory a check's processes had committed at once (runners on Windows).
+    CheckPeakCommitted,
+    /// Uncached input tokens agents reported for a change.
+    ReportedInputTokens,
+    /// Output tokens agents reported for a change.
+    ReportedOutputTokens,
+    /// Input tokens read from a prompt cache, as reported.
+    ReportedCacheReadTokens,
+    /// Input tokens written to a prompt cache, as reported.
+    ReportedCacheWriteTokens,
+    /// Money agents reported spending on a change.
+    ReportedCost,
     /// How an attempt to apply a closure onto its expected base ended.
     ApplicationOutcome,
     /// 1 when the attempt retries an earlier one, else 0: directly observed rework.
@@ -52,7 +77,7 @@ pub enum LiveMetric {
 }
 
 impl LiveMetric {
-    pub const ALL: [LiveMetric; 16] = [
+    pub const ALL: [LiveMetric; 26] = [
         LiveMetric::QueueWait,
         LiveMetric::StartDelay,
         LiveMetric::Execution,
@@ -63,8 +88,18 @@ impl LiveMetric {
         LiveMetric::ExpiredAttempts,
         LiveMetric::IntegrationLag,
         LiveMetric::JobOutcome,
+        LiveMetric::PromotionOutcome,
         LiveMetric::PromotionAttempts,
+        LiveMetric::IntentToOutcome,
         LiveMetric::MergeLandings,
+        LiveMetric::ReportedInputTokens,
+        LiveMetric::ReportedOutputTokens,
+        LiveMetric::ReportedCacheReadTokens,
+        LiveMetric::ReportedCacheWriteTokens,
+        LiveMetric::ReportedCost,
+        LiveMetric::CheckCpu,
+        LiveMetric::CheckPeakResident,
+        LiveMetric::CheckPeakCommitted,
         LiveMetric::ApplicationOutcome,
         LiveMetric::ApplicationRetry,
         LiveMetric::GroupTransactions,
@@ -83,12 +118,62 @@ impl LiveMetric {
             LiveMetric::ExpiredAttempts => "expired_attempts",
             LiveMetric::IntegrationLag => "integration_lag",
             LiveMetric::JobOutcome => "job_outcome",
+            LiveMetric::PromotionOutcome => "promotion_outcome",
             LiveMetric::PromotionAttempts => "promotion_attempts",
+            LiveMetric::IntentToOutcome => "intent_to_outcome",
             LiveMetric::MergeLandings => "merge_landings",
+            LiveMetric::ReportedInputTokens => "reported_input_tokens",
+            LiveMetric::ReportedOutputTokens => "reported_output_tokens",
+            LiveMetric::ReportedCacheReadTokens => "reported_cache_read_tokens",
+            LiveMetric::ReportedCacheWriteTokens => "reported_cache_write_tokens",
+            LiveMetric::ReportedCost => "reported_cost",
+            LiveMetric::CheckCpu => "check_cpu",
+            LiveMetric::CheckPeakResident => "check_peak_resident",
+            LiveMetric::CheckPeakCommitted => "check_peak_committed",
             LiveMetric::ApplicationOutcome => "application_outcome",
             LiveMetric::ApplicationRetry => "application_retry",
             LiveMetric::GroupTransactions => "group_transactions",
             LiveMetric::GroupChanges => "group_changes",
+        }
+    }
+}
+
+/// A signal about an integrated revision after it landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MainlineMetric {
+    /// Mainline CI on exactly the integrated revision.
+    MainCi,
+    /// Whether the mainline turned red at it or already was.
+    CiBreak,
+    /// How the first later landing that passed came about.
+    Recovery,
+    /// That landing's committer date minus this one's: a gap between landings,
+    /// not the time CI took to turn green.
+    TimeToPassingLanding,
+    /// Later landings' reverts of it or of a commit it brought in.
+    Reverts,
+    /// Reverts it carries whose target is not in the dataset.
+    UnlinkedReverts,
+}
+
+impl MainlineMetric {
+    pub const ALL: [MainlineMetric; 6] = [
+        MainlineMetric::MainCi,
+        MainlineMetric::CiBreak,
+        MainlineMetric::Recovery,
+        MainlineMetric::TimeToPassingLanding,
+        MainlineMetric::Reverts,
+        MainlineMetric::UnlinkedReverts,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MainlineMetric::MainCi => "main_ci",
+            MainlineMetric::CiBreak => "ci_break",
+            MainlineMetric::Recovery => "recovery",
+            MainlineMetric::TimeToPassingLanding => "time_to_passing_landing",
+            MainlineMetric::Reverts => "reverts",
+            MainlineMetric::UnlinkedReverts => "unlinked_reverts",
         }
     }
 }
@@ -98,6 +183,7 @@ impl LiveMetric {
 pub enum Metric {
     Live(LiveMetric),
     History(HistoryMetric),
+    Mainline(MainlineMetric),
 }
 
 /// How a metric's values read.
@@ -105,6 +191,9 @@ pub enum Metric {
 pub enum Unit {
     Millis,
     Count,
+    /// Millionths of a US dollar.
+    MicroUsd,
+    Bytes,
     /// A label such as `succeeded`; never averaged.
     Class,
 }
@@ -126,6 +215,8 @@ pub enum Role {
     Volume,
     /// How work was shared out.
     Fairness,
+    /// Resources consumed. CPU time is not elapsed time, so it is not `Work`.
+    Cost,
     Outcome,
 }
 
@@ -139,17 +230,19 @@ impl Role {
             Role::Churn => "churn",
             Role::Volume => "volume",
             Role::Fairness => "fairness",
+            Role::Cost => "cost",
             Role::Outcome => "outcome",
         }
     }
 }
 
 impl Metric {
-    /// `live.queue_wait` or `history.ci_execution`.
+    /// `live.queue_wait`, `history.ci_execution` or `mainline.main_ci`.
     pub fn name(self) -> String {
         match self {
             Metric::Live(m) => format!("live.{}", m.name()),
             Metric::History(m) => format!("history.{}", m.name()),
+            Metric::Mainline(m) => format!("mainline.{}", m.name()),
         }
     }
 
@@ -159,15 +252,27 @@ impl Metric {
                 LiveMetric::QueueWait
                 | LiveMetric::StartDelay
                 | LiveMetric::Execution
-                | LiveMetric::IntegrationLag => Unit::Millis,
+                | LiveMetric::IntegrationLag
+                | LiveMetric::IntentToOutcome
+                | LiveMetric::CheckCpu => Unit::Millis,
+                LiveMetric::CheckPeakResident | LiveMetric::CheckPeakCommitted => Unit::Bytes,
                 LiveMetric::AttemptEnd
                 | LiveMetric::JobOutcome
+                | LiveMetric::PromotionOutcome
                 | LiveMetric::ApplicationOutcome => Unit::Class,
+                LiveMetric::ReportedCost => Unit::MicroUsd,
                 _ => Unit::Count,
             },
             Metric::History(m) => match m.unit() {
                 HistoryUnit::Seconds => Unit::Millis,
                 HistoryUnit::Count => Unit::Count,
+            },
+            Metric::Mainline(m) => match m {
+                MainlineMetric::MainCi | MainlineMetric::CiBreak | MainlineMetric::Recovery => {
+                    Unit::Class
+                }
+                MainlineMetric::TimeToPassingLanding => Unit::Millis,
+                MainlineMetric::Reverts | MainlineMetric::UnlinkedReverts => Unit::Count,
             },
         }
     }
@@ -178,19 +283,28 @@ impl Metric {
             Metric::Live(m) => match m {
                 LiveMetric::QueueWait | LiveMetric::StartDelay => Role::Wait,
                 LiveMetric::Execution => Role::Work,
-                LiveMetric::IntegrationLag => Role::Integration,
+                LiveMetric::IntegrationLag | LiveMetric::IntentToOutcome => Role::Integration,
                 LiveMetric::FailedAttempts
                 | LiveMetric::ExpiredAttempts
                 | LiveMetric::ApplicationRetry => Role::Rework,
                 LiveMetric::Bypassed => Role::Fairness,
                 LiveMetric::AttemptEnd
                 | LiveMetric::JobOutcome
+                | LiveMetric::PromotionOutcome
                 | LiveMetric::ApplicationOutcome => Role::Outcome,
                 LiveMetric::Attempts
                 | LiveMetric::PromotionAttempts
                 | LiveMetric::MergeLandings
                 | LiveMetric::GroupTransactions
                 | LiveMetric::GroupChanges => Role::Volume,
+                LiveMetric::ReportedInputTokens
+                | LiveMetric::ReportedOutputTokens
+                | LiveMetric::ReportedCacheReadTokens
+                | LiveMetric::ReportedCacheWriteTokens
+                | LiveMetric::ReportedCost => Role::Cost,
+                LiveMetric::CheckCpu
+                | LiveMetric::CheckPeakResident
+                | LiveMetric::CheckPeakCommitted => Role::Cost,
             },
             Metric::History(m) => match m {
                 H::FinalQueueWait | H::CiQueue | H::OutOfQueue => Role::Wait,
@@ -201,6 +315,8 @@ impl Metric {
                 H::HeadRewrites | H::QueueEjections => Role::Churn,
                 H::QueueEntries | H::PrCiRuns | H::QueueAnchorRuns => Role::Volume,
             },
+            Metric::Mainline(MainlineMetric::UnlinkedReverts) => Role::Volume,
+            Metric::Mainline(_) => Role::Outcome,
         }
     }
 }
@@ -212,8 +328,18 @@ pub enum Missing {
     Open,
     /// The interval would be negative: the clock readings disagree.
     ClockOrder,
+    /// An event that bounds the interval records no time.
+    Untimed,
     /// The history source cannot support it, for this reason.
     History(Gap),
+    /// No agent reported it for this change.
+    NotReported,
+    /// Some of the reports added up here leave it out, so the total is unknown.
+    PartlyReported,
+    /// Nothing was observed after the landing, for this reason.
+    Mainline(mainline::Gap),
+    /// The validation runner did not measure it, for this reason.
+    Usage(Unmeasured),
 }
 
 impl Missing {
@@ -221,15 +347,31 @@ impl Missing {
         match self {
             Missing::Open => "open",
             Missing::ClockOrder => "clock_order",
+            Missing::Untimed => "untimed",
             Missing::History(g) => g.label(),
+            Missing::NotReported => "not_reported",
+            Missing::PartlyReported => "partly_reported",
+            Missing::Mainline(g) => g.label(),
+            Missing::Usage(why) => match why {
+                Unmeasured::NotRun => "not_run",
+                Unmeasured::NotRecorded => "not_recorded",
+                Unmeasured::Unsupported => "unsupported_platform",
+                Unmeasured::Killed => "killed",
+                Unmeasured::BelowRunner => "below_runner",
+                Unmeasured::BelowResolution => "below_resolution",
+                Unmeasured::Refused => "refused_by_os",
+            },
         }
     }
 }
 
-/// One observation's value. Times are milliseconds.
+/// One observation's value. Times are milliseconds, memory is bytes and money is
+/// millionths of a US dollar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     Measured(i64),
+    /// A number an agent stated about itself; nothing here checked it.
+    Reported(i64),
     Class(&'static str),
     /// The measured activity did not happen (e.g. execution of an attempt never started).
     NotApplicable,
@@ -248,8 +390,22 @@ pub enum Subject {
     },
     /// A journal stream, e.g. a promotion operation, an application attempt or a group.
     Stream(String),
+    /// Spend on one exact change revision, for one purpose on one model. Both are
+    /// `None` when no agent reported any; `model` alone when a report names none.
+    Spend {
+        change: ChangeId,
+        purpose: Option<Purpose>,
+        model: Option<Model>,
+    },
+    /// One required check of the recorded validation run at journal sequence `run`.
+    Check {
+        run: u64,
+        check: String,
+    },
     Pr(u64),
     Run(u64),
+    /// An integrated revision, by commit SHA.
+    Landing(String),
 }
 
 /// A journal event an observation was derived from: its position, kind and payload schema.
@@ -269,6 +425,12 @@ pub enum Source {
     },
     /// A record of a pinned history dataset: `prs.jsonl` by PR number, `runs.jsonl` by run id.
     History { file: &'static str, record: u64 },
+    /// Records of a pinned mainline dataset: `landings.jsonl` by SHA (the subject
+    /// first, unless its predecessor is cited) and `main_runs.jsonl` by run id.
+    Mainline {
+        landings: Vec<String>,
+        runs: Vec<u64>,
+    },
 }
 
 /// Whose clock timed the observation.
@@ -276,15 +438,25 @@ pub enum Source {
 pub enum Clock {
     /// The coordinator's injected clock, stored in each event.
     Coordinator,
+    /// The promoter's injected clock, stored beside each `promotion.*` transition.
+    Promotion,
     /// GitHub's API timestamps, whole seconds.
     GitHub,
+    /// Committer dates of Git commits, whole seconds: GitHub's clock for a merge
+    /// made there, the committer's own for a pushed commit.
+    GitCommitter,
+    /// The runner's operating system, accounting CPU time to the check.
+    ProcessCpu,
 }
 
 impl Clock {
     pub fn name(self) -> &'static str {
         match self {
             Clock::Coordinator => "coordinator",
+            Clock::Promotion => "promotion",
             Clock::GitHub => "github",
+            Clock::GitCommitter => "git_committer",
+            Clock::ProcessCpu => "process_cpu",
         }
     }
 }
@@ -295,10 +467,12 @@ pub struct Observation {
     pub subject: Subject,
     pub value: Value,
     /// The exact input it is about: a job's subject (e.g. `group/<id>@<version>`),
-    /// an application's closure, a group's identity, or a PR's or run's head SHA. `None` when the source names none.
+    /// a promotion's candidate commit, a check's validation key, a change ID,
+    /// an application's closure, a group's identity, a PR's or
+    /// run's head SHA, or the integrated revision. `None` when the source names none.
     pub revision: Option<String>,
     pub source: Source,
-    /// `None` for counts that no clock timed.
+    /// `None` for counts and sizes, which no clock timed.
     pub clock: Option<Clock>,
 }
 
@@ -380,6 +554,8 @@ impl Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coverage {
     Observed,
+    /// Only what agents state about themselves, with this limit.
+    ReportedOnly(&'static str),
     /// Events are counted; their payloads are not decoded, for this reason.
     CountedOnly(&'static str),
     /// No source in this snapshot records it, for this reason.
@@ -395,8 +571,10 @@ pub struct Snapshot {
     pub observations: Vec<Observation>,
     /// Observations not kept because `config.max_observations` was reached.
     pub dropped: usize,
-    /// Journal sequence numbers, in order, of the events their owning crate refused
-    /// on replay; none of them is observed.
+    /// Journal sequence numbers, in order, of `coordinator.*`, `promotion.*`,
+    /// `application.*` and `group.*` events their owning crate refused on replay,
+    /// `validation.evidence` events the evidence store could not read, and cost and
+    /// transaction events that do not decode; none of them is observed.
     pub rejected: Vec<u64>,
     pub coverage: Vec<(&'static str, Coverage)>,
 }
@@ -484,7 +662,15 @@ mod tests {
         let names: std::collections::BTreeSet<String> = LiveMetric::ALL
             .iter()
             .map(|m| Metric::Live(*m).name())
+            .chain(
+                MainlineMetric::ALL
+                    .iter()
+                    .map(|m| Metric::Mainline(*m).name()),
+            )
             .collect();
-        assert_eq!(names.len(), LiveMetric::ALL.len());
+        assert_eq!(
+            names.len(),
+            LiveMetric::ALL.len() + MainlineMetric::ALL.len()
+        );
     }
 }
