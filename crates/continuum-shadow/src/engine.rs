@@ -6,15 +6,15 @@ use crate::mirror::Mirror;
 use crate::record::{Check as Checked, Decision, Fit, Record, Selection};
 use crate::warm::{TARGET, Warm};
 use crate::{Error, Step};
-use continuum_affected::{Plan, Selection as Members};
+use continuum_affected::{Fallback, Plan, Selection as Members};
 use continuum_api::{ChangeApi, LocalCommandLog};
 use continuum_application::{Applications, Attempt, Report, Strategy};
 use continuum_coordinator::{Coordinator, JobId, Name, Phase, SystemClock};
-use continuum_deps::{CargoMetadata, PathClass, Snapshot, Status};
+use continuum_deps::{CargoMetadata, Snapshot, Status};
 use continuum_git::GitCli;
 use continuum_group::Groups;
 use continuum_journal::Journal;
-use continuum_kernel::{GitObjectId, Modification};
+use continuum_kernel::{GitObjectId, GitPath, Modification};
 use continuum_planner::{Block, Proposal};
 use continuum_ports::{
     AuthContext, ExpectedVersion, IdempotencyKey, Permission, Principal, RepositoryId,
@@ -438,7 +438,7 @@ impl<'a> Engine<'a> {
         let unowned: BTreeSet<_> = evidence
             .paths
             .iter()
-            .filter(|p| p.status == Status::Unknown || p.class == PathClass::WorkspaceInput)
+            .filter(|p| p.status == Status::Unknown)
             .map(|p| p.path.clone())
             .collect();
         let owned: Vec<Modification> = modifications
@@ -458,7 +458,7 @@ impl<'a> Engine<'a> {
         Ok(Scope {
             selection: Selection {
                 full: match plan.selection() {
-                    Members::Full(why) => Some(format!("{why:?}")),
+                    Members::Full(why) => Some(reason(why)),
                     Members::Affected(_) => None,
                 },
                 members: plan.members().len(),
@@ -730,6 +730,16 @@ fn pool(mirror: &Mirror, settings: &Settings, journal: &Journal) -> Result<Pool,
         config,
     )
     .step("start the pool")
+}
+
+/// Why every member is validated, readable in a record.
+fn reason(why: &Fallback) -> String {
+    let text = |p: &GitPath| String::from_utf8_lossy(p.as_bytes()).into_owned();
+    match why {
+        Fallback::Unknown(_, path) => format!("no member owns {}", text(path)),
+        Fallback::WorkspaceInput(_, path) => format!("workspace input {}", text(path)),
+        other => format!("{other:?}"),
+    }
 }
 
 /// The mirror's own ref that stands for the branch in one pull request's plan.

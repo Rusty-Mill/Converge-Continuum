@@ -195,12 +195,9 @@ fn decides_each_pull_request_and_writes_nothing_to_the_remote() {
     assert!(by[&4].checks.is_empty());
 
     assert_eq!(by[&5].decision, Decision::Promote);
-    assert!(
-        by[&5]
-            .selection
-            .full
-            .as_deref()
-            .is_some_and(|w| w.contains("Unknown"))
+    assert_eq!(
+        by[&5].selection.full.as_deref(),
+        Some("no member owns NOTES.md")
     );
     let names: Vec<&str> = by[&5].checks.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["fmt", "check"], "no member's tests to run");
