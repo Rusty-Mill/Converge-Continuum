@@ -385,6 +385,31 @@ name = "continuum-scheduler"
 version = "0.1.0"
 
 [[package]]
+name = "continuum-shadow"
+version = "0.1.0"
+dependencies = [
+ "continuum-affected",
+ "continuum-api",
+ "continuum-application",
+ "continuum-coordinator",
+ "continuum-deps",
+ "continuum-git",
+ "continuum-group",
+ "continuum-history",
+ "continuum-journal",
+ "continuum-kernel",
+ "continuum-planner",
+ "continuum-ports",
+ "continuum-report",
+ "continuum-store",
+ "continuum-transaction",
+ "continuum-validation",
+ "continuum-worker",
+ "continuum-worktree",
+ "serde_json",
+]
+
+[[package]]
 name = "continuum-slice"
 version = "0.1.0"
 dependencies = [
