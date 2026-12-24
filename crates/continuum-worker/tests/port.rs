@@ -421,6 +421,41 @@ fn a_changed_definition_withdraws_waiting_jobs_instead_of_running_something_else
 }
 
 #[test]
+fn names_sharing_a_pool_job_are_withdrawn_one_by_one_after_a_restart() {
+    let mut stricter = passing();
+    stricter.requirements.policy = CheckPolicy::new("default", "2").expect("policy");
+    // The other name was removed or changed, submitted before or after "kept".
+    let now = [
+        vec![("kept", passing())],
+        vec![("kept", passing()), ("other", stricter)],
+    ];
+    for tasks in now {
+        for order in [["kept", "other"], ["other", "kept"]] {
+            let host = Host::new();
+            let a = agent("agent:a");
+            let port = host.open(&[("kept", passing()), ("other", passing())]);
+            let [first, second] = order.map(|name| {
+                port.submit(&a, &key(name), &host.spec(name))
+                    .expect("submit")
+                    .job
+            });
+            port.with_pool(|pool, _| assert_eq!(pool.coordinator().jobs().count(), 1))
+                .expect("pool");
+            drop(port);
+
+            let port = host.open(&tasks);
+            let (kept, other) = match order[0] {
+                "kept" => (first, second),
+                _ => (second, first),
+            };
+            assert_eq!(finish(&port, &kept).verdict, Verdict::Passed, "{order:?}");
+            let report = failure(&port, &finish(&port, &other));
+            assert_eq!(report.ending, Unfinished::Withdrawn, "{order:?}");
+        }
+    }
+}
+
+#[test]
 fn definitions_are_checked_and_never_replaced() {
     let host = Host::new();
     let mut catalog = host.catalog(&[("check", passing())]);

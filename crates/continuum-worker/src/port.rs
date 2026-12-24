@@ -142,14 +142,18 @@ impl State {
                 .job(&pool)
                 .is_some_and(|job| ended(&job.phase));
             // Settled from the coordinator's record at the next step.
-            if ended || self.resume.iter().any(|(job, ..)| *job == pool) {
+            if ended {
                 continue;
             }
+            // Names can share a pool job, so each submission is checked against
+            // its own name; only the work to resume is shared.
             match catalog.resolve(&spec.at, &spec.task, spec.limits) {
                 Ok((task, admission)) if self.pool.spec(&task)?.id() == pool => {
-                    self.resume.push((pool, task, admission));
+                    if !self.resume.iter().any(|(job, ..)| *job == pool) {
+                        self.resume.push((pool, task, admission));
+                    }
                 }
-                Ok(_) | Err(Unresolved::Refused(_)) => self.withdraw(pool)?,
+                Ok(_) | Err(Unresolved::Refused(_)) => self.withdraw(&id, pool)?,
                 Err(Unresolved::Unavailable(why)) => return Err(PoolError::Catalog(why)),
             }
         }
@@ -164,7 +168,12 @@ impl State {
                 Ok(_) => {}
                 Err(PoolError::Scheduler(SchedulerError::Saturated { .. })) => return Ok(()),
                 Err(PoolError::Unserved | PoolError::TooLong { .. } | PoolError::Scheduler(_)) => {
-                    self.withdraw(job)?;
+                    // No worker serves the work, whatever name asked for it.
+                    for id in self.open.clone() {
+                        if self.entries.get(&id).map(|e| e.submitted.pool) == Some(job) {
+                            self.withdraw(&id, job)?;
+                        }
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -173,21 +182,16 @@ impl State {
         Ok(())
     }
 
-    /// Finish every open job behind `pool` as withdrawn. The coordinator job is
-    /// left as it is, so the same task can still be submitted later.
-    fn withdraw(&mut self, pool: PoolJob) -> Result<(), PoolError> {
+    /// Finish `id` as withdrawn. Its pool job is left as it is, so other names
+    /// can still run it and the same task can be submitted later.
+    fn withdraw(&mut self, id: &JobId, pool: PoolJob) -> Result<(), PoolError> {
         let job = self
             .pool
             .coordinator()
             .job(&pool)
             .ok_or(PoolError::Invariant("a submitted job is unknown"))?;
         let evidence = failure(&self.journal, job, Unfinished::Withdrawn)?;
-        for id in self.open.clone() {
-            if self.entries.get(&id).map(|e| e.submitted.pool) == Some(pool) {
-                self.finish(&id, Verdict::Failed, evidence)?;
-            }
-        }
-        Ok(())
+        self.finish(id, Verdict::Failed, evidence)
     }
 
     /// Record the result of every open job whose pool job ended.

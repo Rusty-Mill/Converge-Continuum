@@ -239,8 +239,9 @@ job, principal, key, spec) and `port-job.finished` (verdict, one artifact), sche
 **Restart.** `open` resolves each unfinished job again and resubmits it at the
 next steps, oldest first, as backpressure allows. If the name is gone, or the
 definition, Git version or `max_attempts` changed so that it is another pool job,
-the job is withdrawn rather than run as something else. The pool job stays
-queued, so submitting the same task again under the old definition still works.
+the job is withdrawn rather than run as something else. Each job is checked
+against its own name, so withdrawing one leaves others that share its pool job.
+The pool job stays queued, so submitting the same task again under the old definition still works.
 
 `with_pool` gives the host the pool and journal for what the port does not offer:
 cancelling, recording an integration and reading evidence.
