@@ -41,7 +41,6 @@ fn github() -> Canned {
     let strict = json!([{"type": "required_status_checks",
         "parameters": {"strict_required_status_checks_policy": true}}]);
     let pages = [
-        ("rules/branches/pilot?per_page=100", strict.clone()),
         ("rules/branches/pilot?per_page=100&page=1", strict),
         (
             "git/ref/heads/pilot",
@@ -72,6 +71,10 @@ fn github() -> Canned {
     )
 }
 
+fn rules_page(page: usize) -> String {
+    format!("repos/o/r/rules/branches/pilot?per_page=100&page={page}")
+}
+
 fn blocks(github: Canned, now: u64) -> Vec<Block> {
     let mut found = preflight(&plan(), github, now).expect("preflight");
     assert_eq!(found.len(), 1);
@@ -100,10 +103,7 @@ fn every_hold_is_listed_together() {
     // As on Rusty Mill's main: a merge queue, and heads may be behind.
     let rules = json!([{"type": "merge_queue"}, {"type": "required_status_checks",
         "parameters": {"strict_required_status_checks_policy": false}}]);
-    for page in ["", "&page=1"] {
-        let path = format!("repos/o/r/rules/branches/pilot?per_page=100{page}");
-        g.0.insert(path, rules.clone());
-    }
+    g.0.insert(rules_page(1), rules);
     let reviews = "repos/o/r/pulls/7/reviews?per_page=100&page=1";
     g.0.insert(reviews.into(), json!([]));
     assert_eq!(
@@ -114,6 +114,23 @@ fn every_hold_is_listed_together() {
             Block::Held(Hold::Approvals { have: 0, need: 1 }),
         ]
     );
+}
+
+#[test]
+fn a_merge_queue_on_a_later_page_is_found_and_an_endless_list_is_an_error() {
+    let mut full = vec![json!({"type": "deletion"}); 99];
+    full.push(json!({"type": "required_status_checks",
+        "parameters": {"strict_required_status_checks_policy": true}}));
+    let mut g = github();
+    g.0.insert(rules_page(1), json!(full));
+    g.0.insert(rules_page(2), json!([{"type": "merge_queue"}]));
+    assert_eq!(blocks(g, NOW), [Block::MergeQueue]);
+
+    let mut g = github();
+    for page in 1..=50 {
+        g.0.insert(rules_page(page), json!(full));
+    }
+    assert!(preflight(&plan(), g, NOW).is_err());
 }
 
 #[test]

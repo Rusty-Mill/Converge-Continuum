@@ -9,6 +9,10 @@ use continuum_ports::{GroupDefinition, TransactionId, Version};
 use serde_json::Value;
 use std::fmt::{self, Write as _};
 
+const PER_PAGE: usize = 100;
+/// Pages of rules read before the list is refused as unbounded.
+const MAX_PAGES: usize = 50;
+
 /// GitHub without its write: `PUT`, the native merge, is refused unsent.
 pub struct ReadOnly<F: Fetch>(pub F);
 
@@ -120,14 +124,26 @@ fn group(pull: PullNumber) -> Result<GroupDefinition, HostingError> {
     GroupDefinition::new(vec![(id, version)]).map_err(|e| error(e.to_string()))
 }
 
+/// Reads every page of the branch's rules; a list that never ends is an error,
+/// because a queue could be on the part not read.
 fn has_merge_queue(plan: &Plan, fetch: &impl Fetch) -> Result<bool, HostingError> {
     let (slug, branch) = (plan.repository.as_str(), plan.branch.as_str());
-    let path = format!("repos/{slug}/rules/branches/{branch}?per_page=100");
-    let error = |e: String| HostingError(format!("GET {path}: {e}"));
-    let bytes = fetch.get(&path).map_err(|e| error(e.message))?;
-    let rules: Vec<Value> = serde_json::from_slice(&bytes).map_err(|e| error(e.to_string()))?;
     let queue = |r: &Value| r.get("type").and_then(Value::as_str) == Some("merge_queue");
-    Ok(rules.iter().any(queue))
+    for page in 1..=MAX_PAGES {
+        let path = format!("repos/{slug}/rules/branches/{branch}?per_page={PER_PAGE}&page={page}");
+        let error = |e: String| HostingError(format!("GET {path}: {e}"));
+        let bytes = fetch.get(&path).map_err(|e| error(e.message))?;
+        let rules: Vec<Value> = serde_json::from_slice(&bytes).map_err(|e| error(e.to_string()))?;
+        if rules.iter().any(queue) {
+            return Ok(true);
+        }
+        if rules.len() < PER_PAGE {
+            return Ok(false);
+        }
+    }
+    Err(HostingError(format!(
+        "rules of {branch}: more than {MAX_PAGES} pages"
+    )))
 }
 
 pub fn render(plan: &Plan, findings: &[Finding]) -> String {
