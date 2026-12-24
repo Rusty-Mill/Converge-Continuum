@@ -328,6 +328,7 @@ dependencies = [
  "continuum-shadow",
  "continuum-validation",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

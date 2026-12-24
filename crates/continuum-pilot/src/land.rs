@@ -2,8 +2,8 @@
 //! the reviewers' approvals of the exact head into a grant for that head
 //! alone, and promote it through `continuum-merge`.
 
-use crate::Plan;
 use crate::preflight::{Block, ReadOnly, blocks, github};
+use crate::{Plan, Signed};
 use continuum_authority::{
     Authority, Clock, Grant, GrantId, Level, Millis, Policy, SystemClock, Target,
 };
@@ -77,7 +77,8 @@ pub struct Validated<'a, A: Artifacts> {
 }
 
 /// The pilot's journal: its policy, grants, decisions and merges. One per
-/// plan, kept for the whole pilot; opening it locks out a second landing.
+/// branch, opened by [`crate::Site::book`] and kept for the whole pilot; opening
+/// it locks out a second landing.
 pub struct Book {
     journal: Journal,
     authority: Authority,
@@ -85,9 +86,9 @@ pub struct Book {
 }
 
 impl Book {
-    /// Open the journal in `dir`. The first plan it is opened with is the only
-    /// one it serves: any change to the plan, even its window, is refused.
-    pub fn open(dir: &Path, plan: &Plan) -> Result<Self, LandError> {
+    /// Open the journal in `dir`. Once it has recorded anything, it serves only
+    /// the plan it did that for: any change to it, even its window, is refused.
+    pub(crate) fn open(dir: &Path, plan: &Plan) -> Result<Self, LandError> {
         std::fs::create_dir_all(dir).map_err(failed)?;
         let (journal, _) = Journal::open(dir.join("journal")).map_err(failed)?;
         // The journal's lock is held, so nothing else writes this file.
@@ -268,7 +269,7 @@ impl<F: Fetch> Fetch for Heard<'_, F> {
 /// what became of it. Everything is read again first, and again right before
 /// the merge; a hold sends nothing.
 pub fn land<F: Fetch, A: Artifacts>(
-    plan: &Plan,
+    signed: &Signed,
     pull: PullNumber,
     head: &GitObjectId,
     validated: &Validated<'_, A>,
@@ -276,6 +277,7 @@ pub fn land<F: Fetch, A: Artifacts>(
     book: &mut Book,
     fetch: F,
 ) -> Result<Trace, LandError> {
+    let plan = signed.plan();
     book.settle(plan, objects, &fetch)?;
     check(plan, pull, head, &fetch)?;
     let auth = actor(plan)?;

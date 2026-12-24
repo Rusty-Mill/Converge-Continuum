@@ -18,3 +18,5 @@ continuum-shadow = { path = "../continuum-shadow" }
 continuum-validation = { path = "../continuum-validation" }
 # The plan and GitHub's rules are JSON; already locked (continuum-merge).
 serde_json = "1.0.149"
+# Names a branch's journal; already locked (continuum-journal and others).
+sha2 = "0.10.9"

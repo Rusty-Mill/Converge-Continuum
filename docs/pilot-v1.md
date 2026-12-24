@@ -41,9 +41,37 @@ Every field is required and an unknown one is refused, so a misspelled bound is
 an error and not a missing bound. More than five pull requests or seven days is
 refused too.
 
+## Signing it
+
+Both signers sign the plan file itself with their own SSH key:
+
+```bash
+ssh-keygen -Y sign -n converge-pilot -f ~/.ssh/id_ed25519 plan.json
+mv plan.json.sig plan.json.<login>.sig
+```
+
+`<login>` is the signer's name in the plan, in lower case. A signature covers the
+exact bytes, so any later edit needs both again. It says more than a GitHub
+approval or comment can: tools often act on GitHub under a person's login, and
+a key with a passphrase or on a hardware token stays with the person.
+
+Which key belongs to whom is set on the machine that lands, by its administrator
+and not by the plan, in `/etc/converge-pilot/allowed_signers`:
+
+```
+one-person ssh-ed25519 AAAA...
+another-person ssh-ed25519 AAAA...
+```
+
+That file and every directory above it must belong to root and be writable by
+nobody else. The runner must not run as root. The two signatures must come from
+different keys. `continuum-pilot verify` checks all of this and prints the plan as
+the program reads it.
+
 ## Run
 
 ```bash
+continuum-pilot verify plan.json
 continuum-pilot preflight plan.json
 continuum-pilot dry-run plan.json <pull> <head> <work> <toolchain_bin> [seed_target_dir]
 ```
@@ -75,8 +103,15 @@ so `unknown` can clear on a second run.
 
 ## How one lands
 
-The journal serves only the plan it was first opened with: a longer window or
-other pull requests are refused.
+Only a signed plan can land: `land` takes a `Signed`, and checking the signatures
+is the only way to make one.
+
+Each branch has one journal, under `/var/lib/converge-pilot`, in a directory named
+from the repository and the branch. No argument moves it, so a second run meets
+the first one's lock and its unfinished merge. The administrator creates
+`/var/lib/converge-pilot` for the runner's account; the program never does, so a
+missing one stops it. Once the journal has recorded anything, it serves only that
+plan: a longer window or other pull requests are refused.
 
 1. **Settle.** An earlier merge request with no recorded outcome is read from
    GitHub. If the branch holds its landing, that is recorded. If not, and the pull
@@ -133,11 +168,11 @@ Take a request that was sent, got no answer, and takes effect later.
 
 These are missing, so nothing can merge yet:
 
-- **Signers.** They are names in a file. Nothing shows that those people agreed to
-  this repository, branch, list, window and rules. The plan has to be
-  authenticated against people configured somewhere else.
-- **One journal.** Its place must follow from the pilot and not from an argument.
-  With two journals, one does not see the other's unfinished merge or its lock.
+- **A command.** The parts above are library functions that only the tests call.
+- **The machine.** One machine, with both paths set up by its administrator. The
+  journal is local: a second machine has its own and does not see the first one's
+  unfinished merge.
+- **The signatures** of the two people on the real plan.
 - **Live evidence.** All evidence for the merge step is synthetic.
 
 ## Limits
@@ -146,9 +181,11 @@ These are missing, so nothing can merge yet:
   a real local repository, never against GitHub.
 - The checks run in the sandbox without credentials. `gh`, which can merge, runs
   outside it, as the operator, with whatever access the operator's login has.
-- The names in the journal are what the plan and GitHub's API say. The runner
-  signs the policy and records approvals for those people. It does not
-  authenticate them. Whoever can edit the plan or the journal can change them.
+- The signatures cover the plan. The runner then writes the policy and the
+  approvals into the journal in those people's names, and reviews are what
+  GitHub's API says. Whoever can write the journal can change it.
+- The program and `ssh-keygen` are trusted. Somebody who replaces either on the
+  machine can skip the signatures. `verify` works only on Unix.
 - `required-gate` on a pull request runs Linux and Windows clippy. Windows tests
   run in Rusty Mill's merge queue, which the pilot branch does not have.
 - The merge queue is read from rulesets. One set by classic branch protection is
@@ -159,5 +196,6 @@ These are missing, so nothing can merge yet:
 ## Root edits for owner reconciliation
 
 The root `Cargo.toml` gained the `crates/continuum-pilot` member and `Cargo.lock`
-its entry, which now lists more workspace crates. Both files belong to the
-sibling project. No third-party dependency was added.
+its entry, which now lists more workspace crates and `sha2`. Both files belong to
+the sibling project. No new third-party package was added: `sha2` was already
+locked.

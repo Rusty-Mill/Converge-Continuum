@@ -4,7 +4,7 @@
 use continuum_authority::{Clock, SystemClock};
 use continuum_kernel::GitObjectId;
 use continuum_merge::{GhCli, PullNumber};
-use continuum_pilot::{Plan, check, preflight, render};
+use continuum_pilot::{Plan, Site, check, preflight, render};
 use continuum_shadow::engine::{Engine, Settings};
 use continuum_shadow::intake::Subject;
 use continuum_shadow::mirror::Mirror;
@@ -15,10 +15,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "usage:
+  continuum-pilot verify <plan.json>
   continuum-pilot preflight <plan.json>
   continuum-pilot dry-run <plan.json> <pull> <head> <work_dir> <toolchain_bin> [seed_target_dir]
-`preflight` lists what holds each pull request. `dry-run` also validates one at
-exactly <head> in the sandbox. Neither merges anything.";
+`verify` checks both signatures of the plan. `preflight` lists what holds each pull request. `dry-run` also validates one at
+exactly <head> in the sandbox. None of them merges anything.";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
+        ["verify", plan] => verify(plan),
         ["preflight", plan] => list(plan),
         ["dry-run", plan, pull, head, work, toolchain, ref seed @ ..] if seed.len() <= 1 => {
             let place = Place {
@@ -58,6 +60,17 @@ struct Place<'a> {
 
 fn read(path: &str) -> Result<Plan, Box<dyn Error>> {
     Ok(Plan::from_json(&std::fs::read_to_string(path)?)?)
+}
+
+fn verify(path: &str) -> Result<String, Box<dyn Error>> {
+    let signed = Site::operator()?.signed(path.as_ref())?;
+    let [one, two] = &signed.plan().signers;
+    Ok(format!(
+        "signed by {} and {}:\n{}\n",
+        one.as_str(),
+        two.as_str(),
+        signed.plan().to_json()
+    ))
 }
 
 fn list(path: &str) -> Result<String, Box<dyn Error>> {
