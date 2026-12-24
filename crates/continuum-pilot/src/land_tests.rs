@@ -1,11 +1,14 @@
-//! Landings from end to end: a real local repository stands in for GitHub's,
+//! Here and not in `tests/`, because only this crate can make a [`Site`] in other
+//! places than the operator's. Landings from end to end: a real local repository stands in for GitHub's,
 //! the shadow engine validates the head, and the merge request makes the merge
 //! commit GitHub would.
 
+#[cfg(unix)]
+use crate::site::{owned, protected};
+use crate::{Block, Book, LandError, SignError, Signed, Site, Validated, land};
 use continuum_git::GitCli;
 use continuum_kernel::GitObjectId;
 use continuum_merge::{Fetch, FetchError, Hold, PullNumber, Trace};
-use continuum_pilot::{Block, Book, LandError, Plan, Validated, land};
 use continuum_promotion::Phase;
 use continuum_shadow::engine::{Engine, Passed, Settings};
 use continuum_shadow::intake::Subject;
@@ -35,6 +38,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .expect("git");
     assert!(out.status.success(), "git {args:?}: {out:?}");
     String::from_utf8(out.stdout).expect("utf-8").trim().into()
+}
+
+fn keygen(args: &[&str]) {
+    let out = Command::new("ssh-keygen").args(args).output();
+    let out = out.expect("ssh-keygen");
+    assert!(out.status.success(), "ssh-keygen {args:?}: {out:?}");
 }
 
 /// What GitHub does with the merge request.
@@ -220,6 +229,23 @@ impl Fixture {
         write("app/src/lib.rs", "pub fn one() -> u32 {\n    2\n}\n");
         let head = commit();
         git(&dir, &["update-ref", "refs/pull/7/head", &head]);
+        // The operator's side: who may sign, and where journals are kept.
+        let books = root.join("books");
+        std::fs::create_dir(&books).expect("books");
+        #[cfg(unix)]
+        {
+            let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(&books, private).expect("mode");
+        }
+        let mut allowed = String::new();
+        for who in ["one", "two"] {
+            let key = root.join(who);
+            let path = key.to_str().expect("utf-8");
+            keygen(&["-q", "-t", "ed25519", "-N", "", "-C", who, "-f", path]);
+            let public = std::fs::read_to_string(root.join(format!("{who}.pub"))).expect("key");
+            allowed += &format!("{who} {public}");
+        }
+        std::fs::write(root.join("allowed_signers"), allowed).expect("signers");
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.expect("clock").as_secs();
         Self {
@@ -248,23 +274,47 @@ impl Fixture {
     }
 
     fn book(&self) -> Book {
-        Book::open(&self.root.join("book"), &self.plan()).expect("book")
+        self.signed().book().expect("book")
     }
 
-    fn plan(&self) -> Plan {
-        self.plan_with("pulls", json!([7]))
+    fn site(&self) -> Site {
+        Site {
+            signers: self.root.join("allowed_signers"),
+            books: self.root.join("books"),
+            keygen: "ssh-keygen".into(),
+        }
     }
 
-    fn plan_with(&self, field: &str, value: Value) -> Plan {
+    fn signed(&self) -> Signed {
+        self.signed_with("pulls", json!([7]))
+    }
+
+    fn signed_with(&self, field: &str, value: Value) -> Signed {
+        let path = self.root.join("plan.json");
+        std::fs::write(&path, self.plan_with(field, value)).expect("plan");
+        self.sign(&path, "one", "converge-pilot");
+        self.site().signed(&path).expect("signed")
+    }
+
+    /// Sign the plan at `path` with the key of `who`.
+    fn sign(&self, path: &Path, who: &str, namespace: &str) {
+        let key = self.root.join(who);
+        let key = key.to_str().expect("utf-8");
+        let _ = std::fs::remove_file(path.with_extension("json.sig"));
+        let plan = path.to_str().expect("utf-8");
+        keygen(&["-Y", "sign", "-q", "-n", namespace, "-f", key, plan]);
+    }
+
+    fn plan_with(&self, field: &str, value: Value) -> String {
         let mut plan = json!({
-            "schema": "continuum-pilot/v2", "repository": "o/r", "branch": "pilot",
+            "schema": "continuum-pilot/v3", "repository": "o/r", "branch": "pilot",
             "from": self.base, "pulls": [7], "starts": self.now - 60,
             "ends": self.now + 3600, "min_approvals": 1,
             "required_checks": [{"name": "gate", "app": 15368}],
-            "approvers": ["reviewer"], "signers": ["one", "two"],
+            "approvers": ["reviewer"], "signer": "one",
         });
         plan[field] = value;
-        Plan::from_json(&plan.to_string()).expect("plan")
+        plan.to_string()
     }
 
     /// Validate the head once, then hand out attempts to land it.
@@ -313,7 +363,7 @@ struct Attempts<'a> {
 }
 
 impl Attempts<'_> {
-    fn land(&mut self, plan: &Plan, book: &mut Book, forge: &Forge) -> Result<Trace, LandError> {
+    fn land(&mut self, book: &mut Book, forge: &Forge) -> Result<Trace, LandError> {
         let validated = Validated {
             job: self.passed.job,
             group: self.passed.group,
@@ -322,7 +372,6 @@ impl Attempts<'_> {
             logs: &self.passed.logs,
         };
         land(
-            plan,
             PULL,
             &self.head,
             &validated,
@@ -343,13 +392,13 @@ fn a_validated_and_approved_head_lands_once() {
     let forge = f.forge(Reply::Merged);
     f.validated(|attempts| {
         let mut book = f.book();
-        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("lands");
+        let trace = attempts.land(&mut book, &forge).expect("lands");
         assert_eq!((&trace.phase, trace.pull), (&Phase::Confirmed, PULL));
         assert_eq!(hex(trace.merged.as_ref()), Some(forge.tip()));
         let parents = git(&f.dir(), &["rev-parse", "pilot^1", "pilot^2"]);
         assert_eq!(parents, format!("{}\n{}", f.base, f.head));
 
-        let again = attempts.land(&f.plan(), &mut book, &forge);
+        let again = attempts.land(&mut book, &forge);
         assert!(matches!(again, Err(LandError::Blocked(_))), "{again:?}");
         assert_eq!(forge.0.sent.get(), 1);
     });
@@ -360,19 +409,21 @@ fn nothing_is_sent_outside_the_plan_or_for_another_head_or_reviewer() {
     let f = Fixture::new();
     let forge = f.forge(Reply::Merged);
     f.validated(|attempts| {
-        let mut book = f.book();
-        let mut refused = |plan: &Plan| attempts.land(plan, &mut book, &forge).expect_err("held");
+        let mut refused = |plan: Signed| {
+            let mut book = plan.book().expect("nothing is recorded yet");
+            attempts.land(&mut book, &forge).expect_err("held")
+        };
 
-        let other = refused(&f.plan_with("pulls", json!([8])));
+        let other = refused(f.signed_with("pulls", json!([8])));
         assert!(matches!(other, LandError::NotInPlan(PULL)), "{other}");
-        let over = refused(&f.plan_with("ends", json!(f.now - 59)));
+        let over = refused(f.signed_with("ends", json!(f.now - 59)));
         assert!(
             matches!(&over, LandError::Blocked(b) if b == &[Block::OutsideWindow]),
             "{over}"
         );
         // Approved, but by nobody the plan trusts.
         *forge.0.reviewer.borrow_mut() = "stranger";
-        let stranger = refused(&f.plan());
+        let stranger = refused(f.signed());
         let none = Block::Held(Hold::Approvals { have: 0, need: 1 });
         assert!(
             matches!(&stranger, LandError::Blocked(b) if b == &[none]),
@@ -384,7 +435,7 @@ fn nothing_is_sent_outside_the_plan_or_for_another_head_or_reviewer() {
         let tree = format!("{}^{{tree}}", f.head);
         let pushed = git(&f.dir(), &["commit-tree", &tree, "-p", &f.base, "-m", "n"]);
         git(&f.dir(), &["update-ref", "refs/pull/7/head", &pushed]);
-        let LandError::Blocked(blocks) = refused(&f.plan()) else {
+        let LandError::Blocked(blocks) = refused(f.signed()) else {
             panic!("not held")
         };
         let pushed = GitObjectId::from_hex(1, &pushed).expect("oid");
@@ -394,7 +445,7 @@ fn nothing_is_sent_outside_the_plan_or_for_another_head_or_reviewer() {
         // The branch moved after validation.
         let moved = git(&f.dir(), &["commit-tree", &tree, "-p", &f.base, "-m", "o"]);
         git(&f.dir(), &["update-ref", "refs/heads/pilot", &moved]);
-        let LandError::Blocked(blocks) = refused(&f.plan()) else {
+        let LandError::Blocked(blocks) = refused(f.signed()) else {
             panic!("not held")
         };
         assert_eq!(blocks, [Block::NotOnTip, Block::Spent]);
@@ -412,13 +463,13 @@ fn an_approval_dismissed_after_the_grant_stops_the_merge() {
         for reads in 0..4 {
             *forge.0.reviewer.borrow_mut() = "reviewer";
             forge.0.trusted_reads.set(Some(reads));
-            let held = attempts.land(&f.plan(), &mut book, &forge);
+            let held = attempts.land(&mut book, &forge);
             assert!(held.is_err(), "after {reads}: {held:?}");
             assert_eq!(*forge.0.reviewer.borrow(), "stranger", "all were read");
             assert_eq!(forge.0.sent.get(), 0);
         }
         *forge.0.reviewer.borrow_mut() = "reviewer";
-        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("lands");
+        let trace = attempts.land(&mut book, &forge).expect("lands");
         assert_eq!(trace.phase, Phase::Confirmed);
     });
 }
@@ -429,28 +480,27 @@ fn a_lost_answer_is_settled_by_reading_and_never_by_sending_again() {
     let forge = f.forge(Reply::LostAndLate);
     f.validated(|attempts| {
         let mut book = f.book();
-        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("asked");
+        let trace = attempts.land(&mut book, &forge).expect("asked");
         assert_ne!(trace.phase, Phase::Confirmed);
         assert_eq!(trace.merged, None);
 
         // A new process finds GitHub merged it but the branch still lags.
         drop(book);
         let mut book = f.book();
-        let waits = book.settle(&f.plan(), &mut attempts.objects, &forge);
+        let waits = book.settle(&mut attempts.objects, &forge);
         assert!(
             matches!(waits, Err(LandError::Unsettled(PULL))),
             "{waits:?}"
         );
         *forge.0.lagging.borrow_mut() = None;
-        book.settle(&f.plan(), &mut attempts.objects, &forge)
-            .expect("settled");
+        book.settle(&mut attempts.objects, &forge).expect("settled");
         assert_eq!(forge.0.sent.get(), 1);
     });
 
     let f = Fixture::new();
     let forge = f.forge(Reply::Lost);
     f.validated(|attempts| {
-        let trace = attempts.land(&f.plan(), &mut f.book(), &forge);
+        let trace = attempts.land(&mut f.book(), &forge);
         let trace = trace.expect("lands");
         assert_eq!(trace.phase, Phase::Confirmed);
         assert_eq!(hex(trace.merged.as_ref()), Some(forge.tip()));
@@ -466,12 +516,12 @@ fn a_merge_still_on_its_way_stops_everything_until_it_cannot_happen() {
         let forge = f.forge(Reply::Delayed);
         f.validated(|attempts| {
             let mut book = f.book();
-            let trace = attempts.land(&f.plan(), &mut book, &forge).expect("asked");
+            let trace = attempts.land(&mut book, &forge).expect("asked");
             assert_eq!(trace.merged, None);
             for _ in 0..2 {
                 drop(book);
                 book = f.book();
-                let waits = attempts.land(&f.plan(), &mut book, &forge);
+                let waits = attempts.land(&mut book, &forge);
                 assert!(
                     matches!(waits, Err(LandError::Unsettled(PULL))),
                     "{waits:?}"
@@ -482,8 +532,7 @@ fn a_merge_still_on_its_way_stops_everything_until_it_cannot_happen() {
             } else {
                 forge.merge();
             }
-            book.settle(&f.plan(), &mut attempts.objects, &forge)
-                .expect("settled");
+            book.settle(&mut attempts.objects, &forge).expect("settled");
             assert_eq!(forge.0.sent.get(), 1, "never sent again");
         });
     }
@@ -495,24 +544,120 @@ fn a_refused_merge_can_be_tried_again_later() {
     let forge = f.forge(Reply::Refused);
     f.validated(|attempts| {
         let mut book = f.book();
-        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("asked");
+        let trace = attempts.land(&mut book, &forge).expect("asked");
         assert_eq!(trace.merged, None);
         assert_eq!(forge.tip(), f.base, "nothing moved");
 
         // A longer window or other pull requests may not reuse this book.
         drop(book);
         for other in [
-            f.plan_with("ends", json!(f.now + 7200)),
-            f.plan_with("pulls", json!([7, 8])),
+            f.signed_with("ends", json!(f.now + 7200)),
+            f.signed_with("pulls", json!([7, 8])),
         ] {
-            let other = Book::open(&f.root.join("book"), &other).err();
+            let other = other.book().err();
             assert!(matches!(other, Some(LandError::OtherPlan)), "{other:?}");
         }
         let mut book = f.book();
 
         forge.0.reply.set(Reply::Merged);
-        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("lands");
+        let trace = attempts.land(&mut book, &forge).expect("lands");
         assert_eq!(trace.phase, Phase::Confirmed);
         assert_eq!(forge.0.sent.get(), 2);
     });
+}
+
+#[test]
+fn a_plan_counts_only_with_its_signers_signature_of_its_exact_bytes() {
+    let f = Fixture::new();
+    let signed = f.signed();
+    let path = f.root.join("plan.json");
+    let refused = || f.site().signed(&path).expect_err("refused");
+    let unsigned = || matches!(refused(), SignError::Unsigned(who, _) if who.as_str() == "one");
+
+    // Any change after signing, even one that reads as the same plan.
+    let text = std::fs::read_to_string(&path).expect("plan");
+    std::fs::write(&path, format!("{text}\n")).expect("write");
+    assert!(unsigned(), "{}", refused());
+    std::fs::write(&path, &text).expect("write");
+    assert_eq!(f.site().signed(&path).expect("signed"), signed);
+
+    // Another trusted person's key, a signature for another purpose, none at all.
+    f.sign(&path, "two", "converge-pilot");
+    assert!(unsigned(), "{}", refused());
+    f.sign(&path, "one", "git");
+    assert!(unsigned(), "{}", refused());
+    std::fs::remove_file(f.root.join("plan.json.sig")).expect("remove");
+    assert!(unsigned(), "{}", refused());
+}
+
+#[test]
+fn a_branch_has_one_journal_and_a_lost_one_is_not_replaced() {
+    let f = Fixture::new();
+    let book = f.book();
+    let second = f.signed().book().err();
+    assert!(matches!(second, Some(LandError::Failed(_))), "it is locked");
+    drop(book);
+    // GitHub reads this as the same repository.
+    f.signed_with("repository", json!("O/R"))
+        .book()
+        .expect("nothing is recorded yet");
+    let books = f.root.join("books");
+    assert_eq!(std::fs::read_dir(&books).expect("books").count(), 1);
+
+    std::fs::remove_dir_all(&books).expect("remove");
+    assert!(f.signed().book().is_err());
+    assert!(!books.exists());
+}
+
+/// Keys and a journal of one's own do not pass for another site's.
+#[test]
+fn a_signed_plan_belongs_to_the_site_that_checked_it() {
+    let (ours, theirs) = (Fixture::new(), Fixture::new());
+    let signed = theirs.signed();
+    let foreign = ours.site().signed(&theirs.root.join("plan.json"));
+    assert!(matches!(foreign, Err(SignError::Unsigned(..))));
+
+    drop(signed.book().expect("book"));
+    let kept = |f: &Fixture| {
+        std::fs::read_dir(f.root.join("books"))
+            .expect("dir")
+            .count()
+    };
+    assert_eq!((kept(&ours), kept(&theirs)), (0, 1));
+}
+
+#[test]
+fn a_book_serves_only_the_plan_it_was_opened_with() {
+    let f = Fixture::new();
+    let book = f.signed_with("pulls", json!([7, 8])).book().expect("book");
+    assert_eq!(book.plan().pulls, [PULL, PullNumber(8)].into());
+}
+
+#[cfg(unix)]
+#[test]
+fn places_that_others_can_change_are_refused() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    let books = f.root.join("books");
+    let open = |mode| {
+        std::fs::set_permissions(&books, std::fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    let refused = |r: Result<(), SignError>| matches!(r, Err(SignError::Unprotected(_)));
+
+    protected(Path::new("/")).expect("root's");
+    open(0o777);
+    assert!(refused(owned(&books)) && refused(protected(&books)));
+    assert!(f.signed().book().is_err());
+    open(0o755);
+    owned(&books).expect("its owner's");
+
+    // The branch's own journal directory is a link to another one.
+    drop(f.book());
+    let mut entries = std::fs::read_dir(&books).expect("books");
+    let journal = entries.next().expect("one").expect("entry").path();
+    let elsewhere = f.root.join("elsewhere");
+    std::fs::rename(&journal, &elsewhere).expect("move");
+    symlink(&elsewhere, &journal).expect("link");
+    assert!(refused(owned(&journal)) && refused(protected(&journal)));
+    assert!(f.signed().book().is_err());
 }

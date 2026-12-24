@@ -58,6 +58,9 @@ impl Permit {
 #[derive(Clone, Debug, Default)]
 struct State {
     policies: BTreeMap<RepositoryId, (u64, Policy)>,
+    /// Repositories installed with one admin whose admins never changed, so
+    /// nobody could cosign. Any change of admins ends it for good.
+    solo: BTreeSet<RepositoryId>,
     grants: BTreeMap<GrantId, GrantState>,
     /// Latest decision time per repository: decision times never go backwards.
     last_at: BTreeMap<RepositoryId, Millis>,
@@ -117,8 +120,8 @@ impl Authority {
     }
 
     /// Install [`Policy::initial`] for `repository` with `admins`: operator
-    /// configuration. It promotes nothing; widening it needs two admins
-    /// ([`Authority::change_policy`]). Refused once a policy exists. Returns its version.
+    /// configuration. It promotes nothing; widening it needs two admins, or the only
+    /// one if `admins` names just one ([`Authority::change_policy`]). Refused once a policy exists. Returns its version.
     pub fn install(
         &mut self,
         journal: &mut Journal,
@@ -140,7 +143,8 @@ impl Authority {
     ///
     /// `auth` must be a current admin. A change that gives anyone more authority
     /// also needs `cosigner`, a different current admin, and may not add either of
-    /// them to `approvers` or `admins`. Level 3 is refused. Returns the new version.
+    /// them to `approvers` or `admins`. Only the admin a repository was installed
+    /// with, as its only one ever, needs no cosigner. Level 3 is refused. Returns the new version.
     pub fn change_policy(
         &mut self,
         journal: &mut Journal,
@@ -554,14 +558,14 @@ impl State {
         if !current.broadened_by(next) {
             return Ok(());
         }
-        let Some(cosigner) = cosigner else {
+        if cosigner.is_none() && !self.solo.contains(repository) {
             return refuse(Refusal::NeedsCosigner);
-        };
+        }
         let gains = |who: &Principal| {
             (next.approvers.contains(who) && !current.approvers.contains(who))
                 || (next.admins.contains(who) && !current.admins.contains(who))
         };
-        if gains(author) || gains(cosigner) {
+        if gains(author) || cosigner.is_some_and(gains) {
             return refuse(Refusal::SelfElevation);
         }
         Ok(())
@@ -578,8 +582,17 @@ impl State {
         };
         match event {
             Event::Policy {
-                repository, policy, ..
+                repository,
+                author,
+                policy,
+                ..
             } => {
+                let before = self.policies.get(&repository).map(|(_, p)| &p.admins);
+                if author.is_none() && policy.admins.len() == 1 {
+                    self.solo.insert(repository.clone());
+                } else if before != Some(&policy.admins) {
+                    self.solo.remove(&repository);
+                }
                 self.policies.insert(repository, (recorded.version, policy));
             }
             Event::Grant { grant, .. } => {

@@ -36,7 +36,8 @@ pub enum Refusal {
     NotAdmin,
     /// Level 3 (autonomous integration) cannot be put in force in this version.
     LevelThreeUnavailable,
-    /// A broadening change needs a second, different current admin as cosigner.
+    /// A broadening change needs a second, different current admin as cosigner,
+    /// unless the repository has only ever had one admin.
     NeedsCosigner,
     /// A broadening change may not add its author or cosigner to approvers or admins.
     SelfElevation,

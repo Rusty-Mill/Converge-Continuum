@@ -9,10 +9,10 @@ const NOW: u64 = 150;
 
 fn plan_json() -> Value {
     json!({
-        "schema": "continuum-pilot/v2", "repository": "o/r", "branch": "pilot", "from": BASE,
+        "schema": "continuum-pilot/v3", "repository": "o/r", "branch": "pilot", "from": BASE,
         "pulls": [7], "starts": 100, "ends": 200, "min_approvals": 1,
         "required_checks": [{"name": "gate", "app": 15368}],
-        "approvers": ["Reviewer"], "signers": ["one", "two"],
+        "approvers": ["Reviewer"], "signer": "one",
     })
 }
 
@@ -236,9 +236,9 @@ fn a_plan_outside_the_approved_bounds_is_refused() {
         ("ends", json!(100 + 7 * 86_400 + 1)),
         ("approvers", json!([])),
         ("approvers", json!(["ONE"])),
-        ("signers", json!(["one"])),
-        ("signers", json!(["one", "One"])),
-        ("schema", json!("continuum-pilot/v1")),
+        ("signer", json!(" ")),
+        ("signer", json!(["one"])),
+        ("schema", json!("continuum-pilot/v2")),
     ];
     for (field, value) in refused {
         let mut plan = plan_json();

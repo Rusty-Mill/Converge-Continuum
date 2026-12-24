@@ -2,8 +2,8 @@
 //! the reviewers' approvals of the exact head into a grant for that head
 //! alone, and promote it through `continuum-merge`.
 
-use crate::Plan;
 use crate::preflight::{Block, ReadOnly, blocks, github};
+use crate::{Plan, Signed};
 use continuum_authority::{
     Authority, Clock, Grant, GrantId, Level, Millis, Policy, SystemClock, Target,
 };
@@ -77,18 +77,26 @@ pub struct Validated<'a, A: Artifacts> {
 }
 
 /// The pilot's journal: its policy, grants, decisions and merges. One per
-/// plan, kept for the whole pilot; opening it locks out a second landing.
+/// branch, opened by [`Signed::book`] and kept for the whole pilot; opening
+/// it locks out a second landing.
 pub struct Book {
+    /// The one plan it lands for. No landing can bring another.
+    plan: Plan,
     journal: Journal,
     authority: Authority,
     promotions: Promotions,
 }
 
 impl Book {
-    /// Open the journal in `dir`. The first plan it is opened with is the only
-    /// one it serves: any change to the plan, even its window, is refused.
-    pub fn open(dir: &Path, plan: &Plan) -> Result<Self, LandError> {
-        std::fs::create_dir_all(dir).map_err(failed)?;
+    /// Open the journal in `dir`. Once it has recorded anything, it serves only
+    /// the plan it did that for: any change to it, even its window, is refused.
+    pub(crate) fn open(dir: &Path, signed: Signed) -> Result<Self, LandError> {
+        let plan = signed.into_plan();
+        let mut private = std::fs::DirBuilder::new();
+        // Whatever the umask, or the next run would refuse it.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private.recursive(true).create(dir).map_err(failed)?;
         let (journal, _) = Journal::open(dir.join("journal")).map_err(failed)?;
         // The journal's lock is held, so nothing else writes this file.
         let path = dir.join("plan.json");
@@ -96,7 +104,7 @@ impl Book {
             std::fs::write(&path, plan.to_json()).map_err(failed)?;
         } else {
             let kept = std::fs::read_to_string(&path).map_err(failed)?;
-            if Plan::from_json(&kept).map_err(failed)? != *plan {
+            if Plan::from_json(&kept).map_err(failed)? != plan {
                 return Err(LandError::OtherPlan);
             }
         }
@@ -107,7 +115,12 @@ impl Book {
             authority: Authority::load(&journal, Box::new(SystemClock)).map_err(failed)?,
             promotions: Promotions::load(&journal, retry, Box::new(SystemClock)).map_err(failed)?,
             journal,
+            plan,
         })
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
     }
 
     fn ledger(&mut self) -> Ledger<'_> {
@@ -122,10 +135,10 @@ impl Book {
     /// operations that can no longer merge anything. Only reads GitHub.
     pub fn settle<F: Fetch>(
         &mut self,
-        plan: &Plan,
         objects: &mut dyn ObjectReader,
         fetch: &F,
     ) -> Result<(), LandError> {
+        let plan = &self.plan.clone();
         let Some(&any) = plan.pulls.first() else {
             return Ok(());
         };
@@ -170,14 +183,11 @@ impl Book {
     }
 
     /// Put the plan's bounds in force: its one branch and its approvers, at
-    /// Level 2, signed by the plan's two signers.
+    /// Level 2, as its signer, the one admin.
     fn adopt(&mut self, plan: &Plan) -> Result<u64, LandError> {
         let repository = &plan.repository;
-        let admins: BTreeSet<Principal> = plan
-            .signers
-            .iter()
-            .map(principal)
-            .collect::<Result<_, _>>()?;
+        let signer = principal(&plan.signer)?;
+        let admins = BTreeSet::from([signer.clone()]);
         let wanted = Policy {
             level: Level::Preparation,
             branches: [plan.branch.clone()].into(),
@@ -196,12 +206,11 @@ impl Book {
                 .install(&mut self.journal, repository, admins)
                 .map_err(failed)?,
         };
-        let [author, cosigner] = &plan.signers;
         self.authority
             .change_policy(
                 &mut self.journal,
-                &AuthContext::new(principal(author)?, []),
-                Some(&AuthContext::new(principal(cosigner)?, [])),
+                &AuthContext::new(signer, []),
+                None,
                 repository,
                 version,
                 wanted,
@@ -268,7 +277,6 @@ impl<F: Fetch> Fetch for Heard<'_, F> {
 /// what became of it. Everything is read again first, and again right before
 /// the merge; a hold sends nothing.
 pub fn land<F: Fetch, A: Artifacts>(
-    plan: &Plan,
     pull: PullNumber,
     head: &GitObjectId,
     validated: &Validated<'_, A>,
@@ -276,7 +284,8 @@ pub fn land<F: Fetch, A: Artifacts>(
     book: &mut Book,
     fetch: F,
 ) -> Result<Trace, LandError> {
-    book.settle(plan, objects, &fetch)?;
+    book.settle(objects, &fetch)?;
+    let plan = &book.plan.clone();
     check(plan, pull, head, &fetch)?;
     let auth = actor(plan)?;
     let refused = Cell::new(false);

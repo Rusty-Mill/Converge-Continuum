@@ -82,7 +82,8 @@ pub struct Policy {
     /// Distinct approvals a grant needs.
     pub min_approvals: NonZeroU8,
     /// Principals who may change this policy. A change that broadens authority needs
-    /// two of them and never adds either to `admins` or `approvers`.
+    /// two of them, or the one there has ever been, and never adds those who make it
+    /// to `admins` or `approvers`.
     pub admins: BTreeSet<Principal>,
 }
 
