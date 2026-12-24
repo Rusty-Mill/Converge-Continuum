@@ -21,7 +21,7 @@ const BOOKS: &str = "/var/lib/converge-pilot";
 /// A plan that its signer signed. Only [`Site::signed`] makes one, and
 /// nothing lands without one. It keeps the site whose keys it was checked
 /// against, so its journal cannot be another site's.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Signed {
     plan: Plan,
     /// SHA-256 of the signed bytes, in hex.
@@ -36,13 +36,18 @@ impl Signed {
 
     /// Whether an administrator switched landing on for exactly this plan. A
     /// signature agrees to a plan; this starts it, and removing the file stops it.
+    /// Who may write the file is checked each time, before it is read.
     pub fn active(&self) -> Result<(), SignError> {
         let path = &self.site.active;
         let inactive = || SignError::Inactive(path.clone(), self.digest.clone());
-        let kept = match std::fs::read_to_string(path) {
+        path.parent().map_or(Ok(()), self.site.guard)?;
+        match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(inactive()),
-            other => other.map_err(|e| SignError::Io(path.clone(), e))?,
-        };
+            Err(e) => return Err(SignError::Io(path.clone(), e)),
+            Ok(found) if !found.is_file() => return Err(SignError::Unprotected(path.clone())),
+            Ok(_) => (self.site.guard)(path)?,
+        }
+        let kept = std::fs::read_to_string(path).map_err(|e| SignError::Io(path.clone(), e))?;
         // As `sha256sum` writes it: the digest, then the file's name.
         (kept.split_whitespace().next() == Some(&self.digest))
             .then_some(())
@@ -108,10 +113,12 @@ impl std::error::Error for SignError {}
 
 /// Where a machine keeps both, and the program that checks signatures. Outside
 /// this crate only [`Site::operator`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Site {
     pub(crate) signers: PathBuf,
     pub(crate) active: PathBuf,
+    /// Whether only an administrator can change what is at a path.
+    pub(crate) guard: fn(&Path) -> Result<(), SignError>,
     pub(crate) books: PathBuf,
     /// Whose `cargo` and `rustc` decide what counts as validated.
     pub(crate) toolchain: PathBuf,
@@ -126,6 +133,7 @@ impl Site {
         let site = Self {
             signers: SIGNERS.into(),
             active: ACTIVE.into(),
+            guard: protected,
             books: BOOKS.into(),
             toolchain: TOOLCHAIN.into(),
             keygen: KEYGEN.into(),
@@ -144,9 +152,6 @@ impl Site {
             site.toolchain.parent().unwrap_or(&site.toolchain),
             &protected,
         )?;
-        if std::fs::symlink_metadata(&site.active).is_ok() {
-            protected(&site.active)?;
-        }
         owned(&site.books)?;
         Ok(site)
     }
@@ -216,11 +221,20 @@ pub(crate) fn protected(path: &Path) -> Result<(), SignError> {
 /// `path` is a real directory that only its owner can write.
 pub(crate) fn owned(path: &Path) -> Result<(), SignError> {
     let found = std::fs::symlink_metadata(path).map_err(|e| SignError::Io(path.into(), e))?;
+    if !found.is_dir() {
+        return Err(SignError::Unprotected(path.into()));
+    }
+    private(path)
+}
+
+/// `path` is no link, and only its owner can write it.
+pub(crate) fn private(path: &Path) -> Result<(), SignError> {
+    let found = std::fs::symlink_metadata(path).map_err(|e| SignError::Io(path.into(), e))?;
     #[cfg(unix)]
     let private = std::os::unix::fs::MetadataExt::mode(&found) & 0o022 == 0;
     #[cfg(not(unix))]
     let private = true;
-    (found.is_dir() && private)
+    (!found.is_symlink() && private)
         .then_some(())
         .ok_or_else(|| SignError::Unprotected(path.into()))
 }

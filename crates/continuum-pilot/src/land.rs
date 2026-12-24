@@ -3,7 +3,7 @@
 //! alone, and promote it through `continuum-merge`.
 
 use crate::preflight::{Block, ReadOnly, blocks, github};
-use crate::{Plan, Signed};
+use crate::{Plan, SignError, Signed};
 use continuum_authority::{
     Authority, Clock, Grant, GrantId, Level, Millis, Policy, SystemClock, Target,
 };
@@ -261,19 +261,30 @@ impl Book {
     }
 }
 
-/// Notes whether GitHub refused the merge. A lost answer or a server error is
-/// not a refusal.
-struct Heard<'a, F: Fetch> {
+/// Stands between the last check and GitHub: the merge request leaves only while
+/// the plan is still switched on. Notes whether the request is known to have no
+/// effect. A lost answer or a server error does not show that.
+struct Gate<'a, F: Fetch> {
     fetch: &'a F,
+    signed: Signed,
     refused: &'a Cell<bool>,
+    stopped: &'a Cell<Option<SignError>>,
 }
 
-impl<F: Fetch> Fetch for Heard<'_, F> {
+impl<F: Fetch> Fetch for Gate<'_, F> {
     fn get(&self, path: &str) -> Result<Vec<u8>, FetchError> {
         self.fetch.get(path)
     }
 
     fn put(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, FetchError> {
+        if let Err(e) = self.signed.active() {
+            let message = format!("not sent: {e}");
+            self.refused.set(true);
+            self.stopped.set(Some(e));
+            // Counts as a refusal: without a status it may have been applied.
+            let status = Some(403);
+            return Err(FetchError { status, message });
+        }
         let reply = self.fetch.put(path, body);
         let status = reply.as_ref().err().and_then(|e| e.status);
         self.refused.set(matches!(status, Some(400..=499)));
@@ -298,12 +309,14 @@ pub(crate) fn land<F: Fetch, A: Artifacts>(
     let plan = &book.plan().clone();
     check(plan, pull, head, fetch)?;
     let auth = actor(plan)?;
-    let refused = Cell::new(false);
-    let heard = Heard {
+    let (refused, stopped) = (Cell::new(false), Cell::new(None));
+    let gate = Gate {
         fetch,
+        signed: book.signed.clone(),
         refused: &refused,
+        stopped: &stopped,
     };
-    let mut hosting = github(plan, heard).map_err(failed)?;
+    let mut hosting = github(plan, gate).map_err(failed)?;
 
     let pins = validated.group.pins().iter();
     let pins = pins.map(|p| (p.transaction.clone(), p.version)).collect();
@@ -346,10 +359,13 @@ pub(crate) fn land<F: Fetch, A: Artifacts>(
     if matches!(phase, Phase::OutcomeUnknown { .. }) {
         Merges::reconcile(&mut book.ledger(), &mut hosting, &operation).map_err(failed)?;
     } else if refused.get() && !phase.is_final() {
-        // GitHub said no, so this request cannot merge later.
+        // GitHub said no or was never asked, so nothing can merge later.
         book.promotions
             .cancel(&mut book.journal, &auth, &operation)
             .map_err(failed)?;
+    }
+    if let Some(e) = stopped.take() {
+        return Err(failed(e));
     }
     Merges::trace(&book.journal, &book.promotions, &operation)
         .map_err(failed)?

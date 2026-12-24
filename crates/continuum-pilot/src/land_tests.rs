@@ -4,6 +4,7 @@
 //! commit GitHub would.
 
 use crate::land::{Validated, land};
+use crate::site::private;
 #[cfg(unix)]
 use crate::site::{owned, protected};
 use crate::{Block, Book, LandError, SignError, Signed, Site};
@@ -66,6 +67,9 @@ pub(crate) enum Reply {
     Refused,
 }
 
+/// Something to do after this many more reads.
+type Later = (usize, Box<dyn Fn()>);
+
 /// GitHub's REST API over the repository in `dir`.
 pub(crate) struct State {
     pub(crate) dir: PathBuf,
@@ -76,6 +80,8 @@ pub(crate) struct State {
     pub(crate) reply: Cell<Reply>,
     /// Somebody else lands after this many more reads of the branch.
     pub(crate) moves_after: Cell<Option<usize>>,
+    /// What else happens on the machine meanwhile.
+    pub(crate) meanwhile: RefCell<Option<Later>>,
     /// What branch reads answer while they lag.
     pub(crate) lagging: RefCell<Option<String>>,
     pub(crate) merged: RefCell<Option<String>>,
@@ -173,6 +179,14 @@ impl Forge {
 
 impl Fetch for Forge {
     fn get(&self, path: &str) -> Result<Vec<u8>, FetchError> {
+        let meanwhile = self.0.meanwhile.take();
+        *self.0.meanwhile.borrow_mut() = match meanwhile {
+            Some((0, act)) => {
+                act();
+                None
+            }
+            left => left.map(|(n, act)| (n - 1, act)),
+        };
         let found = self.answer(path).map(|v| v.to_string().into_bytes());
         found.ok_or(FetchError {
             status: Some(404),
@@ -258,6 +272,12 @@ impl Fixture {
             let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
             std::fs::set_permissions(&books, private).expect("mode");
         }
+        // Whatever the umask.
+        #[cfg(unix)]
+        {
+            let private = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(&root, private).expect("mode");
+        }
         let mut allowed = String::new();
         for who in ["one", "two"] {
             let key = root.join(who);
@@ -288,6 +308,7 @@ impl Fixture {
             trusted_reads: Cell::new(None),
             reply: Cell::new(reply),
             moves_after: Cell::new(None),
+            meanwhile: RefCell::new(None),
             lagging: RefCell::new(None),
             merged: RefCell::new(None),
             closed: Cell::new(false),
@@ -303,6 +324,7 @@ impl Fixture {
         Site {
             signers: self.root.join("allowed_signers"),
             active: self.root.join("active"),
+            guard: private,
             books: self.root.join("books"),
             toolchain: toolchain(),
             keygen: "ssh-keygen".into(),
@@ -325,7 +347,12 @@ impl Fixture {
         let Err(SignError::Inactive(path, digest)) = signed.active() else {
             return signed;
         };
-        std::fs::write(path, format!("{digest}  plan.json\n")).expect("active");
+        std::fs::write(&path, format!("{digest}  plan.json\n")).expect("active");
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+            std::fs::set_permissions(&path, mode).expect("mode");
+        }
         signed
     }
 
@@ -602,7 +629,8 @@ fn a_plan_counts_only_with_its_signers_signature_of_its_exact_bytes() {
     std::fs::write(&path, format!("{text}\n")).expect("write");
     assert!(unsigned(), "{}", refused());
     std::fs::write(&path, &text).expect("write");
-    assert_eq!(f.site().signed(&path).expect("signed"), signed);
+    let again = f.site().signed(&path).expect("signed");
+    assert_eq!(again.plan(), signed.plan());
 
     // Another trusted person's key, a signature for another purpose, none at all.
     f.sign(&path, "two", "converge-pilot");
@@ -647,6 +675,55 @@ fn a_signed_plan_belongs_to_the_site_that_checked_it() {
             .count()
     };
     assert_eq!((kept(&ours), kept(&theirs)), (0, 1));
+}
+
+/// Switched off, switched to another plan, or opened to others after any of the
+/// reads before the merge request: it is not sent, and that is known.
+#[test]
+fn switching_off_works_until_the_request_is_sent() {
+    let f = Fixture::new();
+    let forge = f.forge(Reply::Merged);
+    let active = f.root.join("active");
+    type Act = fn(&Path);
+    let ways: &[Act] = &[
+        |path| std::fs::remove_file(path).expect("off"),
+        |path| std::fs::write(path, "0".repeat(64)).expect("another plan"),
+        #[cfg(unix)]
+        |path| {
+            let open = std::os::unix::fs::PermissionsExt::from_mode(0o666);
+            std::fs::set_permissions(path, open).expect("mode");
+        },
+        #[cfg(unix)]
+        |path| {
+            let real = path.with_extension("real");
+            std::fs::rename(path, &real).expect("move");
+            std::os::unix::fs::symlink(&real, path).expect("link");
+        },
+    ];
+    f.validated(|attempts| {
+        let mut book = f.book();
+        for reads in 0.. {
+            for &way in ways {
+                let path = active.clone();
+                let act = Box::new(move || way(&path));
+                *forge.0.meanwhile.borrow_mut() = Some((reads, act));
+                let result = attempts.land(&mut book, &forge);
+                if forge.0.meanwhile.take().is_some() || forge.0.sent.get() > 0 {
+                    // It was sent before this read, so switching off came too late.
+                    assert_eq!(result.expect("lands").phase, Phase::Confirmed);
+                    assert!(reads > 10, "{reads}");
+                    return;
+                }
+                let Err(LandError::Failed(e)) = result else {
+                    panic!("after {reads} reads: {result:?}")
+                };
+                assert!(e.is::<SignError>(), "after {reads} reads: {e}");
+                let _ = std::fs::remove_file(&active);
+                f.signed().active().expect("on again");
+            }
+        }
+    });
+    assert_eq!(forge.0.sent.get(), 1);
 }
 
 #[test]

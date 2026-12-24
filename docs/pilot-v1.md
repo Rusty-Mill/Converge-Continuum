@@ -77,10 +77,14 @@ by the machine's administrator, for one exact plan file:
 sha256sum plan.json | sudo tee /etc/converge-pilot/active
 ```
 
-`land` refuses while that file is missing or holds another digest, and reads it
-again right before it prepares the merge. `sudo rm /etc/converge-pilot/active`
-stops the pilot. A merge request already sent cannot be called back, and its outcome
-is not read until the plan is switched on again.
+`land` refuses while that file is missing or holds another digest, is not a regular
+file, or could be changed by anybody but root. It checks all of that when it starts,
+after validation, and as the last thing before it sends the merge request. A stop at
+that last check is recorded as not sent, so it holds nothing up later.
+
+`sudo rm /etc/converge-pilot/active` stops the pilot. It cannot call back a request
+that has left: one in flight, or one whose answer was lost, may still merge. Its
+outcome is not read until the plan is switched on again.
 
 ## Run
 
