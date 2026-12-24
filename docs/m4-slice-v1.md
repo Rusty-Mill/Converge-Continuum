@@ -193,8 +193,9 @@ model.
 - **Hosted merge path.** The remote is a local bare repository updated by
   `GitRemote` compare-and-swap. The GitHub merge-API path (#916) needs a strict
   ruleset on a real repository; not exercised.
-- **Pool behind `ExecutionPort` / MCP job tools.** Not used; resolving a task
-  name to a pool task needs a decision (see #1887 notes).
+- **Pool behind `ExecutionPort` / MCP job tools.** Not used by this slice. Added
+  later by #1931 ([worker-v1.md](worker-v1.md#serving-executionport)), with its
+  own end-to-end test.
 - **Graph evidence.** The planner runs without a graph, so related-change
   contention is reported as unassessed; only path contention is shown.
 - **Fetching.** After promotion the harness moves the local branch to the

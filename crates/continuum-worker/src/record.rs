@@ -187,14 +187,22 @@ fn decode(
     Ok(Record { job, at, scheduled })
 }
 
-struct Writer(Vec<u8>);
+pub(crate) struct Writer(pub(crate) Vec<u8>);
 
 impl Writer {
-    fn u32(&mut self, v: u32) {
+    /// u16 length and bytes. Every text written here is a validated name of at
+    /// most 256 bytes.
+    pub(crate) fn text(&mut self, text: &str) {
+        let len = u16::try_from(text.len()).unwrap_or(u16::MAX);
+        self.0.extend_from_slice(&len.to_be_bytes());
+        self.0.extend_from_slice(text.as_bytes());
+    }
+
+    pub(crate) fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_be_bytes());
     }
 
-    fn u64(&mut self, v: u64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_be_bytes());
     }
 
@@ -237,10 +245,16 @@ impl Writer {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Result<&[u8], &'static str> {
+    pub(crate) fn text(&mut self) -> Result<String, &'static str> {
+        let b = self.take(2)?;
+        let len = usize::from(u16::from_be_bytes([b[0], b[1]]));
+        String::from_utf8(self.take(len)?.to_vec()).map_err(|_| "text is not UTF-8")
+    }
+
+    pub(crate) fn take(&mut self, n: usize) -> Result<&[u8], &'static str> {
         if self.0.len() < n {
             return Err("truncated");
         }
@@ -249,22 +263,22 @@ impl Reader<'_> {
         Ok(head)
     }
 
-    fn u8(&mut self) -> Result<u8, &'static str> {
+    pub(crate) fn u8(&mut self) -> Result<u8, &'static str> {
         Ok(self.take(1)?[0])
     }
 
-    fn u32(&mut self) -> Result<u32, &'static str> {
+    pub(crate) fn u32(&mut self) -> Result<u32, &'static str> {
         let b = self.take(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn u64(&mut self) -> Result<u64, &'static str> {
+    pub(crate) fn u64(&mut self) -> Result<u64, &'static str> {
         let mut a = [0u8; 8];
         a.copy_from_slice(self.take(8)?);
         Ok(u64::from_be_bytes(a))
     }
 
-    fn id(&mut self) -> Result<[u8; 32], &'static str> {
+    pub(crate) fn id(&mut self) -> Result<[u8; 32], &'static str> {
         let mut a = [0u8; 32];
         a.copy_from_slice(self.take(32)?);
         Ok(a)

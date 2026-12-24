@@ -12,6 +12,39 @@ fn read_tree(reader: &mut dyn ObjectReader, id: &GitObjectId) -> Result<Vec<Entr
     tree::parse(reader.format(), id, &bytes)
 }
 
+/// Bytes of the regular (or executable) file at `path` under `tree`, or `None`
+/// when no file is there: absent, a directory, a symlink or a gitlink.
+pub fn read_file(
+    reader: &mut dyn ObjectReader,
+    tree: &GitObjectId,
+    path: &GitPath,
+) -> Result<Option<Vec<u8>>, Error> {
+    let (dirs, name) = components(path);
+    let mut tree = tree.clone();
+    for dir in dirs {
+        match child(reader, &tree, dir)? {
+            Some(EntryKind::Tree(id)) => tree = id,
+            _ => return Ok(None),
+        }
+    }
+    match child(reader, &tree, name)? {
+        Some(EntryKind::Leaf(FileState {
+            mode: FileMode::Regular | FileMode::Executable,
+            object,
+        })) => read_verified(reader, &object, ObjectKind::Blob).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn child(
+    reader: &mut dyn ObjectReader,
+    tree: &GitObjectId,
+    name: &[u8],
+) -> Result<Option<EntryKind>, Error> {
+    let entries = read_tree(reader, tree)?;
+    Ok(entries.into_iter().find(|e| e.name == name).map(|e| e.kind))
+}
+
 fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     if prefix.is_empty() {
         return name.to_vec();

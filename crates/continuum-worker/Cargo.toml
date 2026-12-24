@@ -5,16 +5,15 @@ edition = "2024"
 publish = false
 
 [dependencies]
+continuum-application = { path = "../continuum-application" }
 continuum-closure = { path = "../continuum-closure" }
 continuum-coordinator = { path = "../continuum-coordinator" }
-continuum-journal = { path = "../continuum-journal" }
-continuum-scheduler = { path = "../continuum-scheduler" }
-continuum-validation = { path = "../continuum-validation" }
-continuum-worktree = { path = "../continuum-worktree" }
-
-[dev-dependencies]
-continuum-application = { path = "../continuum-application" }
 continuum-git = { path = "../continuum-git" }
+continuum-journal = { path = "../continuum-journal" }
 continuum-kernel = { path = "../continuum-kernel" }
 continuum-ports = { path = "../continuum-ports" }
+continuum-scheduler = { path = "../continuum-scheduler" }
 continuum-store = { path = "../continuum-store" }
+continuum-validation = { path = "../continuum-validation" }
+continuum-worktree = { path = "../continuum-worktree" }
+sha2 = "0.10.9"

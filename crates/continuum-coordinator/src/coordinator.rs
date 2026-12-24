@@ -58,7 +58,7 @@ pub struct Coordinator {
     cursor: Cursor,
     jobs: BTreeMap<JobId, Job>,
     rejected: Vec<u64>,
-    clock: Box<dyn Clock>,
+    clock: Box<dyn Clock + Send>,
 }
 
 impl fmt::Debug for Coordinator {
@@ -73,7 +73,7 @@ impl fmt::Debug for Coordinator {
 
 impl Coordinator {
     /// Rebuild state from the whole journal. Transitions take their time from `clock`.
-    pub fn load(journal: &Journal, clock: Box<dyn Clock>) -> Result<Self, CoordinatorError> {
+    pub fn load(journal: &Journal, clock: Box<dyn Clock + Send>) -> Result<Self, CoordinatorError> {
         let mut coordinator = Self {
             cursor: Cursor::START,
             jobs: BTreeMap::new(),

@@ -1,6 +1,8 @@
-//! The evidence artifact a verified job points at.
+//! The evidence artifacts a finished job points at.
 
-use continuum_coordinator::{JobId, Name};
+use continuum_coordinator::{AttemptEnd, JobId, Name};
+
+use crate::record::{Reader, Writer};
 
 const DOMAIN: &[u8] = b"converge.continuum/worker-report\0";
 /// Encoding version of [`WorkerReport`].
@@ -59,6 +61,95 @@ impl WorkerReport {
     }
 }
 
+const FAILURE_DOMAIN: &[u8] = b"converge.continuum/worker-failure\0";
+/// Encoding version of [`FailureReport`].
+pub const FAILURE_SCHEMA: u8 = 1;
+
+/// Why a job ended without verifying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfinished {
+    /// Every attempt failed or expired.
+    Failed,
+    /// Cancelled, by the host or because a prerequisite did not verify.
+    Cancelled,
+    /// Not run after a restart: its task no longer resolves to the same job,
+    /// or no worker serves it.
+    Withdrawn,
+}
+
+/// The evidence of a job submitted through [`crate::PoolPort`] that ended
+/// without verifying: how it ended and how each attempt did.
+///
+/// Check results and logs of attempts that ran to the end are the
+/// `validation.evidence` records on the stream `subject` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureReport {
+    pub job: JobId,
+    /// The coordinator job's subject: `validation/<validation key hex>`.
+    pub subject: Name,
+    pub ending: Unfinished,
+    pub attempts: Vec<AttemptEnd>,
+}
+
+impl FailureReport {
+    /// Domain tag, schema byte, job id, subject, ending, attempt count, attempts.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer(FAILURE_DOMAIN.to_vec());
+        w.0.push(FAILURE_SCHEMA);
+        w.0.extend_from_slice(&self.job.0);
+        w.text(self.subject.as_str());
+        w.0.push(match self.ending {
+            Unfinished::Failed => 0,
+            Unfinished::Cancelled => 1,
+            Unfinished::Withdrawn => 2,
+        });
+        // At most `MAX_ATTEMPTS` (16) attempts.
+        w.0.push(self.attempts.len() as u8);
+        for end in &self.attempts {
+            match end {
+                AttemptEnd::Failed { reason } => {
+                    w.0.push(0);
+                    w.text(reason.as_str());
+                }
+                AttemptEnd::Expired => w.0.push(1),
+            }
+        }
+        w.0
+    }
+
+    /// Strict inverse of [`FailureReport::encode`]: anything else is `None`.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes.strip_prefix(FAILURE_DOMAIN)?);
+        if r.u8().ok()? != FAILURE_SCHEMA {
+            return None;
+        }
+        let job = JobId(r.id().ok()?);
+        let subject = Name::new(r.text().ok()?)?;
+        let ending = match r.u8().ok()? {
+            0 => Unfinished::Failed,
+            1 => Unfinished::Cancelled,
+            2 => Unfinished::Withdrawn,
+            _ => return None,
+        };
+        let count = r.u8().ok()?;
+        let attempts = (0..count)
+            .map(|_| match r.u8().ok()? {
+                0 => Some(AttemptEnd::Failed {
+                    reason: Name::new(r.text().ok()?)?,
+                }),
+                1 => Some(AttemptEnd::Expired),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        r.0.is_empty().then_some(Self {
+            job,
+            subject,
+            ending,
+            attempts,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +161,29 @@ mod tests {
             worker: Name::new("local/1").expect("name"),
             key: [9; 32],
         }
+    }
+
+    #[test]
+    fn failures_round_trip_strictly() {
+        let failure = FailureReport {
+            job: JobId([7; 32]),
+            subject: Name::new("validation/00").expect("name"),
+            ending: Unfinished::Failed,
+            attempts: vec![
+                AttemptEnd::Expired,
+                AttemptEnd::Failed {
+                    reason: Name::new("checks-failed").expect("name"),
+                },
+            ],
+        };
+        let bytes = failure.encode();
+        assert_eq!(FailureReport::decode(&bytes), Some(failure));
+        for len in 0..bytes.len() {
+            assert_eq!(FailureReport::decode(&bytes[..len]), None, "cut at {len}");
+        }
+        let long = [bytes.as_slice(), &[0]].concat();
+        assert_eq!(FailureReport::decode(&long), None, "trailing byte");
+        assert_eq!(FailureReport::decode(&report().encode()), None);
     }
 
     #[test]
