@@ -224,18 +224,7 @@ impl Pool {
         if ttl > MAX_TTL {
             return Err(PoolError::TooLong { ms: ttl });
         }
-        let hex: String = task
-            .inputs
-            .key()
-            .digest()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let spec = JobSpec {
-            subject: name(&format!("validation/{hex}"))?,
-            work: name(WORK)?,
-            max_attempts: self.config.max_attempts,
-        };
+        let spec = self.spec(&task)?;
         let id = spec.id();
         if self.scheduler.status(&request_id(&id)).is_some() {
             return Ok(id);
@@ -271,6 +260,17 @@ impl Pool {
         let task = Arc::new(task);
         self.tasks.insert(id, Pending { task, ttl });
         Ok(id)
+    }
+
+    /// The coordinator job `task` is, whether or not it was submitted.
+    pub(crate) fn spec(&self, task: &Task) -> Result<JobSpec, PoolError> {
+        let key = task.inputs.key();
+        let hex: String = key.digest().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(JobSpec {
+            subject: name(&format!("validation/{hex}"))?,
+            work: name(WORK)?,
+            max_attempts: self.config.max_attempts,
+        })
     }
 
     /// Cancel job `id`. A run in progress is told to stop; its result will be

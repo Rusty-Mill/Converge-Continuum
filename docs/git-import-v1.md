@@ -34,9 +34,11 @@ corruption fails closed. `GitCli` also sets `GIT_NO_REPLACE_OBJECTS=1` so a
 replace ref cannot substitute bytes, and `GIT_NO_LAZY_FETCH=1`. Because a
 partial clone can fetch missing objects on read and write packs, and older Git
 ignores that variable, `GitCli::open` refuses any repository configured with
-`extensions.partialClone` or a `remote.*.promisor`. Blob contents are never read: blobs are
+`extensions.partialClone` or a `remote.*.promisor`. Import never reads blob contents: blobs are
 pinned by ID, and the adapter only checks that a new non-gitlink object exists
 and is a blob. Gitlinks name commits in another repository and are not checked.
+`read_file(reader, tree, path)` is the one content read: the verified bytes of a
+regular or executable file in a tree, or `None` for anything else at that path.
 
 ## Import
 

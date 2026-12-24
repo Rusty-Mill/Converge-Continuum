@@ -9,18 +9,25 @@
 //! the coordinator. Workers never touch the journal or the coordinator and hold
 //! no promotion credential. [`LocalWorker`] materializes the candidate in a
 //! fresh disposable worktree (`continuum-worktree`) and runs the bounded
-//! validation runner there.
+//! validation runner there. [`PoolPort`] serves a pool behind
+//! `continuum_ports::ExecutionPort`: a task name at a revision resolves only
+//! through the host's [`Catalog`].
 #![forbid(unsafe_code)]
 
+mod catalog;
 mod pool;
+mod port;
 mod record;
 mod report;
+mod submission;
 mod task;
 mod worker;
 
+pub use catalog::{Catalog, CatalogError, Definition};
 pub use pool::{Config, MAX_WORKERS, Pool, Progress, Settled, WORK};
+pub use port::PoolPort;
 pub use record::{Ending, RECORD_SCHEMA, Record, Scheduled, records};
-pub use report::{REPORT_SCHEMA, WorkerReport};
+pub use report::{FAILURE_SCHEMA, FailureReport, REPORT_SCHEMA, Unfinished, WorkerReport};
 pub use task::{Admission, Capabilities, Task};
 pub use worker::{Assignment, LocalWorker, Worker, WorkerError};
 
@@ -53,7 +60,7 @@ pub enum PoolError {
         by: Name,
     },
     Journal(JournalError),
-    /// A scheduler record in the journal does not decode.
+    /// A scheduler or port-job record in the journal does not decode.
     Record {
         seq: u64,
         why: &'static str,
@@ -65,6 +72,8 @@ pub enum PoolError {
         path: PathBuf,
         source: io::Error,
     },
+    /// The catalog could not be consulted (repository or Git failure).
+    Catalog(String),
     /// A bug: a derived value broke its own bounds.
     Invariant(&'static str),
 }
@@ -88,13 +97,14 @@ impl fmt::Display for PoolError {
             }
             Self::Journal(e) => write!(f, "worker pool: {e}"),
             Self::Record { seq, why } => {
-                write!(f, "worker pool: scheduler record at seq {seq}: {why}")
+                write!(f, "worker pool: record at seq {seq}: {why}")
             }
             Self::Store(e) => write!(f, "worker pool: {e}"),
             Self::Artifact(e) => write!(f, "worker pool: {e}"),
             Self::Io { op, path, source } => {
                 write!(f, "worker pool: {op} {}: {source}", path.display())
             }
+            Self::Catalog(why) => write!(f, "worker pool: catalog: {why}"),
             Self::Invariant(why) => write!(f, "worker pool: {why}"),
         }
     }
@@ -114,6 +124,7 @@ impl std::error::Error for PoolError {
             | Self::TooLong { .. }
             | Self::AlreadyIntegrated { .. }
             | Self::Record { .. }
+            | Self::Catalog(_)
             | Self::Invariant(_) => None,
         }
     }
