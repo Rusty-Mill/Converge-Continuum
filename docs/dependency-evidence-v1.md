@@ -33,7 +33,9 @@ line and exact arguments) and a status:
 `CargoMetadata::observe(checkout, revision)` resolves the repository root, then
 requires `HEAD` to be `revision` (`RevisionMismatch`) and the work tree to hold
 exactly `HEAD` (`DirtyCheckout`): `git status --porcelain --untracked-files=all`
-is empty, no ignored file exists except a top-level `target/`, and no index entry
+is empty, no ignored file exists except a top-level `target/`, no submodule holds
+files (Git would otherwise enter it and could run what its configuration names),
+and no index entry
 is marked assume-unchanged or skip-worktree (which hide edits and sparse paths
 from `git status`). An untracked or ignored `src/bin/*.rs` would change Cargo's
 target discovery. It runs `cargo metadata --format-version 1 --no-deps --offline

@@ -1,11 +1,14 @@
-//! What the worktree holds now, as a Git tree, computed without writing to the
-//! repository: a private index and object directory, with the repository's
-//! objects as a read-only alternate.
+//! Whether the worktree still holds a given Git tree, read without writing to
+//! the repository: only a private index is written.
+//!
+//! The files may be the work of code nobody trusts, and Git runs here with the
+//! caller's rights. So no command here may enter a repository nested in the
+//! worktree: its configuration can name programs. `git add` and `git status` do.
 
 use continuum_git::hex;
 use continuum_kernel::GitObjectId;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Error;
@@ -18,55 +21,57 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn holds(dir: &Path, tree: &GitObjectId, scratch: &Path) -> Result<bool, Error> {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp = scratch.join(format!("tree-{}-{n}", std::process::id()));
-    let objects = tmp.join("objects");
-    std::fs::create_dir_all(&objects).map_err(|e| Error::io("create tree scratch", &objects, e))?;
-    let result = written_tree(dir, tree, &tmp, &objects);
+    std::fs::create_dir_all(&tmp).map_err(|e| Error::io("create tree scratch", &tmp, e))?;
+    let result = same(dir, tree, &tmp.join("index"));
     std::fs::remove_dir_all(&tmp).map_err(|e| Error::io("remove tree scratch", &tmp, e))?;
-    Ok(result? == hex(tree))
+    result
 }
 
-fn written_tree(
-    dir: &Path,
-    tree: &GitObjectId,
-    tmp: &Path,
-    objects: &Path,
-) -> Result<String, Error> {
-    let common = git(
-        dir,
-        &[],
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let alternate = PathBuf::from(common).join("objects");
-    let index = tmp.join("index");
-    let env = [
-        ("GIT_INDEX_FILE", index.as_os_str()),
-        ("GIT_OBJECT_DIRECTORY", objects.as_os_str()),
-        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate.as_os_str()),
-    ];
-    git(dir, &env, &["read-tree", &hex(tree)])?;
-    git(dir, &env, &["add", "--all", "--", "."])?;
-    git(dir, &env, &["write-tree"])
+fn same(dir: &Path, tree: &GitObjectId, index: &Path) -> Result<bool, Error> {
+    succeeded(dir, index, &["read-tree", &hex(tree)])?;
+    // Names a nested repository by its directory and does not enter it.
+    let others = ["ls-files", "--others", "--exclude-standard"];
+    if !succeeded(dir, index, &others)?.stdout.is_empty() {
+        return Ok(false);
+    }
+    // Compares every file's content, because the new index knows no times. Of
+    // a submodule it reads only which commit is checked out.
+    let refresh = ["update-index", "--really-refresh"];
+    let output = git(dir, index, &refresh)?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(failure(&refresh, &output)),
+    }
 }
 
-fn git(dir: &Path, env: &[(&str, &std::ffi::OsStr)], args: &[&str]) -> Result<String, Error> {
+fn succeeded(dir: &Path, index: &Path, args: &[&str]) -> Result<Output, Error> {
+    let output = git(dir, index, args)?;
+    match output.status.success() {
+        true => Ok(output),
+        false => Err(failure(args, &output)),
+    }
+}
+
+fn failure(args: &[&str], output: &Output) -> Error {
+    Error::Git {
+        args: args.join(" "),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    }
+}
+
+fn git(dir: &Path, index: &Path, args: &[&str]) -> Result<Output, Error> {
     let mut command = Command::new("git");
     continuum_git::clear_ambient_env(&mut command);
-    let output = command
+    command
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.autocrlf=false"])
         .args(args)
-        .envs(env.iter().copied())
+        .env("GIT_INDEX_FILE", index)
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| Error::io("run git", dir, e))?;
-    if !output.status.success() {
-        return Err(Error::Git {
-            args: args.join(" "),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .map_err(|e| Error::io("run git", dir, e))
 }

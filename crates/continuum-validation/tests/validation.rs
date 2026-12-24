@@ -729,3 +729,69 @@ fn every_check_reports_its_usage_or_why_not() {
         assert_eq!(hang.usage.peak_bytes, Err(Unmeasured::Killed));
     }
 }
+
+/// A check may leave a repository where the candidate has a submodule. Its
+/// configuration names programs, which the runner's own Git must not start.
+#[cfg(unix)]
+#[test]
+fn a_repository_that_a_check_leaves_behind_runs_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let nested = fx.repo.root.join("nested");
+    let ran = fx.repo.root.join("ran");
+    let program = fx.repo.root.join("program");
+    let script = format!("#!/bin/sh\necho ran >> '{}'\ncat\n", ran.display());
+    std::fs::write(&program, script).expect("program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    std::fs::create_dir(&nested).expect("dir");
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        continuum_git::clear_ambient_env(&mut command);
+        let out = command.arg("-C").arg(&nested).args(args).output();
+        let out = out.expect("git");
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_owned()
+    };
+    git(&["init", "--quiet", "."]);
+    git(&["config", "user.name", "n"]);
+    git(&["config", "user.email", "n@example.invalid"]);
+    std::fs::write(nested.join("f"), "f\n").expect("file");
+    git(&["add", "f"]);
+    git(&["commit", "--quiet", "-m", "nested"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let program = program.to_str().expect("utf-8");
+    git(&["config", "core.fsmonitor", program]);
+    git(&["config", "filter.x.clean", program]);
+    std::fs::write(nested.join(".git/info/attributes"), "* filter=x\n").expect("attributes");
+    std::fs::write(nested.join("f"), "g\n").expect("file");
+
+    fx.repo.git(&["read-tree", &fx.main], b"");
+    let link = format!("160000,{commit},vendor");
+    fx.repo
+        .git(&["update-index", "--add", "--cacheinfo", &link], b"");
+    let tree = fx.repo.git(&["write-tree"], b"");
+    let args = ["commit-tree", &tree, "-m", "link", "-p", &fx.main];
+    let change = fx.repo.change(&fx.repo.git(&args, b""), &[]);
+    let group = fx.closure(&fx.main, &[&change]);
+
+    // At the submodule's own path it holds the pinned commit, so the tree is
+    // the same. Anywhere else it is one more untracked entry.
+    for (place, changed) in [("vendor", false), ("extra", true)] {
+        let worktree = fx.prepare(&group);
+        let copy = format!("mkdir -p {place} && cp -R \"$NESTED/.\" {place}/");
+        let mut req = requirements(vec![sh("leave", &copy)]);
+        req.environment
+            .push(("NESTED".into(), nested.display().to_string()));
+        let inputs = bind(&applied(&group, &worktree, "agent:a"), &worktree, req);
+        let result = run(&worktree, &inputs, &fx.artifacts(), &AtomicBool::new(false));
+        match changed {
+            true => assert!(matches!(result, Err(Error::TreeChanged)), "{place}"),
+            false => assert!(result.expect("evidence").passed(), "{place}"),
+        }
+        worktree.remove().expect("remove");
+        assert!(!ran.exists(), "{place}: a nested repository's program ran");
+    }
+}

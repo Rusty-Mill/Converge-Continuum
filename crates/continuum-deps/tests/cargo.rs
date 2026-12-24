@@ -479,3 +479,33 @@ fn observing_a_subdirectory_uses_the_repository_root() {
     let from_nested = cargo().observe(nested, &head).expect("nested");
     assert_eq!(from_root, from_nested);
 }
+
+/// Cargo can run code from the checkout, and that code can leave a repository
+/// whose configuration names a program for Git to start.
+#[cfg(unix)]
+#[test]
+fn a_filled_submodule_is_refused_without_running_its_programs() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    rusty_mill_shaped(&repo);
+    let pinned = repo.commit("base");
+    let link = format!("160000,{},vendor", hex(&pinned));
+    repo.git(&["update-index", "--add", "--cacheinfo", &link]);
+    repo.git(&["commit", "--quiet", "-m", "link"]);
+    let head = repo.head();
+    std::fs::create_dir(repo.dir.join("vendor")).expect("vendor");
+    cargo().observe(&repo.dir, &head).expect("an empty one");
+
+    let ran = repo.dir.join(".git/ran");
+    let program = repo.dir.join(".git/program");
+    let script = format!("#!/bin/sh\necho ran >> '{}'\ncat\n", ran.display());
+    std::fs::write(&program, script).expect("program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let program = program.to_str().expect("utf-8");
+    repo.git(&["clone", "--quiet", ".", "vendor"]);
+    repo.git(&["-C", "vendor", "checkout", "--quiet", &hex(&pinned)]);
+    repo.git(&["-C", "vendor", "config", "core.fsmonitor", program]);
+    let refused = cargo().observe(&repo.dir, &head);
+    assert!(matches!(refused, Err(Error::DirtyCheckout(why)) if why.contains("vendor")));
+    assert!(!ran.exists(), "the submodule's program ran");
+}

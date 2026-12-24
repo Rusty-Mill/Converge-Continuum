@@ -141,10 +141,11 @@ const RUST_OVERRIDES: [&str; 6] = [
 
 /// The work tree must hold exactly `HEAD`: no changes, untracked files,
 /// ignored files Cargo could discover (only a top-level `target/` is allowed),
-/// or index entries marked assume-unchanged or skip-worktree, which hide edits
+/// files in a submodule, or index entries marked assume-unchanged or skip-worktree, which hide edits
 /// and sparse paths from `git status`.
 fn ensure_clean(top: &Path) -> Result<(), Error> {
     ensure_status_clean(top)?;
+    ensure_no_submodule_files(top)?;
     let ignored = git(
         top,
         &[
@@ -178,6 +179,28 @@ fn ensure_clean(top: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// `git status` does not look into submodules here, so none may hold files. It
+/// would run programs that a submodule's own configuration names, and Cargo may
+/// have run code from the checkout that wrote one.
+fn ensure_no_submodule_files(top: &Path) -> Result<(), Error> {
+    let staged = git_bytes(top, &["ls-files", "--stage", "-z"])?;
+    let links = staged.split(|byte| *byte == 0);
+    for link in links.filter(|entry| entry.starts_with(b"160000 ")) {
+        let link = String::from_utf8_lossy(link);
+        let path = link.split_once('\t').map_or("", |(_, path)| path);
+        let filled = match std::fs::read_dir(top.join(path)) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        // A name that is not UTF-8 would be looked for in the wrong place.
+        if filled || path.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(Error::DirtyCheckout(format!("submodule: {path}")));
+        }
+    }
+    Ok(())
+}
+
 fn ensure_status_clean(top: &Path) -> Result<(), Error> {
     let status = git(
         top,
@@ -185,7 +208,7 @@ fn ensure_status_clean(top: &Path) -> Result<(), Error> {
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
-            "--ignore-submodules=none",
+            "--ignore-submodules=dirty",
         ],
     )?;
     if status.is_empty() {
