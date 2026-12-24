@@ -1,14 +1,14 @@
 //! The pilot's bounds, as the person who approved it wrote them down.
 
 use continuum_authority::Branch;
-use continuum_merge::{PullNumber, RequiredCheck, Rules};
+use continuum_merge::{Login, PullNumber, RequiredCheck, Rules};
 use continuum_ports::RepositoryId;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU8;
 
-const FIELDS: [&str; 8] = [
+const FIELDS: [&str; 10] = [
     "schema",
     "repository",
     "branch",
@@ -17,8 +17,13 @@ const FIELDS: [&str; 8] = [
     "ends",
     "required_checks",
     "min_approvals",
+    "approvers",
+    "signers",
 ];
-const SCHEMA: &str = "continuum-pilot/v1";
+const SCHEMA: &str = "continuum-pilot/v2";
+/// The most Nano approved for the pilot: five pull requests over seven days.
+const MAX_PULLS: usize = 5;
+const MAX_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 /// Which pull requests may land where, until when, and on what evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +36,10 @@ pub struct Plan {
     pub starts: u64,
     pub ends: u64,
     pub rules: Rules,
+    /// The GitHub accounts whose review may authorize a landing.
+    pub approvers: BTreeSet<Login>,
+    /// The two people who agreed to these bounds; neither is an approver.
+    pub signers: [Login; 2],
 }
 
 /// The plan is not one a pilot may run under.
@@ -67,9 +76,19 @@ impl Plan {
             starts: number(&fields, "starts")?,
             ends: number(&fields, "ends")?,
             rules: rules(&fields)?,
+            approvers: approvers(&fields)?,
+            signers: signers(&fields)?,
         };
         if plan.starts >= plan.ends {
             return Err(PlanError("`ends` is not after `starts`".into()));
+        }
+        if plan.pulls.len() > MAX_PULLS || plan.ends - plan.starts > MAX_SECONDS {
+            return Err(PlanError(format!(
+                "more than {MAX_PULLS} pull requests or {MAX_SECONDS} seconds"
+            )));
+        }
+        if plan.signers.iter().any(|s| plan.approvers.contains(s)) {
+            return Err(PlanError("a signer may not be an approver".into()));
         }
         Ok(plan)
     }
@@ -82,6 +101,25 @@ fn pulls(fields: &Map<String, Value>) -> Result<BTreeSet<PullNumber>, PlanError>
     pulls
         .filter(|p| !p.is_empty() && p.len() == listed.len())
         .ok_or_else(|| wrong("pulls"))
+}
+
+fn approvers(fields: &Map<String, Value>) -> Result<BTreeSet<Login>, PlanError> {
+    let approvers: BTreeSet<Login> = logins(fields, "approvers")?.into_iter().collect();
+    (!approvers.is_empty())
+        .then_some(approvers)
+        .ok_or_else(|| wrong("approvers"))
+}
+
+fn signers(fields: &Map<String, Value>) -> Result<[Login; 2], PlanError> {
+    <[Login; 2]>::try_from(logins(fields, "signers")?)
+        .ok()
+        .filter(|[a, b]| a != b)
+        .ok_or_else(|| wrong("signers"))
+}
+
+fn logins(fields: &Map<String, Value>, name: &str) -> Result<Vec<Login>, PlanError> {
+    let logins = array(fields, name)?.iter().map(|v| Login::new(v.as_str()?));
+    logins.collect::<Option<_>>().ok_or_else(|| wrong(name))
 }
 
 fn rules(fields: &Map<String, Value>) -> Result<Rules, PlanError> {

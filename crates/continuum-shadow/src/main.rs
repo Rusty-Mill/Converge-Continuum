@@ -74,6 +74,7 @@ fn shadow(merged: Option<usize>, args: &[&str]) -> Result<(), Box<dyn Error>> {
         isolation: Isolation::Sandbox,
         slots: SLOTS,
         timeout: CHECK_TIMEOUT,
+        branch: None,
     };
     Engine::new(&mirror, settings)?.run(subjects, |r| {
         eprintln!(

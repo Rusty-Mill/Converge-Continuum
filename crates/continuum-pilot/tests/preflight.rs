@@ -9,9 +9,10 @@ const NOW: u64 = 150;
 
 fn plan_json() -> Value {
     json!({
-        "schema": "continuum-pilot/v1", "repository": "o/r", "branch": "pilot",
+        "schema": "continuum-pilot/v2", "repository": "o/r", "branch": "pilot",
         "pulls": [7], "starts": 100, "ends": 200, "min_approvals": 1,
         "required_checks": [{"name": "gate", "app": 15368}],
+        "approvers": ["Reviewer"], "signers": ["one", "two"],
     })
 }
 
@@ -58,6 +59,10 @@ fn github() -> Canned {
                 "head_sha": HEAD, "status": "completed", "conclusion": "success"}]}),
         ),
         (
+            &format!("git/commits/{HEAD}"),
+            json!({"sha": HEAD, "parents": [{"sha": BASE}]}),
+        ),
+        (
             "pulls/7/reviews?per_page=100&page=1",
             json!([{"id": 1, "user": {"login": "reviewer"}, "commit_id": HEAD,
                 "state": "APPROVED"}]),
@@ -76,7 +81,7 @@ fn rules_page(page: usize) -> String {
 }
 
 fn blocks(github: Canned, now: u64) -> Vec<Block> {
-    let mut found = preflight(&plan(), github, now).expect("preflight");
+    let mut found = preflight(&plan(), &github, now).expect("preflight");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].pull, PullNumber(7));
     found.remove(0).blocks
@@ -84,7 +89,7 @@ fn blocks(github: Canned, now: u64) -> Vec<Block> {
 
 #[test]
 fn a_pull_request_that_meets_the_plan_is_ready() {
-    let found = preflight(&plan(), github(), NOW).expect("preflight");
+    let found = preflight(&plan(), &github(), NOW).expect("preflight");
     let text = render(&plan(), &found);
     assert!(text.contains("1 of 1 could land now"), "{text}");
     assert!(text.contains("#7 ready"), "{text}");
@@ -130,7 +135,7 @@ fn a_merge_queue_on_a_later_page_is_found_and_an_endless_list_is_an_error() {
     for page in 1..=50 {
         g.0.insert(rules_page(page), json!(full));
     }
-    assert!(preflight(&plan(), g, NOW).is_err());
+    assert!(preflight(&plan(), &g, NOW).is_err());
 }
 
 #[test]
@@ -140,12 +145,12 @@ fn a_missing_branch_holds_and_an_unreadable_pull_request_is_an_error() {
     assert_eq!(blocks(g, NOW), [Block::NoBranch]);
     let mut g = github();
     g.0.remove("repos/o/r/pulls/7");
-    assert!(preflight(&plan(), g, NOW).is_err());
+    assert!(preflight(&plan(), &g, NOW).is_err());
 }
 
 #[test]
 fn a_write_is_refused_before_it_is_sent() {
-    let refused = ReadOnly(github()).put("repos/o/r/pulls/7/merge", b"{}");
+    let refused = ReadOnly(&github()).put("repos/o/r/pulls/7/merge", b"{}");
     assert_eq!(refused.expect_err("refused").status, Some(403));
 }
 
@@ -178,4 +183,35 @@ fn a_plan_with_a_missing_unknown_or_empty_bound_is_refused() {
         v[field] = bad.clone();
         assert!(read(&v).is_err(), "{field} = {bad}");
     }
+}
+
+#[test]
+fn a_head_that_is_not_one_commit_on_the_tip_holds() {
+    let mut g = github();
+    let commit = format!("repos/o/r/git/commits/{HEAD}");
+    g.0.insert(commit, json!({"sha": HEAD, "parents": [{"sha": HEAD}]}));
+    assert_eq!(blocks(g, NOW), [Block::NotOnTip]);
+}
+
+#[test]
+fn a_plan_outside_the_approved_bounds_is_refused() {
+    let refused = [
+        ("pulls", json!([1, 2, 3, 4, 5, 6])),
+        ("ends", json!(100 + 7 * 86_400 + 1)),
+        ("approvers", json!([])),
+        ("approvers", json!(["ONE"])),
+        ("signers", json!(["one"])),
+        ("signers", json!(["one", "One"])),
+        ("schema", json!("continuum-pilot/v1")),
+    ];
+    for (field, value) in refused {
+        let mut plan = plan_json();
+        plan[field] = value.clone();
+        let parsed = Plan::from_json(&plan.to_string());
+        assert!(parsed.is_err(), "{field}: {value}");
+    }
+    let mut most = plan_json();
+    most["pulls"] = json!([1, 2, 3, 4, 5]);
+    most["ends"] = json!(100 + 7 * 86_400);
+    assert!(Plan::from_json(&most.to_string()).is_ok());
 }

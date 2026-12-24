@@ -13,7 +13,7 @@ use continuum_application::{Applications, Attempt, Report, Strategy};
 use continuum_coordinator::{Coordinator, JobId, Name, Phase, SystemClock};
 use continuum_deps::{CargoMetadata, Snapshot, Status};
 use continuum_git::GitCli;
-use continuum_group::Groups;
+use continuum_group::{Group, Groups};
 use continuum_journal::Journal;
 use continuum_kernel::{GitObjectId, GitPath, Modification};
 use continuum_planner::{Block, Proposal};
@@ -26,8 +26,8 @@ use continuum_transaction::{
     Branch, CheckName, Manifest, Membership, PolicyRef, Target, Transactions,
 };
 use continuum_validation::{
-    Artifacts, Check, EvidenceStore, Inputs, Lock, Policy as CheckPolicy, Requirements,
-    Status as Ended, Toolchain, gate,
+    Artifacts, Check, Evidence, EvidenceStore, Inputs, JournalLogs, Lock, Policy as CheckPolicy,
+    Requirements, Status as Ended, Toolchain, gate,
 };
 use continuum_worker::{
     Admission, Capabilities, Config, LocalWorker, Policy, Pool, Resources, Scheduled, Task, Worker,
@@ -72,6 +72,18 @@ pub struct Settings {
     pub slots: u32,
     /// Bound on each check.
     pub timeout: Duration,
+    /// The branch each change is planned for. `None` gives every pull request
+    /// a ref of its own; a landing names the branch it will land on.
+    pub branch: Option<String>,
+}
+
+/// A change that would promote, with what a promotion must be shown.
+pub struct Passed<'a> {
+    pub job: JobId,
+    pub group: &'a Group,
+    pub inputs: &'a Inputs,
+    pub evidence: Evidence,
+    pub logs: JournalLogs<'a>,
 }
 
 /// One change submitted for validation.
@@ -83,6 +95,7 @@ struct Pending {
     paths: Vec<String>,
     selection: Selection,
     candidate: Candidate,
+    group: Group,
     inputs: Inputs,
     started_ms: u64,
     submitted_ms: u64,
@@ -109,6 +122,8 @@ pub struct Engine<'a> {
     /// Runs over a pull request's code: the real `cargo`, or its sandbox.
     cargo: PathBuf,
     snapshots: BTreeMap<String, Snapshot>,
+    /// The last change of each pull request decided `promote`.
+    promoted: BTreeMap<u64, (JobId, Pending)>,
 }
 
 impl<'a> Engine<'a> {
@@ -147,6 +162,7 @@ impl<'a> Engine<'a> {
             cargo: cargo(mirror, &settings)?,
             journal,
             snapshots: BTreeMap::new(),
+            promoted: BTreeMap::new(),
             settings,
         })
     }
@@ -181,6 +197,8 @@ impl<'a> Engine<'a> {
                 decided(&record)?;
                 if !settled(&record) {
                     waiting.push_back((pending.subject, pending.round + 1));
+                } else if record.decision == Decision::Promote {
+                    self.promoted.insert(record.pr, (job, pending));
                 }
             }
             if waiting.is_empty() {
@@ -188,6 +206,32 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(())
+    }
+
+    /// What pull request `pr` was validated as, if this run decided to promote it.
+    pub fn passed(&mut self, pr: u64) -> Result<Option<Passed<'_>>, Error> {
+        let Some((job, pending)) = self.promoted.get(&pr) else {
+            return Ok(None);
+        };
+        let evidence = self
+            .evidence
+            .latest(&self.journal, &pending.inputs)
+            .step("read evidence")?;
+        Ok(evidence.map(|evidence| Passed {
+            job: *job,
+            group: &pending.group,
+            inputs: &pending.inputs,
+            evidence,
+            logs: self.evidence.logs(&self.journal),
+        }))
+    }
+
+    /// The mirror's own ref that stands for the branch in one plan.
+    fn pinned(&self, pr: u64) -> String {
+        match &self.settings.branch {
+            Some(branch) => format!("refs/heads/{branch}"),
+            None => format!("refs/heads/shadow/pr-{pr}"),
+        }
     }
 
     fn ended(&self, job: &JobId) -> bool {
@@ -248,6 +292,7 @@ impl<'a> Engine<'a> {
                     paths: bound.paths,
                     selection: bound.selection,
                     candidate: bound.candidate,
+                    group: proposal.group,
                     inputs: bound.inputs,
                     started_ms,
                     submitted_ms,
@@ -263,7 +308,7 @@ impl<'a> Engine<'a> {
     /// plan Git's merge of it, as if its author had rebased.
     fn fit(&self, subject: &Subject, base: &str) -> Result<(Fit, Option<Box<Proposal>>), Error> {
         self.mirror.fetch_pull(subject.pr, &subject.head)?;
-        self.mirror.pin(&pinned(subject.pr), base)?;
+        self.mirror.pin(&self.pinned(subject.pr), base)?;
         let squashed = self.mirror.squash(base, &subject.head)?;
         let path = match self.plan(subject.pr, base, &squashed)? {
             Planned::Fits(p) => return Ok((Fit::Exact, Some(p))),
@@ -293,7 +338,7 @@ impl<'a> Engine<'a> {
         let change = imported.change.publish().step("publish")?;
         self.store.publish(&change).step("publish")?;
 
-        let branch = Branch::new(pinned(pr)).step("branch")?;
+        let branch = Branch::new(self.pinned(pr)).step("branch")?;
         let target = Target {
             repository: self.repository.clone(),
             branch: branch.clone(),
@@ -801,11 +846,6 @@ fn reason(why: &Fallback) -> String {
         Fallback::WorkspaceInput(_, path) => format!("workspace input {}", text(path)),
         other => format!("{other:?}"),
     }
-}
-
-/// The mirror's own ref that stands for the branch in one pull request's plan.
-fn pinned(pr: u64) -> String {
-    format!("refs/heads/shadow/pr-{pr}")
 }
 
 fn oid(hex: &str) -> Result<GitObjectId, Error> {

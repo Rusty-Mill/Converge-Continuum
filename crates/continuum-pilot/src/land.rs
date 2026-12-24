@@ -1,0 +1,326 @@
+//! Lands one named pull request: settle what an earlier run left open, turn
+//! the reviewers' approvals of the exact head into a grant for that head
+//! alone, and promote it through `continuum-merge`.
+
+use crate::Plan;
+use crate::preflight::{Block, ReadOnly, blocks, github};
+use continuum_authority::{
+    Authority, Clock, Grant, GrantId, Level, Millis, Policy, SystemClock, Target,
+};
+use continuum_coordinator::JobId;
+use continuum_git::ObjectReader;
+use continuum_group::Group;
+use continuum_journal::Journal;
+use continuum_kernel::GitObjectId;
+use continuum_merge::{
+    Fetch, HostedRemote, Hosting, Landing, Ledger, Login, Merges, PullNumber, PullState, Review,
+    Trace, assess, review_evidence,
+};
+use continuum_ports::{AuthContext, GroupDefinition, Permission, Principal};
+use continuum_promotion::{Blocker, Disposition, Phase, Promotions, Recovered, RetryPolicy};
+use continuum_validation::{Artifacts, Evidence, Inputs};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::num::NonZeroU32;
+use std::path::Path;
+
+/// Who asks for every landing. It is never an approver.
+const ACTOR: &str = "converge:pilot";
+/// How long a grant lasts. It also never outlives the plan.
+const GRANT_MS: u64 = 10 * 60 * 1000;
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+/// Why nothing was landed, or why it is not known whether something was.
+#[derive(Debug)]
+pub enum LandError {
+    /// The plan does not name this pull request.
+    NotInPlan(PullNumber),
+    Blocked(Vec<Block>),
+    /// No approver the plan names has approved this head.
+    NoApprover,
+    /// An earlier merge request has no known outcome yet. Run again later;
+    /// nothing else lands until GitHub answers.
+    Unsettled(PullNumber),
+    /// The ledger was made under other bounds.
+    OtherPlan,
+    Failed(Failure),
+}
+
+impl fmt::Display for LandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInPlan(pull) => write!(f, "the plan does not name {pull}"),
+            Self::Blocked(blocks) => {
+                f.write_str("held:")?;
+                blocks.iter().try_for_each(|b| write!(f, "\n  - {b}"))
+            }
+            Self::NoApprover => f.write_str("no approver in the plan approved this head"),
+            Self::Unsettled(pull) => write!(f, "the outcome of merging {pull} is unknown"),
+            Self::OtherPlan => f.write_str("the ledger belongs to another plan"),
+            Self::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for LandError {}
+
+fn failed(e: impl Into<Failure>) -> LandError {
+    LandError::Failed(e.into())
+}
+
+/// A validated head, as `continuum_shadow::engine::Passed` holds it.
+pub struct Validated<'a, A: Artifacts> {
+    pub job: JobId,
+    pub group: &'a Group,
+    pub inputs: &'a Inputs,
+    pub evidence: &'a Evidence,
+    pub logs: &'a A,
+}
+
+/// The pilot's journal: its policy, grants, decisions and merges. One per
+/// plan, kept for the whole pilot; opening it locks out a second landing.
+pub struct Book {
+    journal: Journal,
+    authority: Authority,
+    promotions: Promotions,
+}
+
+impl Book {
+    pub fn open(dir: &Path) -> Result<Self, LandError> {
+        let (journal, _) = Journal::open(dir).map_err(failed)?;
+        let retry = RetryPolicy {
+            max_attempts: NonZeroU32::MIN,
+        };
+        Ok(Self {
+            authority: Authority::load(&journal, Box::new(SystemClock)).map_err(failed)?,
+            promotions: Promotions::load(&journal, retry, Box::new(SystemClock)).map_err(failed)?,
+            journal,
+        })
+    }
+
+    fn ledger(&mut self) -> Ledger<'_> {
+        Ledger {
+            journal: &mut self.journal,
+            authority: &mut self.authority,
+            promotions: &mut self.promotions,
+        }
+    }
+
+    /// Read the outcome of any merge an earlier run asked for, and close
+    /// operations that sent nothing. Only reads GitHub.
+    pub fn settle<F: Fetch>(
+        &mut self,
+        plan: &Plan,
+        objects: &mut dyn ObjectReader,
+        fetch: &F,
+    ) -> Result<(), LandError> {
+        let Some(&any) = plan.pulls.first() else {
+            return Ok(());
+        };
+        let mut hosting = github(plan, ReadOnly(fetch)).map_err(failed)?;
+        let found = self
+            .promotions
+            .recover(
+                &mut self.journal,
+                &mut HostedRemote::new(&mut hosting, any),
+                objects,
+            )
+            .map_err(failed)?;
+        for Recovered {
+            id, disposition, ..
+        } in found
+        {
+            match disposition {
+                Disposition::Settled(Phase::Confirmed) => {
+                    Merges::record_landed(&mut self.ledger(), &mut hosting, &id).map_err(failed)?;
+                    continue;
+                }
+                Disposition::Settled(_) => continue,
+                Disposition::Blocked(Blocker::Unreadable(e)) => return Err(failed(e)),
+                Disposition::Resume { .. } | Disposition::Blocked(_) => {}
+            }
+            // The branch still reads as it was. If GitHub says it merged, the
+            // branch is about to change, and nothing may be validated on it.
+            let trace = Merges::trace(&self.journal, &self.promotions, &id).map_err(failed)?;
+            if let Some(trace) = trace
+                && hosting.pull(trace.pull).map_err(failed)?.state == PullState::Merged
+            {
+                return Err(LandError::Unsettled(trace.pull));
+            }
+            self.promotions
+                .cancel(&mut self.journal, &actor(plan)?, &id)
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// Put the plan's bounds in force: its one branch and its approvers, at
+    /// Level 2, signed by the plan's two signers.
+    fn adopt(&mut self, plan: &Plan) -> Result<u64, LandError> {
+        let repository = &plan.repository;
+        let admins: BTreeSet<Principal> = plan
+            .signers
+            .iter()
+            .map(principal)
+            .collect::<Result<_, _>>()?;
+        let wanted = Policy {
+            level: Level::Preparation,
+            branches: [plan.branch.clone()].into(),
+            approvers: plan
+                .approvers
+                .iter()
+                .map(principal)
+                .collect::<Result<_, _>>()?,
+            min_approvals: plan.rules.min_approvals(),
+            admins: admins.clone(),
+        };
+        let current = self.authority.policy(repository);
+        let current = current.map(|p| (p.version, p.policy.clone()));
+        let version = match current {
+            Some((version, policy)) if policy == wanted => return Ok(version),
+            Some((version, policy)) if policy == Policy::initial(admins.clone()) => version,
+            Some(_) => return Err(LandError::OtherPlan),
+            None => self
+                .authority
+                .install(&mut self.journal, repository, admins)
+                .map_err(failed)?,
+        };
+        let [author, cosigner] = &plan.signers;
+        self.authority
+            .change_policy(
+                &mut self.journal,
+                &AuthContext::new(principal(author)?, []),
+                Some(&AuthContext::new(principal(cosigner)?, [])),
+                repository,
+                version,
+                wanted,
+            )
+            .map_err(failed)
+    }
+
+    /// One grant for exactly `target`, approved by each of `reviews`.
+    fn grant(
+        &mut self,
+        plan: &Plan,
+        pull: PullNumber,
+        target: &Target,
+        reviews: &[Review],
+    ) -> Result<GrantId, LandError> {
+        let policy_version = self.adopt(plan)?;
+        let first = reviews.first().ok_or(LandError::NoApprover)?;
+        let now = SystemClock.now().0;
+        let grant = Grant {
+            target: target.clone(),
+            actor: actor(plan)?.principal().clone(),
+            policy_version,
+            not_before: Millis(now.max(plan.starts.saturating_mul(1000))),
+            expires: Millis((now + GRANT_MS).min(plan.ends.saturating_mul(1000))),
+        };
+        let issuer = AuthContext::new(principal(&first.reviewer)?, []);
+        let id = self
+            .authority
+            .issue(&mut self.journal, &issuer, grant)
+            .map_err(failed)?;
+        for review in reviews {
+            let approver = AuthContext::new(principal(&review.reviewer)?, []);
+            let evidence = review_evidence(&plan.repository, pull, review);
+            self.authority
+                .approve(&mut self.journal, &approver, &id, evidence)
+                .map_err(failed)?;
+        }
+        Ok(id)
+    }
+}
+
+/// Merge `pull` at exactly `head`, the commit `validated` is about, and say
+/// what became of it. Everything is read again first, and again right before
+/// the merge; a hold sends nothing.
+pub fn land<F: Fetch, A: Artifacts>(
+    plan: &Plan,
+    pull: PullNumber,
+    head: &GitObjectId,
+    validated: &Validated<'_, A>,
+    objects: &mut dyn ObjectReader,
+    book: &mut Book,
+    fetch: F,
+) -> Result<Trace, LandError> {
+    book.settle(plan, objects, &fetch)?;
+    check(plan, pull, &fetch)?;
+    let auth = actor(plan)?;
+    let mut hosting = github(plan, fetch).map_err(failed)?;
+
+    let pins = validated.group.pins().iter();
+    let pins = pins.map(|p| (p.transaction.clone(), p.version)).collect();
+    let target = Target {
+        repository: plan.repository.clone(),
+        branch: plan.branch.clone(),
+        expected_base: validated.inputs.base().clone(),
+        candidate: head.clone(),
+        group: GroupDefinition::new(pins).map_err(failed)?,
+    };
+    let seen = Merges::observe(&mut hosting, &target, pull).map_err(failed)?;
+    let approved = assess(&plan.rules, &target, &seen)
+        .map_err(|holds| LandError::Blocked(holds.into_iter().map(Block::Held).collect()))?;
+    let reviews: Vec<Review> = approved
+        .reviews
+        .into_iter()
+        .filter(|r| plan.approvers.contains(&r.reviewer))
+        .collect();
+    let grant = book.grant(plan, pull, &target, &reviews)?;
+
+    let merges = Merges::new(plan.rules.clone());
+    let landing = Landing {
+        job: validated.job,
+        pull,
+        target,
+        grant,
+        group: validated.group,
+        inputs: validated.inputs,
+        evidence: Some(validated.evidence),
+        artifacts: validated.logs,
+    };
+    let prepared = merges
+        .prepare(&mut book.ledger(), &auth, &mut hosting, objects, landing)
+        .map_err(failed)?;
+    let operation = prepared.operation;
+    let phase = merges
+        .promote(
+            &mut book.ledger(),
+            &auth,
+            &prepared.permit,
+            &mut hosting,
+            &operation,
+        )
+        .map_err(failed)?;
+    if matches!(phase, Phase::OutcomeUnknown { .. }) {
+        Merges::reconcile(&mut book.ledger(), &mut hosting, &operation).map_err(failed)?;
+    }
+    Merges::trace(&book.journal, &book.promotions, &operation)
+        .map_err(failed)?
+        .ok_or_else(|| failed("the landing left no trace"))
+}
+
+/// Whether `pull` is in the plan and nothing holds it now. Reads only.
+pub fn check<F: Fetch>(plan: &Plan, pull: PullNumber, fetch: &F) -> Result<(), LandError> {
+    if !plan.pulls.contains(&pull) {
+        return Err(LandError::NotInPlan(pull));
+    }
+    let now = SystemClock.now().0 / 1000;
+    let blocks = blocks(plan, fetch, pull, now).map_err(failed)?;
+    if blocks.is_empty() {
+        Ok(())
+    } else {
+        Err(LandError::Blocked(blocks))
+    }
+}
+
+fn actor(plan: &Plan) -> Result<AuthContext, LandError> {
+    let actor = Principal::new(ACTOR).map_err(failed)?;
+    let promote = (Permission::Promote, plan.repository.clone());
+    Ok(AuthContext::new(actor, [promote]))
+}
+
+fn principal(login: &Login) -> Result<Principal, LandError> {
+    Principal::new(login.as_str()).map_err(failed)
+}
