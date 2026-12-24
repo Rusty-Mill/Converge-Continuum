@@ -74,14 +74,19 @@ reads it.
 continuum-pilot verify plan.json
 continuum-pilot preflight plan.json
 continuum-pilot dry-run plan.json <pull> <head> <work> <toolchain_bin> [seed_target_dir]
+continuum-pilot land plan.json <pull> <head> <work> <toolchain_bin> [seed_target_dir]
 ```
 
 `preflight` lists everything that holds each pull request, and only reads.
 
 `dry-run` takes one pull request at the exact head a person names, checks it,
-validates that head and checks it again. **The program has no command that
-merges.** The landing itself is the library function `land`, which only the tests
-call, until the points under "Before the first real landing" are closed.
+validates that head and checks it again. It merges nothing.
+
+**`land` merges.** It does the same for one pull request and then asks GitHub to
+merge exactly that head into the plan's branch. It needs the signed plan and the
+operator's machine described above, and refuses to run as root. It holds the
+branch's journal from start to end. It reports success only when the branch holds
+the merge; otherwise it fails, and the next run reads the outcome first.
 
 ## What holds a pull request
 
@@ -168,9 +173,8 @@ Take a request that was sent, got no answer, and takes effect later.
 
 ## Before the first real landing
 
-These are missing, so nothing can merge yet:
+These are missing, so `land` refuses:
 
-- **A command.** The parts above are library functions that only the tests call.
 - **The machine.** One machine, with both paths set up by its administrator. The
   journal is local: a second machine has its own and does not see the first one's
   unfinished merge.
