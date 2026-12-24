@@ -3,9 +3,8 @@
 //! the shadow engine validates the head, and the merge request makes the merge
 //! commit GitHub would.
 
-use crate::site::owned;
 #[cfg(unix)]
-use crate::site::protected;
+use crate::site::{owned, protected};
 use crate::{Block, Book, LandError, SignError, Signed, Site, Validated, land};
 use continuum_git::GitCli;
 use continuum_kernel::GitObjectId;
@@ -231,10 +230,13 @@ impl Fixture {
         let head = commit();
         git(&dir, &["update-ref", "refs/pull/7/head", &head]);
         // The operator's side: who may sign, and where journals are kept.
-        let mut books = std::fs::DirBuilder::new();
+        let books = root.join("books");
+        std::fs::create_dir(&books).expect("books");
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut books, 0o700);
-        books.create(root.join("books")).expect("books");
+        {
+            let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(&books, private).expect("mode");
+        }
         let mut allowed = String::new();
         for who in ["one", "two"] {
             let key = root.join(who);
