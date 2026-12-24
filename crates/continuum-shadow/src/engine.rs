@@ -4,8 +4,9 @@
 use crate::intake::Subject;
 use crate::mirror::Mirror;
 use crate::record::{Check as Checked, Decision, Fit, Record, Selection};
+use crate::sandbox::{self, Isolation, View};
 use crate::warm::{TARGET, Warm};
-use crate::{Error, Step};
+use crate::{Error, Step, utf8};
 use continuum_affected::{Fallback, Plan, Selection as Members};
 use continuum_api::{ChangeApi, LocalCommandLog};
 use continuum_application::{Applications, Attempt, Report, Strategy};
@@ -40,11 +41,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The checks a change must pass, by policy name and version.
-const POLICY: (&str, &str) = ("shadow", "1");
+const POLICY: (&str, &str) = ("shadow", "2");
 const MAX_LOG: u64 = 8 << 20;
 const POLL: Duration = Duration::from_millis(100);
 /// Times one live pull request is validated before a moving branch wins.
 const MAX_ROUNDS: u32 = 3;
+
+/// Whether `record` ends its pull request's run. A stale one does not while
+/// another round is due, so a run stopped in between must take it up again.
+pub fn settled(record: &Record) -> bool {
+    !matches!(record.decision, Decision::Stale { .. }) || record.round >= MAX_ROUNDS
+}
 
 /// Where and how a shadow run validates.
 #[derive(Clone, Debug)]
@@ -57,6 +64,8 @@ pub struct Settings {
     pub toolchain: PathBuf,
     /// Cached builds of third-party dependencies (see [`crate::warm`]).
     pub seed: Option<PathBuf>,
+    /// How the pull requests' code is run.
+    pub isolation: Isolation,
     pub slots: u32,
     /// Bound on each check.
     pub timeout: Duration,
@@ -94,6 +103,8 @@ pub struct Engine<'a> {
     evidence: EvidenceStore,
     pool: Pool,
     toolchain: Toolchain,
+    /// Runs over a pull request's code: the real `cargo`, or its sandbox.
+    cargo: PathBuf,
     snapshots: BTreeMap<String, Snapshot>,
 }
 
@@ -129,6 +140,7 @@ impl<'a> Engine<'a> {
             evidence: EvidenceStore::load(&journal).step("load evidence")?,
             pool: pool(mirror, &settings, &journal)?,
             toolchain: toolchain(&settings)?,
+            cargo: cargo(mirror, &settings)?,
             journal,
             snapshots: BTreeMap::new(),
             settings,
@@ -163,8 +175,7 @@ impl<'a> Engine<'a> {
                 };
                 let record = self.decide(&job, &pending)?;
                 decided(&record)?;
-                let again = matches!(record.decision, Decision::Stale { .. });
-                if again && pending.round < MAX_ROUNDS {
+                if !settled(&record) {
                     waiting.push_back((pending.subject, pending.round + 1));
                 }
             }
@@ -385,7 +396,7 @@ impl<'a> Engine<'a> {
             environment: environment(&self.settings, &tree)?,
             policy: CheckPolicy::new(POLICY.0, POLICY.1).step("policy")?,
             scope: scope.plan.scope(),
-            checks: checks(&self.settings, &scope)?,
+            checks: checks(&self.cargo, self.settings.timeout, &scope)?,
             max_log_bytes: MAX_LOG,
         };
         let inputs = Inputs::bind(&application, &candidate, lock, requirements)
@@ -476,11 +487,13 @@ impl<'a> Engine<'a> {
     /// Cargo metadata at `commit`. The checkout's locked dependencies are
     /// downloaded too, because the checks run offline.
     fn observe(&self, commit: &str) -> Result<Snapshot, Error> {
-        let cargo = self.settings.toolchain.join("cargo");
         self.mirror.checkout(commit, |dir| {
-            let fetched = Command::new(&cargo)
-                .args(["fetch", "--locked", "--quiet"])
-                .current_dir(dir)
+            // This one has the network and the caller's credentials, so it runs
+            // where Cargo does not find the checkout's own configuration.
+            let fetched = Command::new(self.settings.toolchain.join("cargo"))
+                .args(["fetch", "--locked", "--quiet", "--manifest-path"])
+                .arg(dir.join("Cargo.toml"))
+                .current_dir(&self.settings.work)
                 .output()
                 .step("run cargo fetch")?;
             // A lock file the manifests disagree with is the change's fault,
@@ -489,7 +502,7 @@ impl<'a> Engine<'a> {
                 let why = String::from_utf8_lossy(&fetched.stderr);
                 eprintln!("cargo fetch at {commit}: {}", why.trim());
             }
-            CargoMetadata::new(&cargo)
+            CargoMetadata::new(&self.cargo)
                 .observe(dir, &oid(commit)?)
                 .step("read Cargo metadata")
         })
@@ -596,15 +609,14 @@ struct Scope {
     owners: BTreeSet<String>,
 }
 
-/// Policy `shadow@1`: formatting of the workspace, a type check of every
+/// Policy `shadow@2`: formatting of the workspace, a type check of every
 /// target of the selected members, and the tests of the members the change
 /// touches. One Cargo call per check, so a full scope stays affordable.
-fn checks(settings: &Settings, scope: &Scope) -> Result<Vec<Check>, Error> {
-    let cargo = settings.toolchain.join("cargo");
-    let cargo = utf8(&cargo)?;
+fn checks(cargo: &Path, timeout: Duration, scope: &Scope) -> Result<Vec<Check>, Error> {
+    let cargo = utf8(cargo)?;
     let check = |name: &str, args: &[&str]| {
         let argv: Vec<&str> = [cargo].into_iter().chain(args.iter().copied()).collect();
-        Check::new(name, &argv, settings.timeout).step("check")
+        Check::new(name, &argv, timeout).step("check")
     };
     let mut selected = vec!["check", "--locked", "--offline", "--all-targets"];
     match scope.plan.selection() {
@@ -645,19 +657,25 @@ const PASSED_ON: [&str; 16] = [
     "WINDIR",
 ];
 
-/// The checks' whole environment: the observed repository's CI settings, its
-/// toolchain first on `PATH`, and a target directory per candidate tree.
+/// The checks' whole environment: [`common`] and a target directory per
+/// candidate tree.
 fn environment(settings: &Settings, tree: &str) -> Result<Vec<(String, String)>, Error> {
+    let target = settings.work.join(format!("target-{tree}"));
+    let mut out = common(settings)?;
+    out.push((TARGET.to_owned(), utf8(&target)?.to_owned()));
+    Ok(out)
+}
+
+/// The observed repository's CI settings, with its toolchain first on `PATH`.
+fn common(settings: &Settings) -> Result<Vec<(String, String)>, Error> {
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(
         std::iter::once(settings.toolchain.clone()).chain(std::env::split_paths(&inherited)),
     )
     .step("build PATH")?;
     let path = path.into_string().map_err(|_| "PATH is not UTF-8");
-    let target = settings.work.join(format!("target-{tree}"));
     let tool = |name: &str| Ok::<_, Error>(utf8(&settings.toolchain.join(name))?.to_owned());
     let mut out = vec![
-        (TARGET.to_owned(), utf8(&target)?.to_owned()),
         ("PATH".to_owned(), path.step("build PATH")?),
         ("RUSTC".to_owned(), tool("rustc")?),
         ("RUSTDOC".to_owned(), tool("rustdoc")?),
@@ -671,6 +689,27 @@ fn environment(settings: &Settings, tree: &str) -> Result<Vec<(String, String)>,
         }
     }
     Ok(out)
+}
+
+/// The `cargo` that runs over a pull request's code.
+fn cargo(mirror: &Mirror, settings: &Settings) -> Result<PathBuf, Error> {
+    if settings.isolation == Isolation::Trusted {
+        return Ok(settings.toolchain.join("cargo"));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = home.ok_or("HOME is not set").step("start the sandbox")?;
+    let cargo_home =
+        std::env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
+    let path = settings.work.join("sandboxed-cargo");
+    let view = View {
+        toolchain: &settings.toolchain,
+        mirror: &std::fs::canonicalize(mirror.dir()).step("find the mirror")?,
+        home: &home,
+        cargo_home: &cargo_home,
+        environment: &common(settings)?,
+    };
+    sandbox::install(&path, &view)?;
+    Ok(path)
 }
 
 fn toolchain(settings: &Settings) -> Result<Toolchain, Error> {
@@ -750,10 +789,6 @@ fn pinned(pr: u64) -> String {
 fn oid(hex: &str) -> Result<GitObjectId, Error> {
     let format = if hex.len() == 64 { 2 } else { 1 };
     GitObjectId::from_hex(format, hex).step("object id")
-}
-
-fn utf8(path: &Path) -> Result<&str, Error> {
-    path.to_str().ok_or("path is not UTF-8").step("read a path")
 }
 
 fn millis(d: Duration) -> u64 {

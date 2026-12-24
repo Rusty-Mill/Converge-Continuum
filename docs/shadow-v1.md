@@ -25,7 +25,8 @@ continuum-shadow report . live.jsonl merged.jsonl
   `cargo clean --workspace` in it so it holds no workspace member.
 
 One JSON line is written per decision as it is made. A pull request already
-recorded at the same head is skipped, so a stopped run can be started again.
+decided at the same head is skipped, so a stopped run can be started again. A
+`stale` line with another round due does not count as decided.
 
 ## Why it cannot write
 
@@ -37,8 +38,23 @@ recorded at the same head is skipped, so a stopped run can be started again.
   `continuum-board` are not dependencies, directly or indirectly. A test checks
   the tree, and another checks that no ref of the observed repository moves.
 
-The `gh` session it borrows may itself be able to write. The guarantee is that
-no code here asks it to.
+That covers Converge's own code. A pull request's build scripts, tests and Cargo
+configuration are somebody else's, and the `gh` session on the host may be able
+to write. So that code runs in a bubblewrap sandbox (`src/sandbox.rs`):
+
+- no network, and no view of the host's processes;
+- only the listed environment, so no tokens;
+- an ordinary user with no capabilities;
+- the system's build tools, the Rust toolchain, the downloaded dependencies and
+  the mirror, read-only. Home directories, the journal and the evidence are not
+  visible. Only the checkout and its target directory can be written, and the
+  checkout's `.git` link cannot.
+
+`open` and `merged` refuse to start without it, so they need Linux with `bwrap`
+and user namespaces. A test runs a pull request that looks for each way out.
+
+`cargo fetch` stays outside, because it needs the network. It compiles nothing
+and runs where it does not find the checkout's own Cargo configuration.
 
 ## What it does with a pull request
 
@@ -52,14 +68,14 @@ no code here asks it to.
    also holds how many it would pick if files no member owns were ignored. That
    number is for comparison and changes nothing.
 4. **Validate.** The production pool and scheduler, one slot, policy
-   `shadow@1`: `cargo fmt --check`, `cargo check --all-targets` on the scope,
+   `shadow@2`: `cargo fmt --check`, `cargo check --all-targets` on the scope,
    and `cargo test` on the members that own a changed file.
 5. **Decide.** The production gate reads the evidence. For a live pull request
    the branch is fetched again: if it moved, the decision is `stale` and the
    change is validated again, up to three times. Otherwise it is `promote`,
    and the run stops there.
 
-`shadow@1` is not Rusty Mill's gate. GitHub's `required-gate` runs clippy and
+`shadow@2` is not Rusty Mill's gate. GitHub's `required-gate` runs clippy and
 nextest with all features, on Linux and Windows, over the crates its own planner
 picks. Shadow mode builds default features on Linux only, compiles more crates
 and tests fewer.
@@ -71,6 +87,14 @@ Records and report are pinned in `crates/continuum-shadow/fixtures/2026-12-24/`,
 and a test checks that the records still give the report. The live run was
 restarted once from the beginning, after its dependency cache was found to be
 built with the wrong flags. The partial records from before that are not used.
+
+**This run was not sandboxed.** It used `shadow@1`: the same checks, run as root
+with the container's network. The checks' environment held no tokens, but a pull
+request's code could have reached the network and the parent process. Codex found
+this on PR #75, and the sandbox was added afterwards. Two of the same pull
+requests were then run in it, at the same heads on a newer `main`: #2559 would
+promote again (294 s, 390 s before), and #2591, refused below, would promote
+(261 s). Those two results are not in the pinned records.
 
 **Live, 02:43 to 04:05 UTC.** All 20 open pull requests on `main` at `fcd53dd7`.
 
@@ -89,8 +113,8 @@ None of them shows a fault that the pull request introduced and GitHub missed.
 
 - **#2591**: `auto_falls_back_to_fusermount3_when_the_namespace_path_fails`
   expects mounting over a plain file to fail. Checks here run as root, where
-  `fusermount3` does mount over a plain file (reproduced separately). This is a
-  difference between hosts.
+  `fusermount3` does mount over a plain file (reproduced separately). It passes in
+  the sandbox, where checks are not root and there is no `/dev/fuse`.
 - **#2569 and #2573**: the `gallery` example of `rusty_render_host` did not
   compile without the `softbuffer` feature, because its `required-features` line
   was missing. The fault was already on `main` at both bases. #2573 changes only
@@ -139,14 +163,17 @@ of the 12 on GitHub (#2569, 7841 s). With 10 values, p95 is the largest one.
 - Merged pull requests are survivors: each had already passed GitHub's gate, so
   the paired cohort cannot show Converge catching a bad change.
 - Decisions were compared with GitHub's by hand for the refusals only.
-- CPU and money were not compared.
+- CPU and money were not compared. In the sandbox a check's peak memory is not
+  measured either.
+- A test that needs the network or a device fails or skips in the sandbox.
+- Converge's own `git` still reads a checkout after its checks have run in it.
 
 ## What this does and does not settle
 
 Stage 1's timing data now exists. It does not start stage 2, which still needs
 every precondition in [m5-comparison-v1.md](m5-comparison-v1.md) confirmed by a
 person. This run leaves three of them open: redundant work is unmeasured on real
-pull requests, `shadow@1` is not equal to `required-gate`, and Rusty Mill's
+pull requests, `shadow@2` is not equal to `required-gate`, and Rusty Mill's
 ruleset does not require branches to be up to date, so the #916 path would hold
 at `BaseUnenforced`.
 

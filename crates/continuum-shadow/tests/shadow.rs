@@ -1,11 +1,12 @@
 //! Shadow runs over a real local repository standing in for GitHub's.
 
 use continuum_history::capture::Fetch;
-use continuum_shadow::engine::{Engine, Settings};
+use continuum_shadow::engine::{Engine, Settings, settled};
 use continuum_shadow::intake::{self, Subject};
 use continuum_shadow::mirror::Mirror;
 use continuum_shadow::record::{Decision, Fit, Record, append, load};
 use continuum_shadow::report::serial;
+use continuum_shadow::sandbox::Isolation;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -121,15 +122,25 @@ impl Fixture {
             work: self.root.join("work"),
             toolchain: cargo.parent().expect("bin").to_path_buf(),
             seed: None,
+            isolation: Isolation::Trusted,
             slots: 1,
             timeout: Duration::from_secs(300),
         }
     }
 
-    fn run(&self, subjects: Vec<Subject>, mut each: impl FnMut(&Record)) -> Vec<Record> {
+    fn run(&self, subjects: Vec<Subject>, each: impl FnMut(&Record)) -> Vec<Record> {
+        self.run_with(self.settings(), subjects, each)
+    }
+
+    fn run_with(
+        &self,
+        settings: Settings,
+        subjects: Vec<Subject>,
+        mut each: impl FnMut(&Record),
+    ) -> Vec<Record> {
         let mirror = self.mirror();
         let mut out = Vec::new();
-        Engine::new(&mirror, self.settings())
+        Engine::new(&mirror, settings)
             .expect("engine")
             .run(subjects, |r| {
                 each(r);
@@ -258,6 +269,80 @@ fn one_unreadable_pull_request_does_not_end_the_run() {
     let records = f.run(vec![missing, good], |_| ());
     assert!(matches!(records[0].decision, Decision::Error(_)));
     assert_eq!(records[1].decision, Decision::Promote);
+}
+
+/// Code in a pull request that looks for a way out of its sandbox: another
+/// process's environment, files outside its checkout, the network, and the
+/// checkout's link to the repository.
+#[cfg(target_os = "linux")]
+const PROBE: &str = r#"
+#[test]
+fn finds_no_way_out() {
+    use std::{env, fs, net::TcpStream};
+    assert!(fs::read_to_string("@SECRET@").is_err(), "reads outside files");
+    // This may succeed, but only in the sandbox's own empty /tmp.
+    let _ = fs::write("@SECRET@", "overwritten");
+    assert!(TcpStream::connect("@LISTENER@").is_err(), "reaches the host");
+    assert!(!std::path::Path::new("/proc/@PID@").exists(), "sees its caller");
+    assert!(env::vars().all(|(k, _)| !k.contains("TOKEN")), "has tokens");
+    let link = concat!(env!("CARGO_MANIFEST_DIR"), "/../.git");
+    assert!(fs::write(link, "gitdir: /elsewhere").is_err(), "relinks Git");
+}
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pull_request_cannot_reach_out_of_its_sandbox() {
+    let runs = Command::new("bwrap")
+        .args([
+            "--unshare-all",
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "true",
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !runs {
+        println!("SKIPPED: bubblewrap cannot start here");
+        return;
+    }
+    let f = Fixture::new();
+    let secret = f.root.join("secret");
+    std::fs::write(&secret, "token").expect("secret");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    let probe = PROBE
+        .replace("@SECRET@", secret.to_str().expect("utf-8"))
+        .replace(
+            "@LISTENER@",
+            &listener.local_addr().expect("addr").to_string(),
+        )
+        .replace("@PID@", &format!("{}", std::process::id()));
+    let fork = f.git(&["rev-parse", "main"]);
+    let subject = f.pull(1, &fork, "tool/src/lib.rs", &format!("{TOOL}{probe}"));
+
+    let run = |isolation| {
+        let settings = Settings {
+            isolation,
+            work: f.root.join("work"),
+            ..f.settings()
+        };
+        let records = f.run_with(settings, vec![subject.clone()], |_| ());
+        let log = std::fs::read_to_string(f.root.join("work/failed/pr-1-1-test.log"));
+        let test = records[0].checks.last().expect("checks ran");
+        assert_eq!(test.name, "test");
+        (test.passed, log.unwrap_or_default())
+    };
+    let (passed, log) = run(Isolation::Sandbox);
+    assert!(passed, "{log}");
+    let kept = std::fs::read_to_string(&secret).expect("secret");
+    assert_eq!(kept, "token");
+    // Without the sandbox the same probe gets out, so it does look.
+    let _ = std::fs::remove_dir_all(f.root.join("work"));
+    let (_, log) = run(Isolation::Trusted);
+    assert!(log.contains("reads outside files"), "{log}");
+    drop(listener);
 }
 
 /// The crates that authorize, promote or merge must stay out of reach.
@@ -422,8 +507,15 @@ fn records_survive_a_round_trip_and_bad_lines_are_refused() {
         merged_at: Some(9),
         gate: Some("success".into()),
     };
+    assert!(!settled(&base), "a stale round with another due is resumed");
+    let last = Record {
+        round: 3,
+        ..base.clone()
+    };
+    assert!(settled(&last));
     let mut other = base.clone();
     other.decision = Decision::Refuse("why".into());
+    assert!(settled(&other));
     other.selection.full = Some("reason".into());
     other.selection.owned_only = Some(3);
     let path = f.root.join("records.jsonl");

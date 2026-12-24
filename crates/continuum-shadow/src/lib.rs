@@ -7,7 +7,8 @@
 //! have been promoted, and [`record`] keeps one line per decision. [`report`]
 //! summarizes the records. Nothing here can write to the observed repository:
 //! no code pushes, no GitHub request is anything but a GET, and the crates that
-//! promote or merge are not dependencies.
+//! promote or merge are not dependencies. A pull request's own code runs in
+//! [`sandbox`], without the operator's credentials or network.
 #![forbid(unsafe_code)]
 
 pub mod engine;
@@ -15,9 +16,11 @@ pub mod intake;
 pub mod mirror;
 pub mod record;
 pub mod report;
+pub mod sandbox;
 mod warm;
 
 use std::fmt;
+use std::path::Path;
 
 /// A failed step and its cause.
 #[derive(Debug)]
@@ -50,4 +53,8 @@ impl<T, E: Into<Box<dyn std::error::Error + Send + Sync>>> Step<T> for Result<T,
             source: e.into(),
         })
     }
+}
+
+pub(crate) fn utf8(path: &Path) -> Result<&str, Error> {
+    path.to_str().ok_or("path is not UTF-8").step("read a path")
 }

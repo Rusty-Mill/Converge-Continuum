@@ -1,8 +1,9 @@
 //! Shadow real pull requests, or report on what was recorded.
 
 use continuum_history::gh::GhCli;
-use continuum_shadow::engine::{Engine, Settings};
+use continuum_shadow::engine::{Engine, Settings, settled};
 use continuum_shadow::mirror::Mirror;
+use continuum_shadow::sandbox::Isolation;
 use continuum_shadow::{intake, record, report};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -55,7 +56,7 @@ fn shadow(merged: Option<usize>, args: &[&str]) -> Result<(), Box<dyn Error>> {
     subjects.retain(|s| {
         !done
             .iter()
-            .any(|r| r.pr == s.pr && r.head == s.head && r.live == s.base.is_none())
+            .any(|r| settled(r) && r.pr == s.pr && r.head == s.head && r.live == s.base.is_none())
     });
     eprintln!("{} pull requests to shadow", subjects.len());
 
@@ -69,6 +70,7 @@ fn shadow(merged: Option<usize>, args: &[&str]) -> Result<(), Box<dyn Error>> {
         work: work.join(format!("run-{started}")),
         toolchain: std::path::absolute(args[3])?,
         seed: args.get(5).map(std::path::absolute).transpose()?,
+        isolation: Isolation::Sandbox,
         slots: SLOTS,
         timeout: CHECK_TIMEOUT,
     };
