@@ -22,8 +22,8 @@ pub(crate) struct View<'a> {
     pub toolchain: &'a Path,
     /// The bare repository the checkouts belong to.
     pub mirror: &'a Path,
+    /// The home directory Cargo is given; only its downloads are shown.
     pub home: &'a Path,
-    pub cargo_home: &'a Path,
     /// The whole environment but the target directory.
     pub environment: &'a [(String, String)],
 }
@@ -85,8 +85,8 @@ fn script(view: &View) -> Result<String, Error> {
     // Later mounts cover earlier ones, so what is shown comes after the homes.
     mount("--tmpfs", Path::new("/tmp"))?;
     mount("--tmpfs", view.home)?;
-    mount("--ro-bind-try", &view.cargo_home.join("registry"))?;
-    mount("--ro-bind-try", &view.cargo_home.join("git"))?;
+    mount("--ro-bind-try", &view.home.join(".cargo/registry"))?;
+    mount("--ro-bind-try", &view.home.join(".cargo/git"))?;
     mount("--ro-bind", root)?;
     mount("--ro-bind", view.mirror)?;
     let cargo = quoted(crate::utf8(&view.toolchain.join("cargo"))?);

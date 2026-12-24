@@ -60,6 +60,9 @@ pub struct Settings {
     pub repository: String,
     /// Scratch space of this run alone.
     pub work: PathBuf,
+    /// The home directory Cargo is given instead of the caller's. It holds
+    /// downloaded dependencies between runs and no credential.
+    pub home: PathBuf,
     /// The directory holding the observed repository's `cargo` and `rustc`.
     pub toolchain: PathBuf,
     /// Cached builds of third-party dependencies (see [`crate::warm`]).
@@ -112,6 +115,7 @@ impl<'a> Engine<'a> {
     pub fn new(mirror: &'a Mirror, settings: Settings) -> Result<Self, Error> {
         let work = &settings.work;
         std::fs::create_dir_all(work.join("scratch")).step("create the work directory")?;
+        std::fs::create_dir_all(settings.home.join(".cargo")).step("create the home directory")?;
         let repository = RepositoryId::new(settings.repository.as_str()).step("repository key")?;
         let open = || LocalChangeStore::open(work.join("store")).step("open the change store");
         let log = LocalCommandLog::open(work.join("commands")).step("open the command log")?;
@@ -488,9 +492,16 @@ impl<'a> Engine<'a> {
     /// downloaded too, because the checks run offline.
     fn observe(&self, commit: &str) -> Result<Snapshot, Error> {
         self.mirror.checkout(commit, |dir| {
-            // This one has the network and the caller's credentials, so it runs
-            // where Cargo does not find the checkout's own configuration.
+            // This one has the network, so it runs where Cargo does not find
+            // the checkout's own configuration, and without the caller's
+            // credentials.
+            let network = NETWORK
+                .iter()
+                .filter_map(|n| Some((n, std::env::var_os(n)?)));
             let fetched = Command::new(self.settings.toolchain.join("cargo"))
+                .env_clear()
+                .envs(common(&self.settings)?)
+                .envs(network)
                 .args(["fetch", "--locked", "--quiet", "--manifest-path"])
                 .arg(dir.join("Cargo.toml"))
                 .current_dir(&self.settings.work)
@@ -637,11 +648,9 @@ fn checks(cargo: &Path, timeout: Duration, scope: &Scope) -> Result<Vec<Check>, 
     Ok(out)
 }
 
-/// Cargo's and rustup's homes and, on Windows, what the MSVC linker needs.
-const PASSED_ON: [&str; 16] = [
-    "CARGO_HOME",
+/// Rustup's home and, on Windows, what the MSVC linker needs.
+const PASSED_ON: [&str; 13] = [
     "COMSPEC",
-    "HOME",
     "LOCALAPPDATA",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
@@ -653,8 +662,20 @@ const PASSED_ON: [&str; 16] = [
     "SYSTEMROOT",
     "TEMP",
     "TMP",
-    "USERPROFILE",
     "WINDIR",
+];
+
+/// How to reach the network here, for downloading dependencies only.
+const NETWORK: [&str; 9] = [
+    "CARGO_HTTP_CAINFO",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
 ];
 
 /// The checks' whole environment: [`common`] and a target directory per
@@ -679,6 +700,12 @@ fn common(settings: &Settings) -> Result<Vec<(String, String)>, Error> {
         ("PATH".to_owned(), path.step("build PATH")?),
         ("RUSTC".to_owned(), tool("rustc")?),
         ("RUSTDOC".to_owned(), tool("rustdoc")?),
+        ("HOME".to_owned(), utf8(&settings.home)?.to_owned()),
+        ("USERPROFILE".to_owned(), utf8(&settings.home)?.to_owned()),
+        (
+            "CARGO_HOME".to_owned(),
+            utf8(&settings.home.join(".cargo"))?.to_owned(),
+        ),
         ("CARGO_INCREMENTAL".to_owned(), "0".to_owned()),
         ("CARGO_PROFILE_DEV_DEBUG".to_owned(), "0".to_owned()),
         ("NEXUS_NO_KEYRING".to_owned(), "1".to_owned()),
@@ -696,16 +723,11 @@ fn cargo(mirror: &Mirror, settings: &Settings) -> Result<PathBuf, Error> {
     if settings.isolation == Isolation::Trusted {
         return Ok(settings.toolchain.join("cargo"));
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let home = home.ok_or("HOME is not set").step("start the sandbox")?;
-    let cargo_home =
-        std::env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
     let path = settings.work.join("sandboxed-cargo");
     let view = View {
         toolchain: &settings.toolchain,
         mirror: &std::fs::canonicalize(mirror.dir()).step("find the mirror")?,
-        home: &home,
-        cargo_home: &cargo_home,
+        home: &settings.home,
         environment: &common(settings)?,
     };
     sandbox::install(&path, &view)?;

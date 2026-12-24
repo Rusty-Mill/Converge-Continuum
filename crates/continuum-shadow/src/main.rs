@@ -68,6 +68,7 @@ fn shadow(merged: Option<usize>, args: &[&str]) -> Result<(), Box<dyn Error>> {
     let settings = Settings {
         repository: repo.to_owned(),
         work: work.join(format!("run-{started}")),
+        home: work.join("home"),
         toolchain: std::path::absolute(args[3])?,
         seed: args.get(5).map(std::path::absolute).transpose()?,
         isolation: Isolation::Sandbox,

@@ -120,6 +120,7 @@ impl Fixture {
         Settings {
             repository: "o/r".into(),
             work: self.root.join("work"),
+            home: self.root.join("home"),
             toolchain: cargo.parent().expect("bin").to_path_buf(),
             seed: None,
             isolation: Isolation::Trusted,

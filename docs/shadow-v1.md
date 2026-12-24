@@ -21,8 +21,9 @@ continuum-shadow report . live.jsonl merged.jsonl
 - `<toolchain_bin>` is the `bin` directory of Rusty Mill's own Rust toolchain.
 - `[seed]` is a Cargo target directory with third-party dependencies already
   built. Build it with the checks' environment (`engine::environment`; ambient
-  `RUSTFLAGS` or linker settings make the cache miss), then run
-  `cargo clean --workspace` in it so it holds no workspace member.
+  `RUSTFLAGS` or linker settings make the cache miss), with
+  `HOME=<work>/home`, then run `cargo clean --workspace` in it so it holds no
+  workspace member.
 
 One JSON line is written per decision as it is made. A pull request already
 decided at the same head is skipped, so a stopped run can be started again. A
@@ -53,8 +54,12 @@ to write. So that code runs in a bubblewrap sandbox (`src/sandbox.rs`):
 `open` and `merged` refuse to start without it, so they need Linux with `bwrap`
 and user namespaces. A test runs a pull request that looks for each way out.
 
-`cargo fetch` stays outside, because it needs the network. It compiles nothing
-and runs where it does not find the checkout's own Cargo configuration.
+`cargo fetch` stays outside, because it needs the network. It compiles nothing,
+runs where it does not find the checkout's own Cargo configuration, and gets
+neither the caller's environment nor their home: Cargo is given `<work>/home`,
+which holds downloads and no credential. A private Git dependency therefore
+fails to download. It is a wrapper around the `cargo` that the existing local
+worker runs, not a second worker.
 
 ## What it does with a pull request
 
@@ -91,10 +96,16 @@ built with the wrong flags. The partial records from before that are not used.
 **This run was not sandboxed.** It used `shadow@1`: the same checks, run as root
 with the container's network. The checks' environment held no tokens, but a pull
 request's code could have reached the network and the parent process. Codex found
-this on PR #75, and the sandbox was added afterwards. Two of the same pull
-requests were then run in it, at the same heads on a newer `main`: #2559 would
-promote again (294 s, 390 s before), and #2591, refused below, would promote
-(261 s). Those two results are not in the pinned records.
+this on PR #75, and the sandbox was added afterwards. A later read of the added
+code in all 28 validated pull requests found none that looks for credentials or
+contacts an outside host. All 28 came from branches of Rusty Mill itself, not
+forks. That was a pattern search and a read of its matches: it does not cover
+unchanged code or dependencies, and no network record was kept to confirm it.
+
+Two of the same pull requests were then run in the sandbox, at the same heads on
+a newer `main`: #2559 would promote again (294 s, 390 s before), and #2591,
+refused below, would promote (261 s). Those two results are not in the pinned
+records, and they predate the separate home for downloads.
 
 **Live, 02:43 to 04:05 UTC.** All 20 open pull requests on `main` at `fcd53dd7`.
 
