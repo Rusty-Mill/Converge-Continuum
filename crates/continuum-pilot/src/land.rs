@@ -77,9 +77,11 @@ pub struct Validated<'a, A: Artifacts> {
 }
 
 /// The pilot's journal: its policy, grants, decisions and merges. One per
-/// branch, opened by [`crate::Site::book`] and kept for the whole pilot; opening
+/// branch, opened by [`Signed::book`] and kept for the whole pilot; opening
 /// it locks out a second landing.
 pub struct Book {
+    /// The one plan it lands for. No landing can bring another.
+    plan: Plan,
     journal: Journal,
     authority: Authority,
     promotions: Promotions,
@@ -88,8 +90,13 @@ pub struct Book {
 impl Book {
     /// Open the journal in `dir`. Once it has recorded anything, it serves only
     /// the plan it did that for: any change to it, even its window, is refused.
-    pub(crate) fn open(dir: &Path, plan: &Plan) -> Result<Self, LandError> {
-        std::fs::create_dir_all(dir).map_err(failed)?;
+    pub(crate) fn open(dir: &Path, signed: Signed) -> Result<Self, LandError> {
+        let plan = signed.into_plan();
+        let mut private = std::fs::DirBuilder::new();
+        // Whatever the umask, or the next run would refuse it.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private.recursive(true).create(dir).map_err(failed)?;
         let (journal, _) = Journal::open(dir.join("journal")).map_err(failed)?;
         // The journal's lock is held, so nothing else writes this file.
         let path = dir.join("plan.json");
@@ -97,7 +104,7 @@ impl Book {
             std::fs::write(&path, plan.to_json()).map_err(failed)?;
         } else {
             let kept = std::fs::read_to_string(&path).map_err(failed)?;
-            if Plan::from_json(&kept).map_err(failed)? != *plan {
+            if Plan::from_json(&kept).map_err(failed)? != plan {
                 return Err(LandError::OtherPlan);
             }
         }
@@ -108,7 +115,12 @@ impl Book {
             authority: Authority::load(&journal, Box::new(SystemClock)).map_err(failed)?,
             promotions: Promotions::load(&journal, retry, Box::new(SystemClock)).map_err(failed)?,
             journal,
+            plan,
         })
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
     }
 
     fn ledger(&mut self) -> Ledger<'_> {
@@ -123,10 +135,10 @@ impl Book {
     /// operations that can no longer merge anything. Only reads GitHub.
     pub fn settle<F: Fetch>(
         &mut self,
-        plan: &Plan,
         objects: &mut dyn ObjectReader,
         fetch: &F,
     ) -> Result<(), LandError> {
+        let plan = &self.plan.clone();
         let Some(&any) = plan.pulls.first() else {
             return Ok(());
         };
@@ -269,7 +281,6 @@ impl<F: Fetch> Fetch for Heard<'_, F> {
 /// what became of it. Everything is read again first, and again right before
 /// the merge; a hold sends nothing.
 pub fn land<F: Fetch, A: Artifacts>(
-    signed: &Signed,
     pull: PullNumber,
     head: &GitObjectId,
     validated: &Validated<'_, A>,
@@ -277,8 +288,8 @@ pub fn land<F: Fetch, A: Artifacts>(
     book: &mut Book,
     fetch: F,
 ) -> Result<Trace, LandError> {
-    let plan = signed.plan();
-    book.settle(plan, objects, &fetch)?;
+    book.settle(objects, &fetch)?;
+    let plan = &book.plan.clone();
     check(plan, pull, head, &fetch)?;
     let auth = actor(plan)?;
     let refused = Cell::new(false);

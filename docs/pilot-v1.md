@@ -63,10 +63,11 @@ one-person ssh-ed25519 AAAA...
 another-person ssh-ed25519 AAAA...
 ```
 
-That file and every directory above it must belong to root and be writable by
-nobody else. The runner must not run as root. The two signatures must come from
-different keys. `continuum-pilot verify` checks all of this and prints the plan as
-the program reads it.
+That file, `/usr/bin/ssh-keygen`, which checks the signatures, and every directory
+above both must belong to root and be writable by nobody else. The runner must not
+run as root. The two signatures must come from different keys. `continuum-pilot
+verify` checks all of this, except who runs it, and prints the plan as the program
+reads it.
 
 ## Run
 
@@ -103,14 +104,16 @@ so `unknown` can clear on a second run.
 
 ## How one lands
 
-Only a signed plan can land: `land` takes a `Signed`, and checking the signatures
-is the only way to make one.
+Only a signed plan can land. `land` takes the branch's journal and no plan. The
+journal is opened only from a plan whose signatures were checked, holds that plan
+and lies on the site that checked it. Outside the crate, a site can only be the
+operator's fixed places below, so a caller cannot bring its own keys or journal.
 
 Each branch has one journal, under `/var/lib/converge-pilot`, in a directory named
 from the repository and the branch. No argument moves it, so a second run meets
 the first one's lock and its unfinished merge. The administrator creates
 `/var/lib/converge-pilot` for the runner's account; the program never does, so a
-missing one stops it. Once the journal has recorded anything, it serves only that
+missing one stops it. So does a link in its place or one that others can write. Once the journal has recorded anything, it serves only that
 plan: a longer window or other pull requests are refused.
 
 1. **Settle.** An earlier merge request with no recorded outcome is read from
@@ -185,7 +188,8 @@ These are missing, so nothing can merge yet:
   approvals into the journal in those people's names, and reviews are what
   GitHub's API says. Whoever can write the journal can change it.
 - The program and `ssh-keygen` are trusted. Somebody who replaces either on the
-  machine can skip the signatures. `verify` works only on Unix.
+  machine can skip the signatures. A site only passes on Linux: Windows has no
+  check of who may write a file, and macOS links `/etc` and `/var`.
 - `required-gate` on a pull request runs Linux and Windows clippy. Windows tests
   run in Rusty Mill's merge queue, which the pilot branch does not have.
 - The merge queue is read from rulesets. One set by classic branch protection is

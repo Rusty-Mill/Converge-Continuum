@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 mod land;
+#[cfg(test)]
+mod land_tests;
 mod plan;
 mod preflight;
 mod site;
