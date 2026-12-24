@@ -313,6 +313,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "continuum-pilot"
+version = "0.1.0"
+dependencies = [
+ "continuum-authority",
+ "continuum-merge",
+ "continuum-ports",
+ "serde_json",
+]
+
+[[package]]
 name = "continuum-planner"
 version = "0.1.0"
 dependencies = [
