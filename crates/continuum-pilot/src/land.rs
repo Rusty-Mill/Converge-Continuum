@@ -3,7 +3,7 @@
 //! alone, and promote it through `continuum-merge`.
 
 use crate::preflight::{Block, ReadOnly, blocks, github};
-use crate::{Plan, Signed};
+use crate::{Plan, SignError, Signed};
 use continuum_authority::{
     Authority, Clock, Grant, GrantId, Level, Millis, Policy, SystemClock, Target,
 };
@@ -41,6 +41,10 @@ pub enum LandError {
     /// An earlier merge request may still take effect. Nothing else lands until
     /// GitHub shows it merged, or a person closes that pull request.
     Unsettled(PullNumber),
+    /// The head did not pass validation.
+    NotValidated(PullNumber),
+    /// GitHub refused the merge. It cannot take effect later.
+    Refused(PullNumber),
     /// The ledger was made under other bounds.
     OtherPlan,
     Failed(Failure),
@@ -54,7 +58,12 @@ impl fmt::Display for LandError {
                 f.write_str("held:")?;
                 blocks.iter().try_for_each(|b| write!(f, "\n  - {b}"))
             }
-            Self::Unsettled(pull) => write!(f, "the outcome of merging {pull} is unknown"),
+            Self::Unsettled(pull) => write!(
+                f,
+                "the outcome of merging {pull} is unknown; the next run reads it before anything else"
+            ),
+            Self::NotValidated(pull) => write!(f, "{pull} did not pass validation"),
+            Self::Refused(pull) => write!(f, "GitHub refused to merge {pull}"),
             Self::OtherPlan => f.write_str("the ledger belongs to another plan"),
             Self::Failed(e) => write!(f, "{e}"),
         }
@@ -63,12 +72,12 @@ impl fmt::Display for LandError {
 
 impl std::error::Error for LandError {}
 
-fn failed(e: impl Into<Failure>) -> LandError {
+pub(crate) fn failed(e: impl Into<Failure>) -> LandError {
     LandError::Failed(e.into())
 }
 
 /// A validated head, as `continuum_shadow::engine::Passed` holds it.
-pub struct Validated<'a, A: Artifacts> {
+pub(crate) struct Validated<'a, A: Artifacts> {
     pub job: JobId,
     pub group: &'a Group,
     pub inputs: &'a Inputs,
@@ -81,7 +90,7 @@ pub struct Validated<'a, A: Artifacts> {
 /// it locks out a second landing.
 pub struct Book {
     /// The one plan it lands for. No landing can bring another.
-    plan: Plan,
+    signed: Signed,
     journal: Journal,
     authority: Authority,
     promotions: Promotions,
@@ -91,7 +100,6 @@ impl Book {
     /// Open the journal in `dir`. Once it has recorded anything, it serves only
     /// the plan it did that for: any change to it, even its window, is refused.
     pub(crate) fn open(dir: &Path, signed: Signed) -> Result<Self, LandError> {
-        let plan = signed.into_plan();
         let mut private = std::fs::DirBuilder::new();
         // Whatever the umask, or the next run would refuse it.
         #[cfg(unix)]
@@ -101,10 +109,10 @@ impl Book {
         // The journal's lock is held, so nothing else writes this file.
         let path = dir.join("plan.json");
         if journal.head() == Cursor::START {
-            std::fs::write(&path, plan.to_json()).map_err(failed)?;
+            std::fs::write(&path, signed.plan().to_json()).map_err(failed)?;
         } else {
             let kept = std::fs::read_to_string(&path).map_err(failed)?;
-            if Plan::from_json(&kept).map_err(failed)? != plan {
+            if Plan::from_json(&kept).map_err(failed)? != *signed.plan() {
                 return Err(LandError::OtherPlan);
             }
         }
@@ -115,12 +123,12 @@ impl Book {
             authority: Authority::load(&journal, Box::new(SystemClock)).map_err(failed)?,
             promotions: Promotions::load(&journal, retry, Box::new(SystemClock)).map_err(failed)?,
             journal,
-            plan,
+            signed,
         })
     }
 
     pub fn plan(&self) -> &Plan {
-        &self.plan
+        self.signed.plan()
     }
 
     fn ledger(&mut self) -> Ledger<'_> {
@@ -133,12 +141,12 @@ impl Book {
 
     /// Read the outcome of any merge an earlier run asked for, and close
     /// operations that can no longer merge anything. Only reads GitHub.
-    pub fn settle<F: Fetch>(
+    pub(crate) fn settle<F: Fetch>(
         &mut self,
         objects: &mut dyn ObjectReader,
         fetch: &F,
     ) -> Result<(), LandError> {
-        let plan = &self.plan.clone();
+        let plan = &self.plan().clone();
         let Some(&any) = plan.pulls.first() else {
             return Ok(());
         };
@@ -253,19 +261,30 @@ impl Book {
     }
 }
 
-/// Notes whether GitHub refused the merge. A lost answer or a server error is
-/// not a refusal.
-struct Heard<'a, F: Fetch> {
+/// Stands between the last check and GitHub: the merge request leaves only while
+/// the plan is still switched on. Notes whether the request is known to have no
+/// effect. A lost answer or a server error does not show that.
+struct Gate<'a, F: Fetch> {
     fetch: &'a F,
+    signed: Signed,
     refused: &'a Cell<bool>,
+    stopped: &'a Cell<Option<SignError>>,
 }
 
-impl<F: Fetch> Fetch for Heard<'_, F> {
+impl<F: Fetch> Fetch for Gate<'_, F> {
     fn get(&self, path: &str) -> Result<Vec<u8>, FetchError> {
         self.fetch.get(path)
     }
 
     fn put(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, FetchError> {
+        if let Err(e) = self.signed.active() {
+            let message = format!("not sent: {e}");
+            self.refused.set(true);
+            self.stopped.set(Some(e));
+            // Counts as a refusal: without a status it may have been applied.
+            let status = Some(403);
+            return Err(FetchError { status, message });
+        }
         let reply = self.fetch.put(path, body);
         let status = reply.as_ref().err().and_then(|e| e.status);
         self.refused.set(matches!(status, Some(400..=499)));
@@ -276,24 +295,28 @@ impl<F: Fetch> Fetch for Heard<'_, F> {
 /// Merge `pull` at exactly `head`, the commit `validated` is about, and say
 /// what became of it. Everything is read again first, and again right before
 /// the merge; a hold sends nothing.
-pub fn land<F: Fetch, A: Artifacts>(
+pub(crate) fn land<F: Fetch, A: Artifacts>(
     pull: PullNumber,
     head: &GitObjectId,
     validated: &Validated<'_, A>,
     objects: &mut dyn ObjectReader,
     book: &mut Book,
-    fetch: F,
+    fetch: &F,
 ) -> Result<Trace, LandError> {
-    book.settle(objects, &fetch)?;
-    let plan = &book.plan.clone();
-    check(plan, pull, head, &fetch)?;
+    book.settle(objects, fetch)?;
+    // Someone may have switched the pilot off since the journal was opened.
+    book.signed.active().map_err(failed)?;
+    let plan = &book.plan().clone();
+    check(plan, pull, head, fetch)?;
     let auth = actor(plan)?;
-    let refused = Cell::new(false);
-    let heard = Heard {
-        fetch: &fetch,
+    let (refused, stopped) = (Cell::new(false), Cell::new(None));
+    let gate = Gate {
+        fetch,
+        signed: book.signed.clone(),
         refused: &refused,
+        stopped: &stopped,
     };
-    let mut hosting = github(plan, heard).map_err(failed)?;
+    let mut hosting = github(plan, gate).map_err(failed)?;
 
     let pins = validated.group.pins().iter();
     let pins = pins.map(|p| (p.transaction.clone(), p.version)).collect();
@@ -336,10 +359,13 @@ pub fn land<F: Fetch, A: Artifacts>(
     if matches!(phase, Phase::OutcomeUnknown { .. }) {
         Merges::reconcile(&mut book.ledger(), &mut hosting, &operation).map_err(failed)?;
     } else if refused.get() && !phase.is_final() {
-        // GitHub said no, so this request cannot merge later.
+        // GitHub said no or was never asked, so nothing can merge later.
         book.promotions
             .cancel(&mut book.journal, &auth, &operation)
             .map_err(failed)?;
+    }
+    if let Some(e) = stopped.take() {
+        return Err(failed(e));
     }
     Merges::trace(&book.journal, &book.promotions, &operation)
         .map_err(failed)?
@@ -347,7 +373,7 @@ pub fn land<F: Fetch, A: Artifacts>(
 }
 
 /// Whether `pull` is in the plan and nothing holds it at `head` now. Reads only.
-pub fn check<F: Fetch>(
+pub(crate) fn check<F: Fetch>(
     plan: &Plan,
     pull: PullNumber,
     head: &GitObjectId,

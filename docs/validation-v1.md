@@ -61,11 +61,13 @@ one that has more than one value today.
 
 1. **Same candidate.** The worktree's candidate must match the inputs, otherwise
    `Mismatch(Repository | Base | Closure | Members | Tree)`. Nothing runs.
-   The files are checked too, not only the record: Git computes the tree of the
+   The files are checked too, not only the record: Git compares the
    worktree's files as they are now (tracked and untracked, ignored files
-   excepted) and it must equal the bound tree, otherwise `Mismatch(Tree)`. This
-   uses a private index and object directory, with the repository's objects as
-   a read-only alternate, so nothing is written to the repository.
+   excepted) with the bound tree, and they must be the same, otherwise
+   `Mismatch(Tree)`. This uses a private index, so nothing is written to the
+   repository. A check may have left a repository of its own in the worktree,
+   with configuration that names programs. So only Git commands that never
+   enter a nested repository are used.
 2. **Same lock.** The lock file in the worktree must exist and hash to the bound
    digest, otherwise `Mismatch(Lock)`.
 3. **Same toolchain and tools.** Each probe, the toolchain's first, runs under
