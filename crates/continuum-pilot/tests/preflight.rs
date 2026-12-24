@@ -9,7 +9,7 @@ const NOW: u64 = 150;
 
 fn plan_json() -> Value {
     json!({
-        "schema": "continuum-pilot/v2", "repository": "o/r", "branch": "pilot",
+        "schema": "continuum-pilot/v2", "repository": "o/r", "branch": "pilot", "from": BASE,
         "pulls": [7], "starts": 100, "ends": 200, "min_approvals": 1,
         "required_checks": [{"name": "gate", "app": 15368}],
         "approvers": ["Reviewer"], "signers": ["one", "two"],
@@ -191,6 +191,42 @@ fn a_head_that_is_not_one_commit_on_the_tip_holds() {
     let commit = format!("repos/o/r/git/commits/{HEAD}");
     g.0.insert(commit, json!({"sha": HEAD, "parents": [{"sha": HEAD}]}));
     assert_eq!(blocks(g, NOW), [Block::NotOnTip]);
+}
+
+/// Counted on GitHub, so it holds after a restart or in another work directory.
+#[test]
+fn a_branch_that_took_every_planned_landing_is_spent() {
+    let mut two = plan_json();
+    two["pulls"] = json!([7, 8]);
+    two["from"] = json!(HEAD);
+    let two = Plan::from_json(&two.to_string()).expect("plan");
+    let landed = |parents: Value| {
+        let mut g = github();
+        g.0.insert(
+            format!("repos/o/r/git/commits/{BASE}"),
+            json!({"sha": BASE, "parents": parents}),
+        );
+        let eight = json!({"number": 8, "state": "open", "merged": false, "draft": false,
+            "user": {"login": "author"}, "base": {"ref": "pilot"}, "head": {"sha": HEAD},
+            "mergeable_state": "clean", "merge_commit_sha": null});
+        g.0.insert("repos/o/r/pulls/8".into(), eight);
+        let reviews = g.0["repos/o/r/pulls/7/reviews?per_page=100&page=1"].clone();
+        g.0.insert(
+            "repos/o/r/pulls/8/reviews?per_page=100&page=1".into(),
+            reviews,
+        );
+        let found = preflight(&two, &g, NOW).expect("preflight");
+        found[0].blocks.clone()
+    };
+    assert_eq!(landed(json!([{"sha": HEAD}])), [], "one of two landed");
+    assert_eq!(landed(json!([{"sha": BASE}])), [Block::Spent]);
+    assert_eq!(landed(json!([])), [Block::Spent], "another history");
+}
+
+#[test]
+fn a_plan_reads_back_as_written() {
+    let plan = plan();
+    assert_eq!(Plan::from_json(&plan.to_json()), Ok(plan));
 }
 
 #[test]

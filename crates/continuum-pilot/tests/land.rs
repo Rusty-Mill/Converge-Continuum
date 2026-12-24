@@ -45,6 +45,8 @@ enum Reply {
     Lost,
     /// As `Lost`, and the branch still reads as it was for a while.
     LostAndLate,
+    /// No answer, and it has not merged yet.
+    Delayed,
     Refused,
 }
 
@@ -56,6 +58,7 @@ struct State {
     /// What branch reads answer while they lag.
     lagging: RefCell<Option<String>>,
     merged: RefCell<Option<String>>,
+    closed: Cell<bool>,
     sent: Cell<usize>,
 }
 
@@ -69,6 +72,20 @@ impl Forge {
 
     fn head(&self) -> String {
         git(&self.0.dir, &["rev-parse", "refs/pull/7/head"])
+    }
+
+    /// GitHub's merge takes effect. The tip before it, and the merge commit.
+    fn merge(&self) -> (String, String) {
+        let (tip, head) = (self.tip(), self.head());
+        let tree = format!("{head}^{{tree}}");
+        let merge = ["commit-tree", &tree, "-p", &tip, "-p", &head, "-m", "m"];
+        let commit = git(&self.0.dir, &merge);
+        git(
+            &self.0.dir,
+            &["update-ref", "refs/heads/pilot", &commit, &tip],
+        );
+        *self.0.merged.borrow_mut() = Some(commit.clone());
+        (tip, commit)
     }
 
     fn answer(&self, path: &str) -> Option<Value> {
@@ -99,7 +116,7 @@ impl Forge {
                 Some(json!({"ref": "refs/heads/pilot", "object": {"type": "commit", "sha": sha}}))
             }
             "pulls/7" => Some(
-                json!({"number": 7, "state": if merged.is_some() { "closed" } else { "open" },
+                json!({"number": 7, "state": if merged.is_some() || self.0.closed.get() { "closed" } else { "open" },
                 "merged": merged.is_some(), "draft": false, "user": {"login": "author"},
                 "base": {"ref": "pilot"}, "head": {"sha": head},
                 "mergeable_state": "clean", "merge_commit_sha": merged}),
@@ -133,25 +150,17 @@ impl Fetch for Forge {
             });
         }
         let body: Value = serde_json::from_slice(body).expect("body");
-        let (tip, head) = (self.tip(), self.head());
-        assert_eq!(body["sha"], json!(head), "the head is pinned");
-        let tree = format!("{head}^{{tree}}");
-        let commit = git(
-            &self.0.dir,
-            &["commit-tree", &tree, "-p", &tip, "-p", &head, "-m", "m"],
-        );
-        git(
-            &self.0.dir,
-            &["update-ref", "refs/heads/pilot", &commit, &tip],
-        );
-        *self.0.merged.borrow_mut() = Some(commit.clone());
-        if reply == Reply::Merged {
-            return Ok(json!({"merged": true, "sha": commit})
-                .to_string()
-                .into_bytes());
-        }
-        if reply == Reply::LostAndLate {
-            *self.0.lagging.borrow_mut() = Some(tip);
+        assert_eq!(body["sha"], json!(self.head()), "the head is pinned");
+        if reply != Reply::Delayed {
+            let (tip, commit) = self.merge();
+            if reply == Reply::Merged {
+                return Ok(json!({"merged": true, "sha": commit})
+                    .to_string()
+                    .into_bytes());
+            }
+            if reply == Reply::LostAndLate {
+                *self.0.lagging.borrow_mut() = Some(tip);
+            }
         }
         Err(FetchError {
             status: None,
@@ -164,6 +173,7 @@ struct Fixture {
     root: PathBuf,
     base: String,
     head: String,
+    now: u64,
 }
 
 impl Drop for Fixture {
@@ -199,7 +209,14 @@ impl Fixture {
         write("app/src/lib.rs", "pub fn one() -> u32 {\n    2\n}\n");
         let head = commit();
         git(&dir, &["update-ref", "refs/pull/7/head", &head]);
-        Self { root, base, head }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.expect("clock").as_secs();
+        Self {
+            root,
+            base,
+            head,
+            now,
+        }
     }
 
     fn dir(&self) -> PathBuf {
@@ -213,12 +230,29 @@ impl Fixture {
             reply: Cell::new(reply),
             lagging: RefCell::new(None),
             merged: RefCell::new(None),
+            closed: Cell::new(false),
             sent: Cell::new(0),
         }))
     }
 
     fn book(&self) -> Book {
-        Book::open(&self.root.join("book")).expect("book")
+        Book::open(&self.root.join("book"), &self.plan()).expect("book")
+    }
+
+    fn plan(&self) -> Plan {
+        self.plan_with("pulls", json!([7]))
+    }
+
+    fn plan_with(&self, field: &str, value: Value) -> Plan {
+        let mut plan = json!({
+            "schema": "continuum-pilot/v2", "repository": "o/r", "branch": "pilot",
+            "from": self.base, "pulls": [7], "starts": self.now - 60,
+            "ends": self.now + 3600, "min_approvals": 1,
+            "required_checks": [{"name": "gate", "app": 15368}],
+            "approvers": ["reviewer"], "signers": ["one", "two"],
+        });
+        plan[field] = value;
+        Plan::from_json(&plan.to_string()).expect("plan")
     }
 
     /// Validate the head once, then hand out attempts to land it.
@@ -287,25 +321,6 @@ impl Attempts<'_> {
     }
 }
 
-fn plan_with(field: &str, value: Value) -> Plan {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_secs();
-    let mut plan = json!({
-        "schema": "continuum-pilot/v2", "repository": "o/r", "branch": "pilot",
-        "pulls": [7], "starts": now - 60, "ends": now + 3600, "min_approvals": 1,
-        "required_checks": [{"name": "gate", "app": 15368}],
-        "approvers": ["reviewer"], "signers": ["one", "two"],
-    });
-    plan[field] = value;
-    Plan::from_json(&plan.to_string()).expect("plan")
-}
-
-fn plan() -> Plan {
-    plan_with("pulls", json!([7]))
-}
-
 fn hex(id: Option<&GitObjectId>) -> Option<String> {
     id.map(continuum_git::hex)
 }
@@ -316,13 +331,13 @@ fn a_validated_and_approved_head_lands_once() {
     let forge = f.forge(Reply::Merged);
     f.validated(|attempts| {
         let mut book = f.book();
-        let trace = attempts.land(&plan(), &mut book, &forge).expect("lands");
+        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("lands");
         assert_eq!((&trace.phase, trace.pull), (&Phase::Confirmed, PULL));
         assert_eq!(hex(trace.merged.as_ref()), Some(forge.tip()));
         let parents = git(&f.dir(), &["rev-parse", "pilot^1", "pilot^2"]);
         assert_eq!(parents, format!("{}\n{}", f.base, f.head));
 
-        let again = attempts.land(&plan(), &mut book, &forge);
+        let again = attempts.land(&f.plan(), &mut book, &forge);
         assert!(matches!(again, Err(LandError::Blocked(_))), "{again:?}");
         assert_eq!(forge.0.sent.get(), 1);
     });
@@ -336,16 +351,16 @@ fn nothing_is_sent_outside_the_plan_or_for_another_head_or_reviewer() {
         let mut book = f.book();
         let mut refused = |plan: &Plan| attempts.land(plan, &mut book, &forge).expect_err("held");
 
-        let other = refused(&plan_with("pulls", json!([8])));
+        let other = refused(&f.plan_with("pulls", json!([8])));
         assert!(matches!(other, LandError::NotInPlan(PULL)), "{other}");
-        let over = refused(&plan_with("ends", json!(plan().starts + 1)));
+        let over = refused(&f.plan_with("ends", json!(f.now - 59)));
         assert!(
             matches!(&over, LandError::Blocked(b) if b == &[Block::OutsideWindow]),
             "{over}"
         );
         // Approved, but by nobody the plan trusts.
         *forge.0.reviewer.borrow_mut() = "stranger";
-        let stranger = refused(&plan());
+        let stranger = refused(&f.plan());
         assert!(matches!(stranger, LandError::NoApprover), "{stranger}");
         *forge.0.reviewer.borrow_mut() = "reviewer";
 
@@ -353,7 +368,7 @@ fn nothing_is_sent_outside_the_plan_or_for_another_head_or_reviewer() {
         let tree = format!("{}^{{tree}}", f.head);
         let pushed = git(&f.dir(), &["commit-tree", &tree, "-p", &f.base, "-m", "n"]);
         git(&f.dir(), &["update-ref", "refs/pull/7/head", &pushed]);
-        let LandError::Blocked(blocks) = refused(&plan()) else {
+        let LandError::Blocked(blocks) = refused(&f.plan()) else {
             panic!("not held")
         };
         let pushed = GitObjectId::from_hex(1, &pushed).expect("oid");
@@ -363,10 +378,10 @@ fn nothing_is_sent_outside_the_plan_or_for_another_head_or_reviewer() {
         // The branch moved after validation.
         let moved = git(&f.dir(), &["commit-tree", &tree, "-p", &f.base, "-m", "o"]);
         git(&f.dir(), &["update-ref", "refs/heads/pilot", &moved]);
-        let LandError::Blocked(blocks) = refused(&plan()) else {
+        let LandError::Blocked(blocks) = refused(&f.plan()) else {
             panic!("not held")
         };
-        assert_eq!(blocks, [Block::NotOnTip]);
+        assert_eq!(blocks, [Block::NotOnTip, Block::Spent]);
         assert_eq!(forge.0.sent.get(), 0);
     });
 }
@@ -377,20 +392,20 @@ fn a_lost_answer_is_settled_by_reading_and_never_by_sending_again() {
     let forge = f.forge(Reply::LostAndLate);
     f.validated(|attempts| {
         let mut book = f.book();
-        let trace = attempts.land(&plan(), &mut book, &forge).expect("asked");
+        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("asked");
         assert_ne!(trace.phase, Phase::Confirmed);
         assert_eq!(trace.merged, None);
 
         // A new process finds GitHub merged it but the branch still lags.
         drop(book);
         let mut book = f.book();
-        let waits = book.settle(&plan(), &mut attempts.objects, &forge);
+        let waits = book.settle(&f.plan(), &mut attempts.objects, &forge);
         assert!(
             matches!(waits, Err(LandError::Unsettled(PULL))),
             "{waits:?}"
         );
         *forge.0.lagging.borrow_mut() = None;
-        book.settle(&plan(), &mut attempts.objects, &forge)
+        book.settle(&f.plan(), &mut attempts.objects, &forge)
             .expect("settled");
         assert_eq!(forge.0.sent.get(), 1);
     });
@@ -398,11 +413,43 @@ fn a_lost_answer_is_settled_by_reading_and_never_by_sending_again() {
     let f = Fixture::new();
     let forge = f.forge(Reply::Lost);
     f.validated(|attempts| {
-        let trace = attempts.land(&plan(), &mut f.book(), &forge);
+        let trace = attempts.land(&f.plan(), &mut f.book(), &forge);
         let trace = trace.expect("lands");
         assert_eq!(trace.phase, Phase::Confirmed);
         assert_eq!(hex(trace.merged.as_ref()), Some(forge.tip()));
     });
+}
+
+/// A request without an answer may merge at any later time, so an open pull
+/// request at an unmoved tip does not count as "it did nothing".
+#[test]
+fn a_merge_still_on_its_way_stops_everything_until_it_cannot_happen() {
+    for closed in [false, true] {
+        let f = Fixture::new();
+        let forge = f.forge(Reply::Delayed);
+        f.validated(|attempts| {
+            let mut book = f.book();
+            let trace = attempts.land(&f.plan(), &mut book, &forge).expect("asked");
+            assert_eq!(trace.merged, None);
+            for _ in 0..2 {
+                drop(book);
+                book = f.book();
+                let waits = attempts.land(&f.plan(), &mut book, &forge);
+                assert!(
+                    matches!(waits, Err(LandError::Unsettled(PULL))),
+                    "{waits:?}"
+                );
+            }
+            if closed {
+                forge.0.closed.set(true);
+            } else {
+                forge.merge();
+            }
+            book.settle(&f.plan(), &mut attempts.objects, &forge)
+                .expect("settled");
+            assert_eq!(forge.0.sent.get(), 1, "never sent again");
+        });
+    }
 }
 
 #[test]
@@ -411,17 +458,23 @@ fn a_refused_merge_can_be_tried_again_later() {
     let forge = f.forge(Reply::Refused);
     f.validated(|attempts| {
         let mut book = f.book();
-        let trace = attempts.land(&plan(), &mut book, &forge).expect("asked");
+        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("asked");
         assert_eq!(trace.merged, None);
         assert_eq!(forge.tip(), f.base, "nothing moved");
 
-        // Other bounds may not reuse this pilot's book.
-        let other = plan_with("approvers", json!(["reviewer", "second"]));
-        let other = attempts.land(&other, &mut book, &forge);
-        assert!(matches!(other, Err(LandError::OtherPlan)), "{other:?}");
+        // A longer window or other pull requests may not reuse this book.
+        drop(book);
+        for other in [
+            f.plan_with("ends", json!(f.now + 7200)),
+            f.plan_with("pulls", json!([7, 8])),
+        ] {
+            let other = Book::open(&f.root.join("book"), &other).err();
+            assert!(matches!(other, Some(LandError::OtherPlan)), "{other:?}");
+        }
+        let mut book = f.book();
 
         forge.0.reply.set(Reply::Merged);
-        let trace = attempts.land(&plan(), &mut book, &forge).expect("lands");
+        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("lands");
         assert_eq!(trace.phase, Phase::Confirmed);
         assert_eq!(forge.0.sent.get(), 2);
     });

@@ -91,7 +91,7 @@ fn land_one(
     let work = std::path::absolute(place.work)?;
     // Opened only to land, and held throughout, so two landings cannot overlap.
     let mut book = match execute {
-        true => Some(Book::open(&work.join("pilot"))?),
+        true => Some(Book::open(&work.join("pilot"), &plan)?),
         false => None,
     };
     let repository = plan.repository.as_str();

@@ -10,15 +10,16 @@ use continuum_authority::{
 use continuum_coordinator::JobId;
 use continuum_git::ObjectReader;
 use continuum_group::Group;
-use continuum_journal::Journal;
+use continuum_journal::{Cursor, Journal};
 use continuum_kernel::GitObjectId;
 use continuum_merge::{
-    Fetch, HostedRemote, Hosting, Landing, Ledger, Login, Merges, PullNumber, PullState, Review,
-    Trace, assess, review_evidence,
+    Fetch, FetchError, HostedRemote, Hosting, Landing, Ledger, Login, Merges, PullNumber,
+    PullState, Review, Trace, assess, review_evidence,
 };
 use continuum_ports::{AuthContext, GroupDefinition, Permission, Principal};
 use continuum_promotion::{Blocker, Disposition, Phase, Promotions, Recovered, RetryPolicy};
 use continuum_validation::{Artifacts, Evidence, Inputs};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -39,8 +40,8 @@ pub enum LandError {
     Blocked(Vec<Block>),
     /// No approver the plan names has approved this head.
     NoApprover,
-    /// An earlier merge request has no known outcome yet. Run again later;
-    /// nothing else lands until GitHub answers.
+    /// An earlier merge request may still take effect. Nothing else lands until
+    /// GitHub shows it merged, or a person closes that pull request.
     Unsettled(PullNumber),
     /// The ledger was made under other bounds.
     OtherPlan,
@@ -87,8 +88,21 @@ pub struct Book {
 }
 
 impl Book {
-    pub fn open(dir: &Path) -> Result<Self, LandError> {
-        let (journal, _) = Journal::open(dir).map_err(failed)?;
+    /// Open the journal in `dir`. The first plan it is opened with is the only
+    /// one it serves: any change to the plan, even its window, is refused.
+    pub fn open(dir: &Path, plan: &Plan) -> Result<Self, LandError> {
+        std::fs::create_dir_all(dir).map_err(failed)?;
+        let (journal, _) = Journal::open(dir.join("journal")).map_err(failed)?;
+        // The journal's lock is held, so nothing else writes this file.
+        let path = dir.join("plan.json");
+        if journal.head() == Cursor::START {
+            std::fs::write(&path, plan.to_json()).map_err(failed)?;
+        } else {
+            let kept = std::fs::read_to_string(&path).map_err(failed)?;
+            if Plan::from_json(&kept).map_err(failed)? != *plan {
+                return Err(LandError::OtherPlan);
+            }
+        }
         let retry = RetryPolicy {
             max_attempts: NonZeroU32::MIN,
         };
@@ -108,7 +122,7 @@ impl Book {
     }
 
     /// Read the outcome of any merge an earlier run asked for, and close
-    /// operations that sent nothing. Only reads GitHub.
+    /// operations that can no longer merge anything. Only reads GitHub.
     pub fn settle<F: Fetch>(
         &mut self,
         plan: &Plan,
@@ -140,11 +154,14 @@ impl Book {
                 Disposition::Blocked(Blocker::Unreadable(e)) => return Err(failed(e)),
                 Disposition::Resume { .. } | Disposition::Blocked(_) => {}
             }
-            // The branch still reads as it was. If GitHub says it merged, the
-            // branch is about to change, and nothing may be validated on it.
+            // The branch still reads as it was, which does not show that a
+            // request already sent will not merge. Only a pull request closed
+            // unmerged does: GitHub cannot merge that one any more.
+            let sent = self.promotions.get(&id).is_some_and(|op| op.attempts > 0);
             let trace = Merges::trace(&self.journal, &self.promotions, &id).map_err(failed)?;
             if let Some(trace) = trace
-                && hosting.pull(trace.pull).map_err(failed)?.state == PullState::Merged
+                && sent
+                && hosting.pull(trace.pull).map_err(failed)?.state != PullState::Closed
             {
                 return Err(LandError::Unsettled(trace.pull));
             }
@@ -233,6 +250,26 @@ impl Book {
     }
 }
 
+/// Notes whether GitHub refused the merge. A lost answer or a server error is
+/// not a refusal.
+struct Heard<'a, F: Fetch> {
+    fetch: &'a F,
+    refused: &'a Cell<bool>,
+}
+
+impl<F: Fetch> Fetch for Heard<'_, F> {
+    fn get(&self, path: &str) -> Result<Vec<u8>, FetchError> {
+        self.fetch.get(path)
+    }
+
+    fn put(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, FetchError> {
+        let reply = self.fetch.put(path, body);
+        let status = reply.as_ref().err().and_then(|e| e.status);
+        self.refused.set(matches!(status, Some(400..=499)));
+        reply
+    }
+}
+
 /// Merge `pull` at exactly `head`, the commit `validated` is about, and say
 /// what became of it. Everything is read again first, and again right before
 /// the merge; a hold sends nothing.
@@ -248,7 +285,12 @@ pub fn land<F: Fetch, A: Artifacts>(
     book.settle(plan, objects, &fetch)?;
     check(plan, pull, &fetch)?;
     let auth = actor(plan)?;
-    let mut hosting = github(plan, fetch).map_err(failed)?;
+    let refused = Cell::new(false);
+    let heard = Heard {
+        fetch: &fetch,
+        refused: &refused,
+    };
+    let mut hosting = github(plan, heard).map_err(failed)?;
 
     let pins = validated.group.pins().iter();
     let pins = pins.map(|p| (p.transaction.clone(), p.version)).collect();
@@ -295,6 +337,11 @@ pub fn land<F: Fetch, A: Artifacts>(
         .map_err(failed)?;
     if matches!(phase, Phase::OutcomeUnknown { .. }) {
         Merges::reconcile(&mut book.ledger(), &mut hosting, &operation).map_err(failed)?;
+    } else if refused.get() && !phase.is_final() {
+        // GitHub said no, so this request cannot merge later.
+        book.promotions
+            .cancel(&mut book.journal, &auth, &operation)
+            .map_err(failed)?;
     }
     Merges::trace(&book.journal, &book.promotions, &operation)
         .map_err(failed)?

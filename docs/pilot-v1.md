@@ -19,6 +19,7 @@ stay as they are and remain the only way to `main`.
   "schema": "continuum-pilot/v2",
   "repository": "owner/name",
   "branch": "the-target-branch",
+  "from": "the full id of the commit the branch started from",
   "pulls": [1, 2],
   "starts": 1798156800,
   "ends": 1798761600,
@@ -51,7 +52,8 @@ continuum-pilot land plan.json <pull> <head> <work> <toolchain_bin> [--seed <dir
 
 `land` takes one pull request at the exact head a person names. Without
 `--execute` it validates that head and stops. `<work>` holds the pilot's journal,
-so keep the same one for the whole pilot.
+so keep the same one for the whole pilot. The journal serves only the plan it was
+first opened with: a longer window or other pull requests are refused.
 
 ## What holds a pull request
 
@@ -60,6 +62,9 @@ so keep the same one for the whole pilot.
 - the head's first parent is not the branch tip. Then the tree that was validated
   is the tree that lands. Each landing moves the tip, so the next pull request has
   to be updated, checked and approved again;
+- the branch already holds as many commits since `from` as the plan names pull
+  requests. They are counted on GitHub, so a restart, a lost journal or another
+  `<work>` does not reset the count, and anybody's commit counts;
 - anything the merge gate in [merge-v1.md](merge-v1.md) holds: its checks,
   independent approvals of the exact head, GitHub's own merge state, and whether
   the branch requires heads to be up to date.
@@ -71,9 +76,11 @@ so `unknown` can clear on a second run.
 ## How one lands
 
 1. **Settle.** An earlier merge request with no recorded outcome is read from
-   GitHub and recorded. If GitHub says it merged while the branch still reads as it
-   was, nothing else lands until the two agree. An operation that sent nothing is
-   canceled. No request is ever repeated to find out.
+   GitHub. If the branch holds its landing, that is recorded. If not, and the pull
+   request is open or reads as merged, nothing else lands: an unmoved branch does
+   not show that a delayed request will not still take effect. It is given up only
+   when GitHub refused it, or when the pull request is closed unmerged, because
+   then it cannot merge any more. No request is repeated to find out.
 2. **Check.** Everything above.
 3. **Validate** with the shadow engine and its sandbox (policy `shadow@2`), on
    the branch tip. GitHub's `required-gate` must also have passed on the same
@@ -107,10 +114,32 @@ use on the live API: none could land. The branch only accepts its merge queue,
 it does not require heads to be up to date, and none had an approval of its
 current head.
 
+## If a merge request is delayed
+
+Take a request that was sent, got no answer, and takes effect later.
+
+- With the same journal, nothing is sent until it is seen to land or its pull
+  request is closed. The tests cover both.
+- With a new `<work>`, the journal does not know of it. GitHub still merges a pull
+  request once, so asking again for the same one cannot land it twice. For
+  another one, the late landing moves the tip, and the branch's strict rule then
+  makes GitHub refuse a head that lacks it. This rests on GitHub enforcing that
+  rule at the merge. It is not tested live.
+
+## Before the first real landing
+
+Two things are missing, and `--execute` is not to be used until a person accepts
+or closes them:
+
+- the plan's signers are names in a file. Nothing shows that those people agreed;
+- all evidence for the merge step is synthetic.
+
 ## Limits
 
 - The merge request has only been tested against a stand-in for GitHub's API over
   a real local repository, never against GitHub.
+- The checks run in the sandbox without credentials. `gh`, which can merge, runs
+  outside it, as the operator, with whatever access the operator's login has.
 - The names in the journal are what the plan and GitHub's API say. The runner
   signs the policy and records approvals for those people. It does not
   authenticate them. Whoever can edit the plan or the journal can change them.

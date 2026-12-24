@@ -2,6 +2,7 @@
 
 use crate::Plan;
 use continuum_authority::Target;
+use continuum_kernel::GitObjectId;
 use continuum_merge::{
     Fetch, FetchError, GitHub, Hold, Hosting, HostingError, Merges, PullNumber, assess,
 };
@@ -42,6 +43,9 @@ pub enum Block {
     /// The head is not one commit on the branch tip, so what was validated
     /// could not be shown to be what lands.
     NotOnTip,
+    /// The branch already holds as many commits as the plan names pull
+    /// requests, or never held the plan's starting commit.
+    Spent,
     Held(Hold),
 }
 
@@ -62,6 +66,9 @@ impl fmt::Display for Block {
             }
             Block::NotOnTip => f.write_str(
                 "the head's first parent is not the branch tip: update the pull request",
+            ),
+            Block::Spent => f.write_str(
+                "the branch has taken every landing the plan allows, or did not start where it says",
             ),
             Block::Held(hold) => write!(f, "{hold:?}"),
         }
@@ -131,10 +138,28 @@ fn holds(
     if hosting.parents(&target.candidate)?.first() != Some(&target.expected_base) {
         out.push(Block::NotOnTip);
     }
+    if spent(plan, hosting, &target.expected_base)? {
+        out.push(Block::Spent);
+    }
     if let Err(holds) = assess(&plan.rules, &target, &seen) {
         out.extend(holds.into_iter().map(Block::Held));
     }
     Ok(out)
+}
+
+/// Counts the branch's own commits back to where the plan says it started.
+fn spent(plan: &Plan, hosting: &mut dyn Hosting, tip: &GitObjectId) -> Result<bool, HostingError> {
+    let mut at = tip.clone();
+    for _ in &plan.pulls {
+        if at == plan.from {
+            return Ok(false);
+        }
+        match hosting.parents(&at)?.into_iter().next() {
+            Some(parent) => at = parent,
+            None => return Ok(true),
+        }
+    }
+    Ok(true)
 }
 
 /// The gate does not read the group; a landing binds the validated one.

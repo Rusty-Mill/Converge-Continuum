@@ -1,17 +1,19 @@
 //! The pilot's bounds, as the person who approved it wrote them down.
 
 use continuum_authority::Branch;
+use continuum_kernel::GitObjectId;
 use continuum_merge::{Login, PullNumber, RequiredCheck, Rules};
 use continuum_ports::RepositoryId;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU8;
 
-const FIELDS: [&str; 10] = [
+const FIELDS: [&str; 11] = [
     "schema",
     "repository",
     "branch",
+    "from",
     "pulls",
     "starts",
     "ends",
@@ -31,6 +33,9 @@ pub struct Plan {
     /// `owner/name` on GitHub.
     pub repository: RepositoryId,
     pub branch: Branch,
+    /// The commit the branch started from. Landings are counted from here, on
+    /// GitHub, so no lost journal or second machine can exceed the plan.
+    pub from: GitObjectId,
     pub pulls: BTreeSet<PullNumber>,
     /// Unix seconds; the pilot runs in `[starts, ends)`.
     pub starts: u64,
@@ -72,6 +77,7 @@ impl Plan {
             repository: RepositoryId::new(string(&fields, "repository")?)
                 .map_err(|_| wrong("repository"))?,
             branch: Branch::new(string(&fields, "branch")?).map_err(|_| wrong("branch"))?,
+            from: commit(string(&fields, "from")?).ok_or_else(|| wrong("from"))?,
             pulls: pulls(&fields)?,
             starts: number(&fields, "starts")?,
             ends: number(&fields, "ends")?,
@@ -92,6 +98,33 @@ impl Plan {
         }
         Ok(plan)
     }
+
+    /// The plan as [`Plan::from_json`] reads it.
+    pub fn to_json(&self) -> String {
+        let logins = |l: &Login| l.as_str().to_owned();
+        let checks = self.rules.required_checks().iter();
+        json!({
+            "schema": SCHEMA,
+            "repository": self.repository.as_str(),
+            "branch": self.branch.as_str(),
+            "from": continuum_git::hex(&self.from),
+            "pulls": self.pulls.iter().map(|p| p.0).collect::<Vec<_>>(),
+            "starts": self.starts,
+            "ends": self.ends,
+            "required_checks": checks
+                .map(|c| json!({"name": c.name, "app": c.app}))
+                .collect::<Vec<_>>(),
+            "min_approvals": self.rules.min_approvals().get(),
+            "approvers": self.approvers.iter().map(logins).collect::<Vec<_>>(),
+            "signers": self.signers.iter().map(logins).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+}
+
+fn commit(hex: &str) -> Option<GitObjectId> {
+    let format = if hex.len() == 64 { 2 } else { 1 };
+    GitObjectId::from_hex(format, hex).ok()
 }
 
 fn pulls(fields: &Map<String, Value>) -> Result<BTreeSet<PullNumber>, PlanError> {
