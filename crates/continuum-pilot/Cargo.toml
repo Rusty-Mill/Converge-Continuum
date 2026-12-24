@@ -1,0 +1,12 @@
+[package]
+name = "continuum-pilot"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+continuum-authority = { path = "../continuum-authority" }
+continuum-merge = { path = "../continuum-merge" }
+continuum-ports = { path = "../continuum-ports" }
+# The plan and GitHub's rules are JSON; already locked (continuum-merge).
+serde_json = "1.0.149"

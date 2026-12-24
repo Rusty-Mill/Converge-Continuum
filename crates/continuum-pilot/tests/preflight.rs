@@ -1,0 +1,164 @@
+use continuum_merge::{Fetch, FetchError, Hold, PullNumber};
+use continuum_pilot::{Block, Plan, ReadOnly, preflight, render};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const BASE: &str = "1111111111111111111111111111111111111111";
+const HEAD: &str = "2222222222222222222222222222222222222222";
+const NOW: u64 = 150;
+
+fn plan_json() -> Value {
+    json!({
+        "schema": "continuum-pilot/v1", "repository": "o/r", "branch": "pilot",
+        "pulls": [7], "starts": 100, "ends": 200, "min_approvals": 1,
+        "required_checks": [{"name": "gate", "app": 15368}],
+    })
+}
+
+fn plan() -> Plan {
+    Plan::from_json(&plan_json().to_string()).expect("plan")
+}
+
+/// Canned GitHub responses by path; anything else is a 404. A `PUT` is a bug.
+struct Canned(BTreeMap<String, Value>);
+
+impl Fetch for Canned {
+    fn get(&self, path: &str) -> Result<Vec<u8>, FetchError> {
+        let found = self.0.get(path).map(|v| v.to_string().into_bytes());
+        found.ok_or(FetchError {
+            status: Some(404),
+            message: format!("no {path}"),
+        })
+    }
+
+    fn put(&self, path: &str, _: &[u8]) -> Result<Vec<u8>, FetchError> {
+        panic!("PUT {path} was sent");
+    }
+}
+
+/// A pull request that is ready, on a strict branch without a merge queue.
+fn github() -> Canned {
+    let strict = json!([{"type": "required_status_checks",
+        "parameters": {"strict_required_status_checks_policy": true}}]);
+    let pages = [
+        ("rules/branches/pilot?per_page=100", strict.clone()),
+        ("rules/branches/pilot?per_page=100&page=1", strict),
+        (
+            "git/ref/heads/pilot",
+            json!({"ref": "refs/heads/pilot", "object": {"type": "commit", "sha": BASE}}),
+        ),
+        (
+            "pulls/7",
+            json!({"number": 7, "state": "open", "merged": false, "draft": false,
+                "user": {"login": "author"}, "base": {"ref": "pilot"}, "head": {"sha": HEAD},
+                "mergeable_state": "clean", "merge_commit_sha": null}),
+        ),
+        (
+            &format!("commits/{HEAD}/check-runs?per_page=100&page=1"),
+            json!({"check_runs": [{"id": 1, "name": "gate", "app": {"id": 15368},
+                "head_sha": HEAD, "status": "completed", "conclusion": "success"}]}),
+        ),
+        (
+            "pulls/7/reviews?per_page=100&page=1",
+            json!([{"id": 1, "user": {"login": "reviewer"}, "commit_id": HEAD,
+                "state": "APPROVED"}]),
+        ),
+    ];
+    Canned(
+        pages
+            .into_iter()
+            .map(|(p, v)| (format!("repos/o/r/{p}"), v))
+            .collect(),
+    )
+}
+
+fn blocks(github: Canned, now: u64) -> Vec<Block> {
+    let mut found = preflight(&plan(), github, now).expect("preflight");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].pull, PullNumber(7));
+    found.remove(0).blocks
+}
+
+#[test]
+fn a_pull_request_that_meets_the_plan_is_ready() {
+    let found = preflight(&plan(), github(), NOW).expect("preflight");
+    let text = render(&plan(), &found);
+    assert!(text.contains("1 of 1 could land now"), "{text}");
+    assert!(text.contains("#7 ready"), "{text}");
+}
+
+#[test]
+fn the_window_ends_exactly_at_its_end() {
+    assert!(blocks(github(), 199).is_empty());
+    assert_eq!(blocks(github(), 200), [Block::OutsideWindow]);
+    assert_eq!(blocks(github(), 99), [Block::OutsideWindow]);
+}
+
+#[test]
+fn every_hold_is_listed_together() {
+    let mut g = github();
+    // As on Rusty Mill's main: a merge queue, and heads may be behind.
+    let rules = json!([{"type": "merge_queue"}, {"type": "required_status_checks",
+        "parameters": {"strict_required_status_checks_policy": false}}]);
+    for page in ["", "&page=1"] {
+        let path = format!("repos/o/r/rules/branches/pilot?per_page=100{page}");
+        g.0.insert(path, rules.clone());
+    }
+    let reviews = "repos/o/r/pulls/7/reviews?per_page=100&page=1";
+    g.0.insert(reviews.into(), json!([]));
+    assert_eq!(
+        blocks(g, NOW),
+        [
+            Block::MergeQueue,
+            Block::Held(Hold::BaseUnenforced),
+            Block::Held(Hold::Approvals { have: 0, need: 1 }),
+        ]
+    );
+}
+
+#[test]
+fn a_missing_branch_holds_and_an_unreadable_pull_request_is_an_error() {
+    let mut g = github();
+    g.0.remove("repos/o/r/git/ref/heads/pilot");
+    assert_eq!(blocks(g, NOW), [Block::NoBranch]);
+    let mut g = github();
+    g.0.remove("repos/o/r/pulls/7");
+    assert!(preflight(&plan(), g, NOW).is_err());
+}
+
+#[test]
+fn a_write_is_refused_before_it_is_sent() {
+    let refused = ReadOnly(github()).put("repos/o/r/pulls/7/merge", b"{}");
+    assert_eq!(refused.expect_err("refused").status, Some(403));
+}
+
+#[test]
+fn a_plan_with_a_missing_unknown_or_empty_bound_is_refused() {
+    let read = |v: &Value| Plan::from_json(&v.to_string());
+    for field in [
+        "repository",
+        "branch",
+        "pulls",
+        "starts",
+        "ends",
+        "min_approvals",
+    ] {
+        let mut v = plan_json();
+        v.as_object_mut().expect("object").remove(field);
+        assert!(read(&v).is_err(), "without {field}");
+    }
+    for (field, bad) in [
+        ("schema", json!("other")),
+        ("expires", json!(1)),
+        ("pulls", json!([])),
+        ("pulls", json!([7, 7])),
+        ("ends", json!(100)),
+        ("min_approvals", json!(0)),
+        ("required_checks", json!([])),
+        ("required_checks", json!([{"name": "gate"}])),
+    ] {
+        let mut v = plan_json();
+        v[field] = bad.clone();
+        assert!(read(&v).is_err(), "{field} = {bad}");
+    }
+}
