@@ -1,6 +1,7 @@
 //! What the operator's machine holds for a pilot, outside anybody's plan: whose
 //! keys may sign one, and the one journal of each branch.
 
+use crate::land::failed;
 use crate::{Book, LandError, Plan};
 use continuum_merge::Login;
 use sha2::{Digest, Sha256};
@@ -12,7 +13,9 @@ use std::process::{Command, Stdio};
 /// What a signature is for, so one made for anything else does not count.
 const NAMESPACE: &str = "converge-pilot";
 const SIGNERS: &str = "/etc/converge-pilot/allowed_signers";
+const ACTIVE: &str = "/etc/converge-pilot/active";
 const KEYGEN: &str = "/usr/bin/ssh-keygen";
+const TOOLCHAIN: &str = "/usr/local/lib/converge-pilot/toolchain/bin";
 const BOOKS: &str = "/var/lib/converge-pilot";
 
 /// A plan that its signer signed. Only [`Site::signed`] makes one, and
@@ -21,6 +24,8 @@ const BOOKS: &str = "/var/lib/converge-pilot";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signed {
     plan: Plan,
+    /// SHA-256 of the signed bytes, in hex.
+    digest: String,
     site: Site,
 }
 
@@ -29,16 +34,27 @@ impl Signed {
         &self.plan
     }
 
-    pub(crate) fn into_plan(self) -> Plan {
-        self.plan
+    /// Whether an administrator switched landing on for exactly this plan. A
+    /// signature agrees to a plan; this starts it, and removing the file stops it.
+    pub fn active(&self) -> Result<(), SignError> {
+        let path = &self.site.active;
+        let inactive = || SignError::Inactive(path.clone(), self.digest.clone());
+        let kept = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(inactive()),
+            other => other.map_err(|e| SignError::Io(path.clone(), e))?,
+        };
+        // As `sha256sum` writes it: the digest, then the file's name.
+        (kept.split_whitespace().next() == Some(&self.digest))
+            .then_some(())
+            .ok_or_else(inactive)
     }
 
     /// The one journal of the plan's branch. Its place follows from the
     /// repository and branch alone, so another plan for them meets the same one
-    /// and is refused. The directory that holds the journals is never made here:
+    /// and is refused. Refused too unless the plan is active. The directory that holds the journals is never made here:
     /// if it is gone, so may be the record of an unfinished merge.
     pub fn book(self) -> Result<Book, LandError> {
-        let failed = |e: SignError| LandError::Failed(Box::new(e));
+        self.active().map_err(failed)?;
         owned(&self.site.books).map_err(failed)?;
         // GitHub ignores the case of a repository's name, but not a branch's.
         let repository = self.plan.repository.as_str().to_ascii_lowercase();
@@ -59,6 +75,10 @@ pub enum SignError {
     /// Someone else could change who may sign, how that is checked, or which
     /// journal is used.
     Unprotected(PathBuf),
+    /// No administrator activated the plan with this digest.
+    Inactive(PathBuf, String),
+    /// Root passes every check of who may write a file.
+    Root,
     /// No valid signature of these exact bytes by this person.
     Unsigned(Login, String),
 }
@@ -73,6 +93,12 @@ impl fmt::Display for SignError {
                 "{} is a link, or people who should not can write it",
                 path.display()
             ),
+            Self::Inactive(path, digest) => write!(
+                f,
+                "not activated: {} does not hold {digest}",
+                path.display()
+            ),
+            Self::Root => f.write_str("run this as an ordinary user, not as root"),
             Self::Unsigned(who, why) => write!(f, "not signed by {}: {why}", who.as_str()),
         }
     }
@@ -85,7 +111,10 @@ impl std::error::Error for SignError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Site {
     pub(crate) signers: PathBuf,
+    pub(crate) active: PathBuf,
     pub(crate) books: PathBuf,
+    /// Whose `cargo` and `rustc` decide what counts as validated.
+    pub(crate) toolchain: PathBuf,
     pub(crate) keygen: PathBuf,
 }
 
@@ -96,13 +125,27 @@ impl Site {
     pub fn operator() -> Result<Self, SignError> {
         let site = Self {
             signers: SIGNERS.into(),
+            active: ACTIVE.into(),
             books: BOOKS.into(),
+            toolchain: TOOLCHAIN.into(),
             keygen: KEYGEN.into(),
         };
+        if user()? == 0 {
+            return Err(SignError::Root);
+        }
         let above = site.books.ancestors().skip(1);
         let roots = site.signers.ancestors().chain(site.keygen.ancestors());
+        let roots = roots.chain(site.toolchain.ancestors().skip(1));
         for path in roots.chain(above) {
             protected(path)?;
+        }
+        // The compiler loads its libraries and Cargo runs programs beside it.
+        tree(
+            site.toolchain.parent().unwrap_or(&site.toolchain),
+            &protected,
+        )?;
+        if std::fs::symlink_metadata(&site.active).is_ok() {
+            protected(&site.active)?;
         }
         owned(&site.books)?;
         Ok(site)
@@ -115,7 +158,8 @@ impl Site {
         let plan = Plan::from_json(&text).map_err(SignError::Plan)?;
         self.verify(path, &text, &plan.signer)?;
         let site = self.clone();
-        Ok(Signed { plan, site })
+        let digest = format!("{:x}", Sha256::digest(&text));
+        Ok(Signed { plan, digest, site })
     }
 
     /// Whether a key of `who` signed `text`.
@@ -179,4 +223,52 @@ pub(crate) fn owned(path: &Path) -> Result<(), SignError> {
     (found.is_dir() && private)
         .then_some(())
         .ok_or_else(|| SignError::Unprotected(path.into()))
+}
+
+/// `check` holds for `path` and everything in it.
+pub(crate) fn tree(
+    path: &Path,
+    check: &impl Fn(&Path) -> Result<(), SignError>,
+) -> Result<(), SignError> {
+    check(path)?;
+    if !path.is_dir() {
+        return Ok(());
+    }
+    let io = |e| SignError::Io(path.into(), e);
+    for entry in std::fs::read_dir(path).map_err(io)? {
+        tree(&entry.map_err(io)?.path(), check)?;
+    }
+    Ok(())
+}
+
+/// Only root and this account can change what is at `path`, a path without links.
+pub(crate) fn ours(path: &Path) -> Result<(), SignError> {
+    let user = user()?;
+    path.ancestors().try_for_each(|p| kept_by(p, user))
+}
+
+#[cfg(unix)]
+fn kept_by(path: &Path, user: u32) -> Result<(), SignError> {
+    use std::os::unix::fs::MetadataExt;
+    let found = std::fs::symlink_metadata(path).map_err(|e| SignError::Io(path.into(), e))?;
+    let safe = [0, user].contains(&found.uid()) && found.mode() & 0o022 == 0;
+    (safe && !found.is_symlink())
+        .then_some(())
+        .ok_or_else(|| SignError::Unprotected(path.into()))
+}
+
+#[cfg(not(unix))]
+fn kept_by(path: &Path, _: u32) -> Result<(), SignError> {
+    protected(path)
+}
+
+/// The account this runs as. Only Linux says so here; elsewhere it is an error.
+fn user() -> Result<u32, SignError> {
+    let path = Path::new("/proc/self");
+    let found = std::fs::metadata(path).map_err(|e| SignError::Io(path.into(), e))?;
+    #[cfg(unix)]
+    let user = std::os::unix::fs::MetadataExt::uid(&found);
+    #[cfg(not(unix))]
+    let user = u32::from(found.is_file());
+    Ok(user)
 }

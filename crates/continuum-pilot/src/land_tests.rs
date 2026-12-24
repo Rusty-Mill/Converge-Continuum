@@ -3,9 +3,10 @@
 //! the shadow engine validates the head, and the merge request makes the merge
 //! commit GitHub would.
 
+use crate::land::{Validated, land};
 #[cfg(unix)]
 use crate::site::{owned, protected};
-use crate::{Block, Book, LandError, SignError, Signed, Site, Validated, land};
+use crate::{Block, Book, LandError, SignError, Signed, Site};
 use continuum_git::GitCli;
 use continuum_kernel::GitObjectId;
 use continuum_merge::{Fetch, FetchError, Hold, PullNumber, Trace};
@@ -23,10 +24,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-const PULL: PullNumber = PullNumber(7);
+pub(crate) const PULL: PullNumber = PullNumber(7);
 const LOCK: &str = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let mut command = Command::new("git");
     continuum_git::clear_ambient_env(&mut command);
     let out = command
@@ -46,9 +47,15 @@ fn keygen(args: &[&str]) {
     assert!(out.status.success(), "ssh-keygen {args:?}: {out:?}");
 }
 
+/// The `cargo` that runs this test, and its `rustc`.
+pub(crate) fn toolchain() -> PathBuf {
+    let cargo = PathBuf::from(std::env::var_os("CARGO").expect("CARGO"));
+    cargo.parent().expect("bin").to_path_buf()
+}
+
 /// What GitHub does with the merge request.
 #[derive(Clone, Copy, PartialEq)]
-enum Reply {
+pub(crate) enum Reply {
     Merged,
     /// It merges, but the answer is lost.
     Lost,
@@ -60,30 +67,43 @@ enum Reply {
 }
 
 /// GitHub's REST API over the repository in `dir`.
-struct State {
-    dir: PathBuf,
-    reviewer: RefCell<&'static str>,
+pub(crate) struct State {
+    pub(crate) dir: PathBuf,
+    pub(crate) reviewer: RefCell<&'static str>,
     /// The trusted approval is gone, and a stranger's there, after this many
     /// more reads of the reviews.
-    trusted_reads: Cell<Option<usize>>,
-    reply: Cell<Reply>,
+    pub(crate) trusted_reads: Cell<Option<usize>>,
+    pub(crate) reply: Cell<Reply>,
+    /// Somebody else lands after this many more reads of the branch.
+    pub(crate) moves_after: Cell<Option<usize>>,
     /// What branch reads answer while they lag.
-    lagging: RefCell<Option<String>>,
-    merged: RefCell<Option<String>>,
-    closed: Cell<bool>,
-    sent: Cell<usize>,
+    pub(crate) lagging: RefCell<Option<String>>,
+    pub(crate) merged: RefCell<Option<String>>,
+    pub(crate) closed: Cell<bool>,
+    pub(crate) sent: Cell<usize>,
 }
 
 #[derive(Clone)]
-struct Forge(Rc<State>);
+pub(crate) struct Forge(pub(crate) Rc<State>);
 
 impl Forge {
-    fn tip(&self) -> String {
+    pub(crate) fn tip(&self) -> String {
         git(&self.0.dir, &["rev-parse", "refs/heads/pilot"])
     }
 
     fn head(&self) -> String {
         git(&self.0.dir, &["rev-parse", "refs/pull/7/head"])
+    }
+
+    fn move_the_branch_in_time(&self) {
+        let left = self.0.moves_after.take();
+        if left == Some(0) {
+            let tip = self.tip();
+            let make = ["commit-tree", "pilot^{tree}", "-p", &tip, "-m", "other"];
+            let other = git(&self.0.dir, &make);
+            git(&self.0.dir, &["update-ref", "refs/heads/pilot", &other]);
+        }
+        self.0.moves_after.set(left.and_then(|n| n.checked_sub(1)));
     }
 
     /// GitHub's merge takes effect. The tip before it, and the merge commit.
@@ -131,6 +151,7 @@ impl Forge {
             "rules/branches/pilot" => Some(json!([{"type": "required_status_checks",
                 "parameters": {"strict_required_status_checks_policy": true}}])),
             "git/ref/heads/pilot" => {
+                self.move_the_branch_in_time();
                 let sha = self.0.lagging.borrow().clone();
                 let sha = sha.unwrap_or_else(|| self.tip());
                 Some(json!({"ref": "refs/heads/pilot", "object": {"type": "commit", "sha": sha}}))
@@ -189,11 +210,11 @@ impl Fetch for Forge {
     }
 }
 
-struct Fixture {
-    root: PathBuf,
-    base: String,
-    head: String,
-    now: u64,
+pub(crate) struct Fixture {
+    pub(crate) root: PathBuf,
+    pub(crate) base: String,
+    pub(crate) head: String,
+    pub(crate) now: u64,
 }
 
 impl Drop for Fixture {
@@ -204,11 +225,11 @@ impl Drop for Fixture {
 
 impl Fixture {
     /// Pull request 7, one good commit on the tip of `pilot`.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("cc-pilot-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("remote");
+        let dir = root.join("host/o/r");
         std::fs::create_dir_all(dir.join("app/src")).expect("dir");
         git(&dir, &["init", "--quiet", "-b", "pilot", "."]);
         let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).expect("write");
@@ -256,16 +277,17 @@ impl Fixture {
         }
     }
 
-    fn dir(&self) -> PathBuf {
-        self.root.join("remote")
+    pub(crate) fn dir(&self) -> PathBuf {
+        self.root.join("host/o/r")
     }
 
-    fn forge(&self, reply: Reply) -> Forge {
+    pub(crate) fn forge(&self, reply: Reply) -> Forge {
         Forge(Rc::new(State {
             dir: self.dir(),
             reviewer: RefCell::new("reviewer"),
             trusted_reads: Cell::new(None),
             reply: Cell::new(reply),
+            moves_after: Cell::new(None),
             lagging: RefCell::new(None),
             merged: RefCell::new(None),
             closed: Cell::new(false),
@@ -277,23 +299,34 @@ impl Fixture {
         self.signed().book().expect("book")
     }
 
-    fn site(&self) -> Site {
+    pub(crate) fn site(&self) -> Site {
         Site {
             signers: self.root.join("allowed_signers"),
+            active: self.root.join("active"),
             books: self.root.join("books"),
+            toolchain: toolchain(),
             keygen: "ssh-keygen".into(),
         }
     }
 
-    fn signed(&self) -> Signed {
+    pub(crate) fn signed(&self) -> Signed {
         self.signed_with("pulls", json!([7]))
     }
 
-    fn signed_with(&self, field: &str, value: Value) -> Signed {
+    pub(crate) fn signed_with(&self, field: &str, value: Value) -> Signed {
         let path = self.root.join("plan.json");
         std::fs::write(&path, self.plan_with(field, value)).expect("plan");
         self.sign(&path, "one", "converge-pilot");
-        self.site().signed(&path).expect("signed")
+        let signed = self.site().signed(&path).expect("signed");
+        self.activate(signed)
+    }
+
+    fn activate(&self, signed: Signed) -> Signed {
+        let Err(SignError::Inactive(path, digest)) = signed.active() else {
+            return signed;
+        };
+        std::fs::write(path, format!("{digest}  plan.json\n")).expect("active");
+        signed
     }
 
     /// Sign the plan at `path` with the key of `who`.
@@ -325,12 +358,11 @@ impl Fixture {
             "pilot",
         )
         .expect("mirror");
-        let cargo = PathBuf::from(std::env::var_os("CARGO").expect("CARGO"));
         let settings = Settings {
             repository: "o/r".into(),
             work: self.root.join("work"),
             home: self.root.join("home"),
-            toolchain: cargo.parent().expect("bin").to_path_buf(),
+            toolchain: toolchain(),
             seed: None,
             isolation: Isolation::Trusted,
             slots: 1,
@@ -371,14 +403,7 @@ impl Attempts<'_> {
             evidence: &self.passed.evidence,
             logs: &self.passed.logs,
         };
-        land(
-            PULL,
-            &self.head,
-            &validated,
-            &mut self.objects,
-            book,
-            forge.clone(),
-        )
+        land(PULL, &self.head, &validated, &mut self.objects, book, forge)
     }
 }
 
@@ -550,10 +575,8 @@ fn a_refused_merge_can_be_tried_again_later() {
 
         // A longer window or other pull requests may not reuse this book.
         drop(book);
-        for other in [
-            f.signed_with("ends", json!(f.now + 7200)),
-            f.signed_with("pulls", json!([7, 8])),
-        ] {
+        for (field, value) in [("ends", json!(f.now + 7200)), ("pulls", json!([7, 8]))] {
+            let other = f.signed_with(field, value);
             let other = other.book().err();
             assert!(matches!(other, Some(LandError::OtherPlan)), "{other:?}");
         }
