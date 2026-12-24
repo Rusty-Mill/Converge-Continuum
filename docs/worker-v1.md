@@ -20,6 +20,9 @@ leases sized to the task, isolated disposable workspaces, settlement of results
 into recorded evidence and coordinator transitions, expiry, cancellation,
 crash handling and restart.
 
+Since #1931, a pool can also be served behind `continuum_ports::ExecutionPort`;
+see [Serving `ExecutionPort`](#serving-executionport).
+
 Since #1900, admission goes through the #920 scheduler
 ([scheduler-v1.md](scheduler-v1.md)); see [Admission](#admission).
 
@@ -173,6 +176,76 @@ the promotion is confirmed.
 The scheduler is not involved: verifying already released the reservation and
 satisfied the job's dependents.
 
+## Serving `ExecutionPort`
+
+`PoolPort::open(journal, pool, catalog)` implements the port
+([ports-v1.md](ports-v1.md)) over one pool and its journal, so agents can submit
+real jobs, for example through `continuum-agent-mcp`'s `jobs_submit` and
+`job_get`. Clones are handles on the same pool: the host gives one to the server
+and calls `step` on another.
+
+**Catalog.** Nano's decision on #1931: a task name resolves only through
+definitions the host registers, not through files in the repository, so a caller
+names a task and never states a command. `Catalog::new(repository, path)` serves
+one repository, the one the workers run on. `register(name, Definition)` takes
+the requirements (toolchain, environment, policy, checks), the lock file's path,
+the `Admission` and the least `Limits` a caller must allow. A taken name, an
+unusable lock path and an admission with prerequisites are refused. The catalog
+is fixed once the port is open. It decides which commands run, not what they do:
+a check such as `cargo test` still executes code from the submitted revision, so
+`SubmitJobs` is permission to run that code as the pool's user.
+
+**Resolving.** The revision is imported as one change on its first parent
+([git-import-v1.md](git-import-v1.md)), so the candidate is exactly its tree. The
+lock is read at the revision. The application's actor is fixed, so equal tasks
+from different callers are one pool job: they share its run and its evidence.
+Resolving reads Git without holding the pool.
+
+**Submitting.** In this order: `SubmitJobs` on the repository (`Forbidden`), the
+key, the catalog and revision, then the pool.
+
+| Case | Answer (nothing written, no key bound) |
+| --- | --- |
+| name not registered, or another repository | `Invalid` |
+| limits below the definition's | `Invalid` |
+| revision missing, not a commit, a root commit, without path changes, or without the lock file | `Invalid` |
+| no worker admits it, lease too long, demand over the budget | `Invalid` |
+| scheduler backpressure, repository unreadable | `Unavailable { applied: No }` |
+
+A journal failure is `Unavailable { applied: Unknown }`: retry with the same key.
+The port's job id is the SHA-256 of principal and key, so keys never meet across
+principals. The submission is journaled after the pool's own record; a crash
+between them leaves a queued pool job that a retry adopts.
+
+**Reading.** `job` needs `ReadJobs` on the job's repository; otherwise, and for an
+unknown id, `NotFound`. A queued pool job is `Queued`, a leased one `Running`.
+`step` records the end of each job, so its evidence never changes afterwards; a
+job that has ended is `Running` until then.
+
+| Pool job | Verdict | Evidence artifact |
+| --- | --- | --- |
+| verified or integrated | `Passed` | the `WorkerReport` |
+| failed | `Failed` | a `FailureReport`: how each attempt ended |
+| cancelled | `Failed` | a `FailureReport`, `Cancelled` |
+| not resumed after a restart | `Failed` | a `FailureReport`, `Withdrawn` |
+
+Both reports lead to the recorded check results and logs: a `WorkerReport` by
+validation key, a `FailureReport` by naming the `validation/<key hex>` stream.
+
+**Records.** One stream per job, `port-job/<id>`: `port-job.submitted` (time, pool
+job, principal, key, spec) and `port-job.finished` (verdict, one artifact), schema
+1, big endian, strict. A record that does not decode stops `open`.
+
+**Restart.** `open` resolves each unfinished job again and resubmits it at the
+next steps, oldest first, as backpressure allows. If the name is gone, or the
+definition, Git version or `max_attempts` changed so that it is another pool job,
+the job is withdrawn rather than run as something else. Each job is checked
+against its own name, so withdrawing one leaves others that share its pool job.
+The pool job stays queued, so submitting the same task again under the old definition still works.
+
+`with_pool` gives the host the pool and journal for what the port does not offer:
+cancelling, recording an integration and reading evidence.
+
 ## Isolation
 
 Each attempt has a new directory. `LocalWorker` creates its FsArtifacts log
@@ -236,7 +309,16 @@ worktrees and real processes, with test workers wrapping `LocalWorker`:
   then submission order, at a fixed clock), the same seed reproduces it, and
   another seed reorders it.
 
-`src/report.rs` and `src/record.rs` unit tests cover the codec round trips and
+`crates/continuum-worker/tests/port.rs` drives the pool only through the port: the
+`ExecutionPort` compatibility suite; a job run at its exact tree with its
+evidence; every refusal above with the journal head unchanged and the key still
+free; authorization before the name; two agents sharing one run; failed,
+cancelled and withdrawn reports; results kept and waiting jobs resumed after a
+restart that admits one at a time. `crates/continuum-slice/tests/agent_jobs.rs`
+submits a passing and a failing revision over MCP and follows both to their
+evidence.
+
+`src/report.rs`, `src/submission.rs` and `src/record.rs` unit tests cover the codec round trips and
 strictness.
 
 ## Limits
@@ -255,3 +337,10 @@ strictness.
 - Scheduler state is in memory: a restarted pool starts it afresh from the
   tasks resubmitted to it, and keeps settled requests for prerequisite lookups
   with no retention. Demands are stated by the caller; nothing measures them.
+- `ExecutionPort` limits are compared with the definition's and recorded, but not
+  enforced on the processes, like every CPU and memory bound here.
+- A pool job that failed or was cancelled is not run again: submitting the same task at the same
+  revision returns the same failure, even one caused by the host. To run it
+  again, change the definition, for example its policy version.
+- The port owns its journal, so an event port in the same process needs another
+  journal. Submissions and results are kept in memory with no retention.

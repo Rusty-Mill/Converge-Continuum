@@ -414,6 +414,7 @@ name = "continuum-slice"
 version = "0.1.0"
 dependencies = [
  "continuum-affected",
+ "continuum-agent-mcp",
  "continuum-api",
  "continuum-application",
  "continuum-authority",
@@ -524,6 +525,7 @@ dependencies = [
  "continuum-store",
  "continuum-validation",
  "continuum-worktree",
+ "sha2",
 ]
 
 [[package]]

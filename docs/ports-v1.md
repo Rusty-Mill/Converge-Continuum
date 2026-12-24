@@ -129,5 +129,8 @@ identity when one is bound.
 suite (#1838); its stream, key and envelope mapping is in
 [journal-v1.md](journal-v1.md).
 
-Not yet adapted: the transaction, execution and integration domains, which have
-no implementation yet.
+`continuum-worker` implements `ExecutionPort` for `PoolPort` and passes the suite
+(#1931): a task name resolves only through the host's catalog. Its rules, errors
+and records are in [worker-v1.md](worker-v1.md#serving-executionport).
+
+Not yet adapted: the integration domain.

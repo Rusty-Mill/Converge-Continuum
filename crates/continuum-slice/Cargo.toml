@@ -11,6 +11,7 @@ publish = false
 
 [dev-dependencies]
 continuum-affected = { path = "../continuum-affected" }
+continuum-agent-mcp = { path = "../continuum-agent-mcp" }
 continuum-api = { path = "../continuum-api" }
 continuum-application = { path = "../continuum-application" }
 continuum-authority = { path = "../continuum-authority" }

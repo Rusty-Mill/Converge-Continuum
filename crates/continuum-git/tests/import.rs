@@ -2,7 +2,7 @@ mod support;
 
 use continuum_git::{
     Error, GitCli, ObjectFormat, ObjectKind, ObjectReader, diff_trees, hex, import_commit,
-    reconstruct_tree, verify_result_tree,
+    read_file, reconstruct_tree, verify_result_tree,
 };
 use continuum_kernel::{FileMode, FileState, GitObjectId, GitPath, Modification};
 use std::collections::BTreeSet;
@@ -398,5 +398,32 @@ fn refuses_partial_clones_that_could_fetch_on_read() {
             matches!(GitCli::open(s.repo.path()), Err(Error::Git(_))),
             "{key}"
         );
+    }
+}
+
+#[test]
+fn read_file_returns_only_regular_file_bytes_at_the_exact_path() {
+    for format in ["sha1", "sha256"] {
+        let s = scenario(format);
+        let mut git = GitCli::open(s.repo.path()).expect("open");
+        let tree = oid(&git, &s.tree);
+        let mut read = |path: &str| {
+            let path = GitPath::new(path.as_bytes()).expect("path");
+            read_file(&mut git, &tree, &path).expect("read")
+        };
+        let lib2 = b"pub fn mill() -> u32 { 2 }\r\n";
+        assert_eq!(read("crates/mill/src/lib.rs").as_deref(), Some(&lib2[..]));
+        assert_eq!(read("dir-becomes-file").as_deref(), Some(&b""[..]));
+        for absent in [
+            "crates/mill",            // a directory
+            "link",                   // a symlink
+            "vendor/sub",             // a gitlink
+            "vendor/sub/file",        // below a gitlink
+            "dir-becomes-file/x",     // below a file
+            "crates/mill/src/LIB.rs", // compared exactly
+            "missing/file",
+        ] {
+            assert_eq!(read(absent), None, "{absent}");
+        }
     }
 }

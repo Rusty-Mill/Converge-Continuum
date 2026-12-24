@@ -14,11 +14,11 @@ while the store is unreachable; MCP tools and subscribable stream resources;
 `GET /status` and MCP over Streamable HTTP.
 
 Also in (#1887): job commands, `jobs_submit` and `job_get`, over any
-`continuum_ports::ExecutionPort`, sharing the event tools' quotas.
+`continuum_ports::ExecutionPort`, sharing the event tools' quotas. The real one
+is `continuum-worker`'s `PoolPort` (#1931), which runs only tasks its host
+registered ([worker-v1.md](worker-v1.md#serving-executionport)).
 
-Out: an `ExecutionPort` adapter for `continuum-worker`'s pool (it needs a
-decision on how a task name at a revision resolves to a pool `Task`),
-cancellation (not in the port contract), job state notifications, distributed
+Out: cancellation (not in the port contract), job state notifications, distributed
 worker transport, promotion of any kind, and credential verification (the host's job,
 behind `Authenticate`).
 
@@ -138,7 +138,8 @@ call, 404 elsewhere. Job tools (`tests/agents.rs`, in-memory port following the 
 same-key replay, key conflict, read-only agent forbidden to submit, finished
 verdict and evidence, cross-repository job hidden as `not_found`, malformed
 arguments, an outage with `applied: unknown`, no job tools without a port, one
-budget shared across job and event tools, and `job_get` over HTTP. Unit tests
+budget shared across job and event tools, and `job_get` over HTTP. `continuum-slice`'s `tests/agent_jobs.rs` runs
+the job tools over the real worker pool. Unit tests
 cover the follower, quota, cache and URI codec.
 
 Limitations: quotas and the cache are in-process (one gateway); notifications
