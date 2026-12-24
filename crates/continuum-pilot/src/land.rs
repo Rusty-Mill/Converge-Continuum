@@ -38,8 +38,6 @@ pub enum LandError {
     /// The plan does not name this pull request.
     NotInPlan(PullNumber),
     Blocked(Vec<Block>),
-    /// No approver the plan names has approved this head.
-    NoApprover,
     /// An earlier merge request may still take effect. Nothing else lands until
     /// GitHub shows it merged, or a person closes that pull request.
     Unsettled(PullNumber),
@@ -56,7 +54,6 @@ impl fmt::Display for LandError {
                 f.write_str("held:")?;
                 blocks.iter().try_for_each(|b| write!(f, "\n  - {b}"))
             }
-            Self::NoApprover => f.write_str("no approver in the plan approved this head"),
             Self::Unsettled(pull) => write!(f, "the outcome of merging {pull} is unknown"),
             Self::OtherPlan => f.write_str("the ledger belongs to another plan"),
             Self::Failed(e) => write!(f, "{e}"),
@@ -184,11 +181,7 @@ impl Book {
         let wanted = Policy {
             level: Level::Preparation,
             branches: [plan.branch.clone()].into(),
-            approvers: plan
-                .approvers
-                .iter()
-                .map(principal)
-                .collect::<Result<_, _>>()?,
+            approvers: plan.approvers().map(principal).collect::<Result<_, _>>()?,
             min_approvals: plan.rules.min_approvals(),
             admins: admins.clone(),
         };
@@ -225,7 +218,8 @@ impl Book {
         reviews: &[Review],
     ) -> Result<GrantId, LandError> {
         let policy_version = self.adopt(plan)?;
-        let first = reviews.first().ok_or(LandError::NoApprover)?;
+        let first = reviews.first();
+        let first = first.ok_or_else(|| failed("no approval to record"))?;
         let now = SystemClock.now().0;
         let grant = Grant {
             target: target.clone(),
@@ -283,7 +277,7 @@ pub fn land<F: Fetch, A: Artifacts>(
     fetch: F,
 ) -> Result<Trace, LandError> {
     book.settle(plan, objects, &fetch)?;
-    check(plan, pull, &fetch)?;
+    check(plan, pull, head, &fetch)?;
     let auth = actor(plan)?;
     let refused = Cell::new(false);
     let heard = Heard {
@@ -304,12 +298,7 @@ pub fn land<F: Fetch, A: Artifacts>(
     let seen = Merges::observe(&mut hosting, &target, pull).map_err(failed)?;
     let approved = assess(&plan.rules, &target, &seen)
         .map_err(|holds| LandError::Blocked(holds.into_iter().map(Block::Held).collect()))?;
-    let reviews: Vec<Review> = approved
-        .reviews
-        .into_iter()
-        .filter(|r| plan.approvers.contains(&r.reviewer))
-        .collect();
-    let grant = book.grant(plan, pull, &target, &reviews)?;
+    let grant = book.grant(plan, pull, &target, &approved.reviews)?;
 
     let merges = Merges::new(plan.rules.clone());
     let landing = Landing {
@@ -348,13 +337,18 @@ pub fn land<F: Fetch, A: Artifacts>(
         .ok_or_else(|| failed("the landing left no trace"))
 }
 
-/// Whether `pull` is in the plan and nothing holds it now. Reads only.
-pub fn check<F: Fetch>(plan: &Plan, pull: PullNumber, fetch: &F) -> Result<(), LandError> {
+/// Whether `pull` is in the plan and nothing holds it at `head` now. Reads only.
+pub fn check<F: Fetch>(
+    plan: &Plan,
+    pull: PullNumber,
+    head: &GitObjectId,
+    fetch: &F,
+) -> Result<(), LandError> {
     if !plan.pulls.contains(&pull) {
         return Err(LandError::NotInPlan(pull));
     }
     let now = SystemClock.now().0 / 1000;
-    let blocks = blocks(plan, fetch, pull, now).map_err(failed)?;
+    let blocks = blocks(plan, fetch, pull, Some(head), now).map_err(failed)?;
     if blocks.is_empty() {
         Ok(())
     } else {

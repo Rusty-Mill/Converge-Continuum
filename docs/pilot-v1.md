@@ -1,7 +1,7 @@
 # Stage 2 pilot, version 1
 
-Mill Board #1984. Converge lands a few named pull requests through GitHub's own
-merge, on a branch made for it. Code: `crates/continuum-pilot`.
+Mill Board #1984. The pilot is for Converge to land a few named pull requests
+through GitHub's own merge, on a branch made for it. Code: `crates/continuum-pilot`.
 
 Nano approved stage 2 on 2026-12-24 and chose the target the same day: the branch
 `converge-pilot` of Rusty Mill, for at most five pull requests that Nano names,
@@ -45,15 +45,15 @@ refused too.
 
 ```bash
 continuum-pilot preflight plan.json
-continuum-pilot land plan.json <pull> <head> <work> <toolchain_bin> [--seed <dir>] [--execute]
+continuum-pilot dry-run plan.json <pull> <head> <work> <toolchain_bin> [seed_target_dir]
 ```
 
 `preflight` lists everything that holds each pull request, and only reads.
 
-`land` takes one pull request at the exact head a person names. Without
-`--execute` it validates that head and stops. `<work>` holds the pilot's journal,
-so keep the same one for the whole pilot. The journal serves only the plan it was
-first opened with: a longer window or other pull requests are refused.
+`dry-run` takes one pull request at the exact head a person names, checks it,
+validates that head and checks it again. **The program has no command that
+merges.** The landing itself is the library function `land`, which only the tests
+call, until the points under "Before the first real landing" are closed.
 
 ## What holds a pull request
 
@@ -63,8 +63,8 @@ first opened with: a longer window or other pull requests are refused.
   is the tree that lands. Each landing moves the tip, so the next pull request has
   to be updated, checked and approved again;
 - the branch already holds as many commits since `from` as the plan names pull
-  requests. They are counted on GitHub, so a restart, a lost journal or another
-  `<work>` does not reset the count, and anybody's commit counts;
+  requests. They are counted on GitHub, so a restart or a lost journal does not
+  reset the count, and anybody's commit counts;
 - anything the merge gate in [merge-v1.md](merge-v1.md) holds: its checks,
   independent approvals of the exact head, GitHub's own merge state, and whether
   the branch requires heads to be up to date.
@@ -74,6 +74,9 @@ error and never a pass. GitHub works out a merge state when it is first asked,
 so `unknown` can clear on a second run.
 
 ## How one lands
+
+The journal serves only the plan it was first opened with: a longer window or
+other pull requests are refused.
 
 1. **Settle.** An earlier merge request with no recorded outcome is read from
    GitHub. If the branch holds its landing, that is recorded. If not, and the pull
@@ -86,7 +89,7 @@ so `unknown` can clear on a second run.
    the branch tip. GitHub's `required-gate` must also have passed on the same
    head, so a pull request needs both.
 4. **Authorize.** The plan becomes the policy: one branch, Level 2, its approvers.
-   Each approver's review of this exact head is recorded as their approval of one
+   Only their reviews count, here and at the merge. Each approver's review of this exact head is recorded as their approval of one
    grant, for this head on this base. The grant lasts ten minutes and never
    longer than the plan.
 5. **Merge.** Everything is read again, then again at the moment of the merge.
@@ -120,7 +123,7 @@ Take a request that was sent, got no answer, and takes effect later.
 
 - With the same journal, nothing is sent until it is seen to land or its pull
   request is closed. The tests cover both.
-- With a new `<work>`, the journal does not know of it. GitHub still merges a pull
+- With another journal, nothing knows of it. GitHub still merges a pull
   request once, so asking again for the same one cannot land it twice. For
   another one, the late landing moves the tip, and the branch's strict rule then
   makes GitHub refuse a head that lacks it. This rests on GitHub enforcing that
@@ -128,11 +131,14 @@ Take a request that was sent, got no answer, and takes effect later.
 
 ## Before the first real landing
 
-Two things are missing, and `--execute` is not to be used until a person accepts
-or closes them:
+These are missing, so nothing can merge yet:
 
-- the plan's signers are names in a file. Nothing shows that those people agreed;
-- all evidence for the merge step is synthetic.
+- **Signers.** They are names in a file. Nothing shows that those people agreed to
+  this repository, branch, list, window and rules. The plan has to be
+  authenticated against people configured somewhere else.
+- **One journal.** Its place must follow from the pilot and not from an argument.
+  With two journals, one does not see the other's unfinished merge or its lock.
+- **Live evidence.** All evidence for the merge step is synthetic.
 
 ## Limits
 

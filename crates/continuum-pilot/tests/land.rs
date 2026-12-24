@@ -54,6 +54,9 @@ enum Reply {
 struct State {
     dir: PathBuf,
     reviewer: RefCell<&'static str>,
+    /// The trusted approval is gone, and a stranger's there, after this many
+    /// more reads of the reviews.
+    trusted_reads: Cell<Option<usize>>,
     reply: Cell<Reply>,
     /// What branch reads answer while they lag.
     lagging: RefCell<Option<String>>,
@@ -105,6 +108,14 @@ impl Forge {
         }
         if path.ends_with("/check-runs") {
             return Some(json!({"check_runs": []}));
+        }
+        if path == "pulls/7/reviews"
+            && let Some(left) = self.0.trusted_reads.get()
+        {
+            self.0.trusted_reads.set(left.checked_sub(1));
+            if left == 0 {
+                *self.0.reviewer.borrow_mut() = "stranger";
+            }
         }
         let merged = self.0.merged.borrow().clone();
         match path {
@@ -227,6 +238,7 @@ impl Fixture {
         Forge(Rc::new(State {
             dir: self.dir(),
             reviewer: RefCell::new("reviewer"),
+            trusted_reads: Cell::new(None),
             reply: Cell::new(reply),
             lagging: RefCell::new(None),
             merged: RefCell::new(None),
@@ -361,7 +373,11 @@ fn nothing_is_sent_outside_the_plan_or_for_another_head_or_reviewer() {
         // Approved, but by nobody the plan trusts.
         *forge.0.reviewer.borrow_mut() = "stranger";
         let stranger = refused(&f.plan());
-        assert!(matches!(stranger, LandError::NoApprover), "{stranger}");
+        let none = Block::Held(Hold::Approvals { have: 0, need: 1 });
+        assert!(
+            matches!(&stranger, LandError::Blocked(b) if b == &[none]),
+            "{stranger}"
+        );
         *forge.0.reviewer.borrow_mut() = "reviewer";
 
         // Pushed again after validation, also with everything green.
@@ -383,6 +399,27 @@ fn nothing_is_sent_outside_the_plan_or_for_another_head_or_reviewer() {
         };
         assert_eq!(blocks, [Block::NotOnTip, Block::Spent]);
         assert_eq!(forge.0.sent.get(), 0);
+    });
+}
+
+#[test]
+fn an_approval_dismissed_after_the_grant_stops_the_merge() {
+    let f = Fixture::new();
+    let forge = f.forge(Reply::Merged);
+    f.validated(|attempts| {
+        let mut book = f.book();
+        // The check, the grant, the preparation and the merge each read once.
+        for reads in 0..4 {
+            *forge.0.reviewer.borrow_mut() = "reviewer";
+            forge.0.trusted_reads.set(Some(reads));
+            let held = attempts.land(&f.plan(), &mut book, &forge);
+            assert!(held.is_err(), "after {reads}: {held:?}");
+            assert_eq!(*forge.0.reviewer.borrow(), "stranger", "all were read");
+            assert_eq!(forge.0.sent.get(), 0);
+        }
+        *forge.0.reviewer.borrow_mut() = "reviewer";
+        let trace = attempts.land(&f.plan(), &mut book, &forge).expect("lands");
+        assert_eq!(trace.phase, Phase::Confirmed);
     });
 }
 

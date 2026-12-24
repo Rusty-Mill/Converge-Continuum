@@ -48,7 +48,10 @@ pub fn assess(rules: &Rules, target: &Target, seen: &Observation) -> Result<Appr
             .filter(|r| r.state == ReviewState::ChangesRequested)
             .map(|r| Hold::ChangesRequested(r.reviewer.clone())),
     );
-    let reviews = independent_approvals(&latest, &seen.pull.author, &target.candidate);
+    let mut reviews = independent_approvals(&latest, &seen.pull.author, &target.candidate);
+    if let Some(approvers) = rules.approvers() {
+        reviews.retain(|r| approvers.contains(&r.reviewer));
+    }
     let need = rules.min_approvals().get();
     if reviews.len() < usize::from(need) {
         holds.push(Hold::Approvals {
@@ -303,6 +306,28 @@ mod tests {
             run(2, 2, CheckState::Concluded("skipped".into())),
         ];
         assert!(matches!(&holds(&seen)[..], [Hold::CheckFailed { .. }]));
+    }
+
+    #[test]
+    fn named_approvers_are_the_only_ones_who_count() {
+        let named = |name: &str| rules().approved_by([login(name)].into());
+        let seen = ready();
+        assert!(assess(&named("alice"), &target(), &seen).is_ok());
+        assert_eq!(
+            assess(&named("bob"), &target(), &seen),
+            Err(vec![Hold::Approvals { have: 0, need: 1 }])
+        );
+        // Others can still object, and withdraw the objection.
+        let mut seen = ready();
+        seen.reviews
+            .push(review(2, "carol", 2, ReviewState::ChangesRequested));
+        assert_eq!(
+            assess(&named("alice"), &target(), &seen),
+            Err(vec![Hold::ChangesRequested(login("carol"))])
+        );
+        seen.reviews
+            .push(review(3, "carol", 2, ReviewState::Approved));
+        assert!(assess(&named("alice"), &target(), &seen).is_ok());
     }
 
     #[test]

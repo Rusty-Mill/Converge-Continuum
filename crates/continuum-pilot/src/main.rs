@@ -1,10 +1,10 @@
-//! Check a pilot plan, or land one pull request it names.
+//! Check a pilot plan, or rehearse landing one pull request it names. Merging is
+//! left out on purpose: see "Before the first real landing" in `docs/pilot-v1.md`.
 
 use continuum_authority::{Clock, SystemClock};
-use continuum_git::GitCli;
 use continuum_kernel::GitObjectId;
 use continuum_merge::{GhCli, PullNumber};
-use continuum_pilot::{Book, Plan, Validated, check, land, preflight, render};
+use continuum_pilot::{Plan, check, preflight, render};
 use continuum_shadow::engine::{Engine, Settings};
 use continuum_shadow::intake::Subject;
 use continuum_shadow::mirror::Mirror;
@@ -16,9 +16,9 @@ use std::time::Duration;
 
 const USAGE: &str = "usage:
   continuum-pilot preflight <plan.json>
-  continuum-pilot land <plan.json> <pull> <head> <work_dir> <toolchain_bin> [--seed <target_dir>] [--execute]
-`preflight` lists what holds each pull request. `land` validates one at exactly
-<head> in the sandbox. Without --execute it stops there and merges nothing.";
+  continuum-pilot dry-run <plan.json> <pull> <head> <work_dir> <toolchain_bin> [seed_target_dir]
+`preflight` lists what holds each pull request. `dry-run` also validates one at
+exactly <head> in the sandbox. Neither merges anything.";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
@@ -27,15 +27,13 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["preflight", plan] => list(plan),
-        ["land", plan, pull, head, work, toolchain, ref rest @ ..] => {
-            options(rest).and_then(|(seed, execute)| {
-                let place = Place {
-                    work,
-                    toolchain,
-                    seed,
-                };
-                land_one(plan, pull, head, &place, execute)
-            })
+        ["dry-run", plan, pull, head, work, toolchain, ref seed @ ..] if seed.len() <= 1 => {
+            let place = Place {
+                work,
+                toolchain,
+                seed: seed.first().copied(),
+            };
+            dry_run(plan, pull, head, &place)
         }
         _ => Err(USAGE.into()),
     };
@@ -51,21 +49,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// Where a landing validates.
+/// Where a dry run validates.
 struct Place<'a> {
     work: &'a str,
     toolchain: &'a str,
     seed: Option<&'a str>,
-}
-
-fn options<'a>(rest: &[&'a str]) -> Result<(Option<&'a str>, bool), Box<dyn Error>> {
-    match *rest {
-        [] => Ok((None, false)),
-        ["--execute"] => Ok((None, true)),
-        ["--seed", seed] => Ok((Some(seed), false)),
-        ["--seed", seed, "--execute"] => Ok((Some(seed), true)),
-        _ => Err(USAGE.into()),
-    }
 }
 
 fn read(path: &str) -> Result<Plan, Box<dyn Error>> {
@@ -78,30 +66,20 @@ fn list(path: &str) -> Result<String, Box<dyn Error>> {
     Ok(render(&plan, &findings))
 }
 
-fn land_one(
+fn dry_run(
     path: &str,
     pull: &str,
     head: &str,
     place: &Place<'_>,
-    execute: bool,
 ) -> Result<String, Box<dyn Error>> {
     let plan = read(path)?;
     let pull = PullNumber(pull.parse()?);
     let commit = GitObjectId::from_hex(if head.len() == 64 { 2 } else { 1 }, head)?;
     let work = std::path::absolute(place.work)?;
-    // Opened only to land, and held throughout, so two landings cannot overlap.
-    let mut book = match execute {
-        true => Some(Book::open(&work.join("pilot"), &plan)?),
-        false => None,
-    };
     let repository = plan.repository.as_str();
     let remote = format!("https://github.com/{repository}");
     let mirror = Mirror::open(&work.join("mirror.git"), &remote, plan.branch.as_str())?;
-    let mut objects = GitCli::open(mirror.dir())?;
-    if let Some(book) = &mut book {
-        book.settle(&plan, &mut objects, &GhCli)?;
-    }
-    check(&plan, pull, &GhCli)?;
+    check(&plan, pull, &commit, &GhCli)?;
     let settings = Settings {
         repository: repository.to_owned(),
         // Each run has its own: a killed run's leases would block this one.
@@ -130,28 +108,11 @@ fn land_one(
         );
         record::append(&work.join("records.jsonl"), r)
     })?;
-    let passed = engine.passed(pull.0)?;
-    let passed = passed.ok_or_else(|| format!("{pull} did not pass; nothing was merged"))?;
-
-    let Some(book) = &mut book else {
-        check(&plan, pull, &GhCli)?;
-        return Ok(format!(
-            "{pull} at {head} passed and nothing holds it. Dry run: nothing was merged.\n"
-        ));
-    };
-    let validated = Validated {
-        job: passed.job,
-        group: passed.group,
-        inputs: passed.inputs,
-        evidence: &passed.evidence,
-        logs: &passed.logs,
-    };
-    let trace = land(&plan, pull, &commit, &validated, &mut objects, book, GhCli)?;
-    let merged = trace.merged.as_ref().map(continuum_git::hex);
+    if engine.passed(pull.0)?.is_none() {
+        return Err(format!("{pull} did not pass").into());
+    }
+    check(&plan, pull, &commit, &GhCli)?;
     Ok(format!(
-        "{pull} at {head}: {:?}, merge commit {}, operation {}\n",
-        trace.phase,
-        merged.as_deref().unwrap_or("none"),
-        trace.operation.hex()
+        "{pull} at {head} passed and nothing holds it. Nothing was merged.\n"
     ))
 }

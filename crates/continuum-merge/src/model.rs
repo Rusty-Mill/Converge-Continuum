@@ -115,6 +115,7 @@ pub struct RequiredCheck {
 pub struct Rules {
     required_checks: BTreeSet<RequiredCheck>,
     min_approvals: NonZeroU8,
+    approvers: Option<BTreeSet<Login>>,
 }
 
 impl Rules {
@@ -124,7 +125,21 @@ impl Rules {
         (!required_checks.is_empty() && !blank).then_some(Self {
             required_checks,
             min_approvals,
+            approvers: None,
         })
+    }
+
+    /// Count only approvals by `approvers`. Anyone may still request changes.
+    pub fn approved_by(self, approvers: BTreeSet<Login>) -> Self {
+        Self {
+            approvers: Some(approvers),
+            ..self
+        }
+    }
+
+    /// Whose approvals count; `None` is anyone but the author.
+    pub fn approvers(&self) -> Option<&BTreeSet<Login>> {
+        self.approvers.as_ref()
     }
 
     pub fn required_checks(&self) -> &BTreeSet<RequiredCheck> {

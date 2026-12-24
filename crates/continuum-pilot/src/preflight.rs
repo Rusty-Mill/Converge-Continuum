@@ -86,17 +86,19 @@ pub struct Finding {
 /// unreadable answer is an error, never a pass.
 pub fn preflight<F: Fetch>(plan: &Plan, fetch: &F, now: u64) -> Result<Vec<Finding>, HostingError> {
     let check = |&pull| {
-        let blocks = blocks(plan, fetch, pull, now)?;
+        let blocks = blocks(plan, fetch, pull, None, now)?;
         Ok(Finding { pull, blocks })
     };
     plan.pulls.iter().map(check).collect()
 }
 
-/// Everything that holds `pull` at `now`; nothing, if it could land.
+/// Everything that holds `pull` at `now`; nothing, if it could land. `head` is
+/// the head it must have, if one was named.
 pub(crate) fn blocks<F: Fetch>(
     plan: &Plan,
     fetch: &F,
     pull: PullNumber,
+    head: Option<&GitObjectId>,
     now: u64,
 ) -> Result<Vec<Block>, HostingError> {
     let fetch = ReadOnly(fetch);
@@ -107,7 +109,7 @@ pub(crate) fn blocks<F: Fetch>(
     if has_merge_queue(plan, &fetch)? {
         out.push(Block::MergeQueue);
     }
-    out.extend(holds(plan, &mut github(plan, fetch)?, pull)?);
+    out.extend(holds(plan, &mut github(plan, fetch)?, pull, head)?);
     Ok(out)
 }
 
@@ -121,6 +123,7 @@ fn holds(
     plan: &Plan,
     hosting: &mut dyn Hosting,
     pull: PullNumber,
+    head: Option<&GitObjectId>,
 ) -> Result<Vec<Block>, HostingError> {
     let Some(expected_base) = hosting.branch(plan.branch.as_str())? else {
         return Ok(vec![Block::NoBranch]);
@@ -129,7 +132,10 @@ fn holds(
         repository: plan.repository.clone(),
         branch: plan.branch.clone(),
         expected_base,
-        candidate: hosting.pull(pull)?.head,
+        candidate: match head {
+            Some(head) => head.clone(),
+            None => hosting.pull(pull)?.head,
+        },
         group: group(pull)?,
     };
     let seen = Merges::observe(hosting, &target, pull)

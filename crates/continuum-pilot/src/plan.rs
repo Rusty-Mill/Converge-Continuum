@@ -40,9 +40,9 @@ pub struct Plan {
     /// Unix seconds; the pilot runs in `[starts, ends)`.
     pub starts: u64,
     pub ends: u64,
+    /// The checks and approvals a landing needs. They name the GitHub accounts
+    /// whose review may authorize one.
     pub rules: Rules,
-    /// The GitHub accounts whose review may authorize a landing.
-    pub approvers: BTreeSet<Login>,
     /// The two people who agreed to these bounds; neither is an approver.
     pub signers: [Login; 2],
 }
@@ -81,8 +81,7 @@ impl Plan {
             pulls: pulls(&fields)?,
             starts: number(&fields, "starts")?,
             ends: number(&fields, "ends")?,
-            rules: rules(&fields)?,
-            approvers: approvers(&fields)?,
+            rules: rules(&fields)?.approved_by(approvers(&fields)?),
             signers: signers(&fields)?,
         };
         if plan.starts >= plan.ends {
@@ -93,10 +92,18 @@ impl Plan {
                 "more than {MAX_PULLS} pull requests or {MAX_SECONDS} seconds"
             )));
         }
-        if plan.signers.iter().any(|s| plan.approvers.contains(s)) {
+        if plan
+            .signers
+            .iter()
+            .any(|s| plan.approvers().any(|a| a == s))
+        {
             return Err(PlanError("a signer may not be an approver".into()));
         }
         Ok(plan)
+    }
+
+    pub fn approvers(&self) -> impl Iterator<Item = &Login> {
+        self.rules.approvers().into_iter().flatten()
     }
 
     /// The plan as [`Plan::from_json`] reads it.
@@ -115,7 +122,7 @@ impl Plan {
                 .map(|c| json!({"name": c.name, "app": c.app}))
                 .collect::<Vec<_>>(),
             "min_approvals": self.rules.min_approvals().get(),
-            "approvers": self.approvers.iter().map(logins).collect::<Vec<_>>(),
+            "approvers": self.approvers().map(logins).collect::<Vec<_>>(),
             "signers": self.signers.iter().map(logins).collect::<Vec<_>>(),
         })
         .to_string()
