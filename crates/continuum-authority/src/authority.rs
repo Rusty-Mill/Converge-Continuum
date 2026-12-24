@@ -58,8 +58,8 @@ impl Permit {
 #[derive(Clone, Debug, Default)]
 struct State {
     policies: BTreeMap<RepositoryId, (u64, Policy)>,
-    /// Repositories installed with one admin that never had another, so nobody
-    /// could cosign.
+    /// Repositories installed with one admin whose admins never changed, so
+    /// nobody could cosign. Any change of admins ends it for good.
     solo: BTreeSet<RepositoryId>,
     grants: BTreeMap<GrantId, GrantState>,
     /// Latest decision time per repository: decision times never go backwards.
@@ -143,8 +143,8 @@ impl Authority {
     ///
     /// `auth` must be a current admin. A change that gives anyone more authority
     /// also needs `cosigner`, a different current admin, and may not add either of
-    /// them to `approvers` or `admins`. Only a repository installed with one admin,
-    /// and that never had another, needs no cosigner. Level 3 is refused. Returns the new version.
+    /// them to `approvers` or `admins`. Only the admin a repository was installed
+    /// with, as its only one ever, needs no cosigner. Level 3 is refused. Returns the new version.
     pub fn change_policy(
         &mut self,
         journal: &mut Journal,
@@ -587,10 +587,11 @@ impl State {
                 policy,
                 ..
             } => {
-                if policy.admins.len() > 1 {
-                    self.solo.remove(&repository);
-                } else if author.is_none() {
+                let before = self.policies.get(&repository).map(|(_, p)| &p.admins);
+                if author.is_none() && policy.admins.len() == 1 {
                     self.solo.insert(repository.clone());
+                } else if before != Some(&policy.admins) {
+                    self.solo.remove(&repository);
                 }
                 self.policies.insert(repository, (recorded.version, policy));
             }

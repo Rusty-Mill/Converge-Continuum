@@ -53,9 +53,9 @@ authority (higher level, fewer approvals, or any new branch, approver or admin)
 needs a cosigner, a different current admin (`NeedsCosigner`), and may add
 neither of them to `approvers` or `admins` (`SelfElevation`). So two admins
 cannot elevate each other. The exception is a repository installed with one admin
-that never had another: nobody could cosign, so that admin may broaden alone, but
-still not in their own favour. Removing the other admins does not bring the
-exception back.
+whose admins never changed: nobody could cosign, so that admin may broaden alone,
+but still not in their own favour. Any change of admins, also replacing the one
+with another, ends the exception for good.
 The two `AuthContext`s must come from separate authentications; building them
 is the adapter's job, as everywhere in `continuum-ports`. Every grant names the
 policy version it was issued under, so any policy change makes older grants stale.

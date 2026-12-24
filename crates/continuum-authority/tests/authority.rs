@@ -589,6 +589,38 @@ fn a_repository_with_one_admin_from_the_start_needs_no_cosigner() {
 }
 
 #[test]
+fn the_only_admin_cannot_hand_the_exception_to_another() {
+    let mut f = Fixture::new();
+    let solo = repo("solo");
+    f.authority
+        .install(&mut f.journal, &solo, set(&["admin"]))
+        .expect("install");
+    let named = |approvers: &[&str], admin: &str| Policy {
+        approvers: set(approvers),
+        admins: set(&[admin]),
+        ..policy()
+    };
+    let change = |a: &mut Authority, j: &mut Journal, by: &AuthContext, next: Policy| {
+        let version = a.policy(&solo).map_or(0, |p| p.version);
+        a.change_policy(j, by, None, &solo, version, next)
+    };
+    let (a, j) = (&mut f.authority, &mut f.journal);
+    change(a, j, &admin(), named(&["alice"], "admin2")).expect("replaced");
+    let more = named(&["alice", "bob"], "admin2");
+    let r = change(a, j, &admin2(), more.clone());
+    refused(r, Refusal::NeedsCosigner);
+    // Nor can it come back, because naming the first admin again broadens too.
+    let r = change(a, j, &admin2(), named(&["alice"], "admin"));
+    refused(r, Refusal::NeedsCosigner);
+
+    let clock = Box::new(continuum_authority::SystemClock);
+    let mut again = Authority::load(&f.journal, clock).expect("load");
+    assert!(again.rejected().is_empty());
+    let r = change(&mut again, &mut f.journal, &admin2(), more);
+    refused(r, Refusal::NeedsCosigner);
+}
+
+#[test]
 fn issuing_and_revoking_need_an_approver_or_admin() {
     let mut f = Fixture::new();
     let (a, j) = (&mut f.authority, &mut f.journal);
