@@ -292,30 +292,26 @@ impl Fixture {
     fn signed_with(&self, field: &str, value: Value) -> Signed {
         let path = self.root.join("plan.json");
         std::fs::write(&path, self.plan_with(field, value)).expect("plan");
-        for who in ["one", "two"] {
-            self.sign(&path, who, who, "converge-pilot");
-        }
+        self.sign(&path, "one", "converge-pilot");
         self.site().signed(&path).expect("signed")
     }
 
-    /// Sign the plan at `path` as `who` with the key of `key`.
-    fn sign(&self, path: &Path, who: &str, key: &str, namespace: &str) {
-        let key = self.root.join(key);
+    /// Sign the plan at `path` with the key of `who`.
+    fn sign(&self, path: &Path, who: &str, namespace: &str) {
+        let key = self.root.join(who);
         let key = key.to_str().expect("utf-8");
-        let made = path.with_extension("json.sig");
-        let _ = std::fs::remove_file(&made);
+        let _ = std::fs::remove_file(path.with_extension("json.sig"));
         let plan = path.to_str().expect("utf-8");
         keygen(&["-Y", "sign", "-q", "-n", namespace, "-f", key, plan]);
-        std::fs::rename(made, path.with_extension(format!("json.{who}.sig"))).expect("sig");
     }
 
     fn plan_with(&self, field: &str, value: Value) -> String {
         let mut plan = json!({
-            "schema": "continuum-pilot/v2", "repository": "o/r", "branch": "pilot",
+            "schema": "continuum-pilot/v3", "repository": "o/r", "branch": "pilot",
             "from": self.base, "pulls": [7], "starts": self.now - 60,
             "ends": self.now + 3600, "min_approvals": 1,
             "required_checks": [{"name": "gate", "app": 15368}],
-            "approvers": ["reviewer"], "signers": ["one", "two"],
+            "approvers": ["reviewer"], "signer": "one",
         });
         plan[field] = value;
         plan.to_string()
@@ -571,34 +567,27 @@ fn a_refused_merge_can_be_tried_again_later() {
 }
 
 #[test]
-fn a_plan_counts_only_with_both_signatures_of_its_exact_bytes() {
+fn a_plan_counts_only_with_its_signers_signature_of_its_exact_bytes() {
     let f = Fixture::new();
     let signed = f.signed();
     let path = f.root.join("plan.json");
     let refused = || f.site().signed(&path).expect_err("refused");
-    let by = |e: &SignError, who: &str| matches!(e, SignError::Unsigned(l, _) if l.as_str() == who);
+    let unsigned = || matches!(refused(), SignError::Unsigned(who, _) if who.as_str() == "one");
 
     // Any change after signing, even one that reads as the same plan.
     let text = std::fs::read_to_string(&path).expect("plan");
     std::fs::write(&path, format!("{text}\n")).expect("write");
-    assert!(by(&refused(), "one"), "{}", refused());
+    assert!(unsigned(), "{}", refused());
     std::fs::write(&path, &text).expect("write");
     assert_eq!(f.site().signed(&path).expect("signed"), signed);
 
-    // Another person's key, a signature made for another purpose, none at all.
-    f.sign(&path, "two", "one", "converge-pilot");
-    assert!(by(&refused(), "two"), "{}", refused());
-    f.sign(&path, "two", "two", "git");
-    assert!(by(&refused(), "two"), "{}", refused());
-    std::fs::remove_file(f.root.join("plan.json.two.sig")).expect("remove");
-    assert!(by(&refused(), "two"), "{}", refused());
-
-    // One key listed for both people is one person.
-    let public = std::fs::read_to_string(f.root.join("one.pub")).expect("key");
-    let both = format!("one {public}two {public}");
-    std::fs::write(f.root.join("allowed_signers"), both).expect("signers");
-    f.sign(&path, "two", "one", "converge-pilot");
-    assert!(matches!(refused(), SignError::SameKey), "{}", refused());
+    // Another trusted person's key, a signature for another purpose, none at all.
+    f.sign(&path, "two", "converge-pilot");
+    assert!(unsigned(), "{}", refused());
+    f.sign(&path, "one", "git");
+    assert!(unsigned(), "{}", refused());
+    std::fs::remove_file(f.root.join("plan.json.sig")).expect("remove");
+    assert!(unsigned(), "{}", refused());
 }
 
 #[test]

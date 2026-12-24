@@ -545,10 +545,46 @@ fn install_is_only_the_initial_policy_once() {
     let p = f.authority.policy(&fresh).expect("policy");
     assert_eq!(p.policy.level, Level::Preparation);
     assert!(p.policy.branches.is_empty() && p.policy.approvers.is_empty());
-    // A lone admin can never widen it.
-    let r = f
-        .authority
-        .change_policy(&mut f.journal, &admin(), None, &fresh, 1, policy());
+}
+
+#[test]
+fn a_repository_with_one_admin_from_the_start_needs_no_cosigner() {
+    let mut f = Fixture::new();
+    let solo = repo("solo");
+    f.authority
+        .install(&mut f.journal, &solo, set(&["admin"]))
+        .expect("install");
+    let mut change = |next: Policy| {
+        let version = f.authority.policy(&solo).map_or(0, |p| p.version);
+        let (a, j) = (&mut f.authority, &mut f.journal);
+        a.change_policy(j, &admin(), None, &solo, version, next)
+    };
+    let named = |approvers: &[&str], admins: &[&str]| Policy {
+        approvers: set(approvers),
+        admins: set(admins),
+        ..policy()
+    };
+    // Still not for themselves.
+    refused(
+        change(named(&["admin"], &["admin"])),
+        Refusal::SelfElevation,
+    );
+    change(named(&["alice"], &["admin"])).expect("the only admin");
+    // With a second admin the usual rule holds, also after that one is gone.
+    change(named(&["alice"], &["admin", "admin2"])).expect("a second admin");
+    let more = change(named(&["alice", "bob"], &["admin", "admin2"]));
+    refused(more, Refusal::NeedsCosigner);
+    change(named(&["alice"], &["admin"])).expect("narrower");
+    let more = change(named(&["alice", "bob"], &["admin"]));
+    refused(more, Refusal::NeedsCosigner);
+
+    // A restart reads the same from the journal.
+    let mut again =
+        Authority::load(&f.journal, Box::new(continuum_authority::SystemClock)).expect("load");
+    assert!(again.rejected().is_empty());
+    let version = again.policy(&solo).map_or(0, |p| p.version);
+    let more = named(&["alice", "bob"], &["admin"]);
+    let r = again.change_policy(&mut f.journal, &admin(), None, &solo, version, more);
     refused(r, Refusal::NeedsCosigner);
 }
 

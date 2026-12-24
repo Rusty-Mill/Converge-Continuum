@@ -20,9 +20,9 @@ const FIELDS: [&str; 11] = [
     "required_checks",
     "min_approvals",
     "approvers",
-    "signers",
+    "signer",
 ];
-const SCHEMA: &str = "continuum-pilot/v2";
+const SCHEMA: &str = "continuum-pilot/v3";
 /// The most Nano approved for the pilot: five pull requests over seven days.
 const MAX_PULLS: usize = 5;
 const MAX_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -43,8 +43,8 @@ pub struct Plan {
     /// The checks and approvals a landing needs. They name the GitHub accounts
     /// whose review may authorize one.
     pub rules: Rules,
-    /// The two people who agreed to these bounds; neither is an approver.
-    pub signers: [Login; 2],
+    /// The person who agreed to these bounds. They are not an approver.
+    pub signer: Login,
 }
 
 /// The plan is not one a pilot may run under.
@@ -82,7 +82,7 @@ impl Plan {
             starts: number(&fields, "starts")?,
             ends: number(&fields, "ends")?,
             rules: rules(&fields)?.approved_by(approvers(&fields)?),
-            signers: signers(&fields)?,
+            signer: Login::new(string(&fields, "signer")?).ok_or_else(|| wrong("signer"))?,
         };
         if plan.starts >= plan.ends {
             return Err(PlanError("`ends` is not after `starts`".into()));
@@ -92,12 +92,8 @@ impl Plan {
                 "more than {MAX_PULLS} pull requests or {MAX_SECONDS} seconds"
             )));
         }
-        if plan
-            .signers
-            .iter()
-            .any(|s| plan.approvers().any(|a| a == s))
-        {
-            return Err(PlanError("a signer may not be an approver".into()));
+        if plan.approvers().any(|a| *a == plan.signer) {
+            return Err(PlanError("the signer may not be an approver".into()));
         }
         Ok(plan)
     }
@@ -123,7 +119,7 @@ impl Plan {
                 .collect::<Vec<_>>(),
             "min_approvals": self.rules.min_approvals().get(),
             "approvers": self.approvers().map(logins).collect::<Vec<_>>(),
-            "signers": self.signers.iter().map(logins).collect::<Vec<_>>(),
+            "signer": self.signer.as_str(),
         })
         .to_string()
     }
@@ -148,13 +144,6 @@ fn approvers(fields: &Map<String, Value>) -> Result<BTreeSet<Login>, PlanError> 
     (!approvers.is_empty())
         .then_some(approvers)
         .ok_or_else(|| wrong("approvers"))
-}
-
-fn signers(fields: &Map<String, Value>) -> Result<[Login; 2], PlanError> {
-    <[Login; 2]>::try_from(logins(fields, "signers")?)
-        .ok()
-        .filter(|[a, b]| a != b)
-        .ok_or_else(|| wrong("signers"))
 }
 
 fn logins(fields: &Map<String, Value>, name: &str) -> Result<Vec<Login>, PlanError> {

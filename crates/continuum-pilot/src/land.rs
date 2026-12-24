@@ -183,14 +183,11 @@ impl Book {
     }
 
     /// Put the plan's bounds in force: its one branch and its approvers, at
-    /// Level 2, signed by the plan's two signers.
+    /// Level 2, as its signer, the one admin.
     fn adopt(&mut self, plan: &Plan) -> Result<u64, LandError> {
         let repository = &plan.repository;
-        let admins: BTreeSet<Principal> = plan
-            .signers
-            .iter()
-            .map(principal)
-            .collect::<Result<_, _>>()?;
+        let signer = principal(&plan.signer)?;
+        let admins = BTreeSet::from([signer.clone()]);
         let wanted = Policy {
             level: Level::Preparation,
             branches: [plan.branch.clone()].into(),
@@ -209,12 +206,11 @@ impl Book {
                 .install(&mut self.journal, repository, admins)
                 .map_err(failed)?,
         };
-        let [author, cosigner] = &plan.signers;
         self.authority
             .change_policy(
                 &mut self.journal,
-                &AuthContext::new(principal(author)?, []),
-                Some(&AuthContext::new(principal(cosigner)?, [])),
+                &AuthContext::new(signer, []),
+                None,
                 repository,
                 version,
                 wanted,

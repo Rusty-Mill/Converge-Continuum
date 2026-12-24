@@ -15,7 +15,7 @@ const SIGNERS: &str = "/etc/converge-pilot/allowed_signers";
 const KEYGEN: &str = "/usr/bin/ssh-keygen";
 const BOOKS: &str = "/var/lib/converge-pilot";
 
-/// A plan that both its signers signed. Only [`Site::signed`] makes one, and
+/// A plan that its signer signed. Only [`Site::signed`] makes one, and
 /// nothing lands without one. It keeps the site whose keys it was checked
 /// against, so its journal cannot be another site's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,8 +61,6 @@ pub enum SignError {
     Unprotected(PathBuf),
     /// No valid signature of these exact bytes by this person.
     Unsigned(Login, String),
-    /// One key signed for both people.
-    SameKey,
 }
 
 impl fmt::Display for SignError {
@@ -76,7 +74,6 @@ impl fmt::Display for SignError {
                 path.display()
             ),
             Self::Unsigned(who, why) => write!(f, "not signed by {}: {why}", who.as_str()),
-            Self::SameKey => f.write_str("one key signed for both signers"),
         }
     }
 }
@@ -111,24 +108,20 @@ impl Site {
         Ok(site)
     }
 
-    /// Read the plan at `path` and check that each of its signers signed exactly
-    /// those bytes, in `<path>.<login>.sig`, with a different key.
+    /// Read the plan at `path` and check that its signer signed exactly those
+    /// bytes, in `<path>.sig`.
     pub fn signed(&self, path: &Path) -> Result<Signed, SignError> {
         let text = std::fs::read_to_string(path).map_err(|e| SignError::Io(path.into(), e))?;
         let plan = Plan::from_json(&text).map_err(SignError::Plan)?;
-        let [one, two] = &plan.signers;
-        if self.key(path, &text, one)? == self.key(path, &text, two)? {
-            return Err(SignError::SameKey);
-        }
+        self.verify(path, &text, &plan.signer)?;
         let site = self.clone();
         Ok(Signed { plan, site })
     }
 
-    /// The fingerprint of the key with which `who` signed `text`.
-    fn key(&self, path: &Path, text: &str, who: &Login) -> Result<String, SignError> {
+    /// Whether a key of `who` signed `text`.
+    fn verify(&self, path: &Path, text: &str, who: &Login) -> Result<(), SignError> {
         let mut signature = path.as_os_str().to_owned();
-        signature.push(format!(".{}.sig", who.as_str()));
-        let unsigned = |why: &str| SignError::Unsigned(who.clone(), why.trim().to_owned());
+        signature.push(".sig");
         let tool = |e| SignError::Io(self.keygen.clone(), e);
         let mut command = Command::new(&self.keygen);
         // Windows programs need theirs, and no operator's site exists there.
@@ -153,13 +146,10 @@ impl Site {
         }
         let out = child.wait_with_output().map_err(tool)?;
         if !out.status.success() {
-            return Err(unsigned(&String::from_utf8_lossy(&out.stderr)));
+            let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(SignError::Unsigned(who.clone(), why));
         }
-        let said = String::from_utf8_lossy(&out.stdout);
-        let key = said.split_whitespace().last();
-        let key = key.filter(|k| k.starts_with("SHA256:"));
-        key.map(str::to_owned)
-            .ok_or_else(|| unsigned("ssh-keygen named no key"))
+        Ok(())
     }
 }
 

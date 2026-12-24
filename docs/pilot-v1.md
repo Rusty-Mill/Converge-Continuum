@@ -16,7 +16,7 @@ stay as they are and remain the only way to `main`.
 
 ```json
 {
-  "schema": "continuum-pilot/v2",
+  "schema": "continuum-pilot/v3",
   "repository": "owner/name",
   "branch": "the-target-branch",
   "from": "the full id of the commit the branch started from",
@@ -26,16 +26,17 @@ stay as they are and remain the only way to `main`.
   "required_checks": [{ "name": "required-gate", "app": 15368 }],
   "min_approvals": 1,
   "approvers": ["a-github-login"],
-  "signers": ["one-person", "another-person"]
+  "signer": "another-github-login"
 }
 ```
 
 `starts` and `ends` are Unix seconds, and the end is not included. `app` is the
 GitHub App trusted to report the check (15368 is GitHub Actions). `approvers` are
-the accounts whose review may authorize a landing. `signers` are the two people
-who agreed to the plan: `continuum-authority` lets a policy give new authority
-only when two admins sign it and neither gains by it, so a signer cannot be an
-approver.
+the accounts whose review may authorize a landing. `signer` is the
+person who agreed to the plan. The plan started with two signers. Nano decided on
+2026-12-24 that it is one, because there is no other person. The signer still
+cannot be an approver, so a landing needs two accounts. If one person holds both,
+the review is a separate step but not a second person's judgment.
 
 Every field is required and an unknown one is refused, so a misspelled bound is
 an error and not a missing bound. More than five pull requests or seven days is
@@ -43,29 +44,27 @@ refused too.
 
 ## Signing it
 
-Both signers sign the plan file itself with their own SSH key:
+The signer signs the plan file itself with their own SSH key:
 
 ```bash
 ssh-keygen -Y sign -n converge-pilot -f ~/.ssh/id_ed25519 plan.json
-mv plan.json.sig plan.json.<login>.sig
 ```
 
-`<login>` is the signer's name in the plan, in lower case. A signature covers the
-exact bytes, so any later edit needs both again. It says more than a GitHub
+This writes `plan.json.sig`. The signature covers the exact bytes, so any later edit
+needs a new one. It says more than a GitHub
 approval or comment can: tools often act on GitHub under a person's login, and
 a key with a passphrase or on a hardware token stays with the person.
 
-Which key belongs to whom is set on the machine that lands, by its administrator
+Which key is the signer's is set on the machine that lands, by its administrator
 and not by the plan, in `/etc/converge-pilot/allowed_signers`:
 
 ```
-one-person ssh-ed25519 AAAA...
-another-person ssh-ed25519 AAAA...
+another-github-login ssh-ed25519 AAAA...
 ```
 
-That file, `/usr/bin/ssh-keygen`, which checks the signatures, and every directory
+That file, `/usr/bin/ssh-keygen`, which checks the signature, and every directory
 above both must belong to root and be writable by nobody else. The runner must not
-run as root. The two signatures must come from different keys. `continuum-pilot
+run as root. The name is the plan's `signer` in lower case. `continuum-pilot
 verify` checks all of this, except who runs it, and prints the plan as the program
 reads it.
 
@@ -105,7 +104,7 @@ so `unknown` can clear on a second run.
 ## How one lands
 
 Only a signed plan can land. `land` takes the branch's journal and no plan. The
-journal is opened only from a plan whose signatures were checked, holds that plan
+journal is opened only from a plan whose signature was checked, holds that plan
 and lies on the site that checked it. Outside the crate, a site can only be the
 operator's fixed places below, so a caller cannot bring its own keys or journal.
 
@@ -175,7 +174,7 @@ These are missing, so nothing can merge yet:
 - **The machine.** One machine, with both paths set up by its administrator. The
   journal is local: a second machine has its own and does not see the first one's
   unfinished merge.
-- **The signatures** of the two people on the real plan.
+- **The signature** on the real plan.
 - **Live evidence.** All evidence for the merge step is synthetic.
 
 ## Limits
@@ -184,11 +183,11 @@ These are missing, so nothing can merge yet:
   a real local repository, never against GitHub.
 - The checks run in the sandbox without credentials. `gh`, which can merge, runs
   outside it, as the operator, with whatever access the operator's login has.
-- The signatures cover the plan. The runner then writes the policy and the
+- The signature covers the plan. The runner then writes the policy and the
   approvals into the journal in those people's names, and reviews are what
   GitHub's API says. Whoever can write the journal can change it.
 - The program and `ssh-keygen` are trusted. Somebody who replaces either on the
-  machine can skip the signatures. A site only passes on Linux: Windows has no
+  machine can skip the signature. A site only passes on Linux: Windows has no
   check of who may write a file, and macOS links `/etc` and `/var`.
 - `required-gate` on a pull request runs Linux and Windows clippy. Windows tests
   run in Rusty Mill's merge queue, which the pilot branch does not have.

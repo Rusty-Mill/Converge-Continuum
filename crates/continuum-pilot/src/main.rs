@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
   continuum-pilot verify <plan.json>
   continuum-pilot preflight <plan.json>
   continuum-pilot dry-run <plan.json> <pull> <head> <work_dir> <toolchain_bin> [seed_target_dir]
-`verify` checks both signatures of the plan. `preflight` lists what holds each pull request. `dry-run` also validates one at
+`verify` checks the signature of the plan. `preflight` lists what holds each pull request. `dry-run` also validates one at
 exactly <head> in the sandbox. None of them merges anything.";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(45 * 60);
@@ -64,11 +64,9 @@ fn read(path: &str) -> Result<Plan, Box<dyn Error>> {
 
 fn verify(path: &str) -> Result<String, Box<dyn Error>> {
     let signed = Site::operator()?.signed(path.as_ref())?;
-    let [one, two] = &signed.plan().signers;
     Ok(format!(
-        "signed by {} and {}:\n{}\n",
-        one.as_str(),
-        two.as_str(),
+        "signed by {}:\n{}\n",
+        signed.plan().signer.as_str(),
         signed.plan().to_json()
     ))
 }

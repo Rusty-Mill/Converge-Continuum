@@ -3,7 +3,7 @@
 //!
 //! [`preflight`] and [`check`] cannot write: [`ReadOnly`] refuses the one write
 //! the GitHub adapter has. [`land`] is the only way to it, inside the bounds of
-//! a [`Plan`] that both its signers signed ([`Signed`]) and with a grant for one
+//! a [`Plan`] that its signer signed ([`Signed`]) and with a grant for one
 //! exact head.
 #![forbid(unsafe_code)]
 
