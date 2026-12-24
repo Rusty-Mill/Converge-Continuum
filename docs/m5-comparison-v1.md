@@ -109,7 +109,7 @@ run below was taken.
 Preconditions for stage 2, which no offline data can show:
 
 - stage 1 results on real Rusty Mill PRs at real time scale meet the same
-  criteria;
+  criteria (first run and what it leaves open: `docs/shadow-v1.md`);
 - a strict required-checks ruleset on the target branch, so the #916 merge
   path is not held at `Hold::BaseUnenforced`;
 - Nano's explicit permission for the pilot, its repository, branch, PR subset
@@ -193,7 +193,8 @@ correctness evidence is new.
 - **Stage 1, shadow: GO.** It needs correctness only, and it writes nothing.
 - **Stage 2, promoting pilot: GO IF** a person confirms every precondition
   above, the first being stage 1 results on real Rusty Mill PRs at real time
-  scale. Those results do not exist yet, so stage 2 cannot start now.
+  scale. When this verdict was written those results did not
+  exist; `docs/shadow-v1.md` now has a first run, which leaves stage 2 closed.
 - **Stage 3: NO-GO.** Not proposed.
 
 This rests on synthetic, time-compressed runs of 12 changes on one host, one

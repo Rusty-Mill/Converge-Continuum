@@ -1,0 +1,68 @@
+Converge stage 1 shadow run (continuum-shadow/v1), Mill Board #1920
+
+== live: open pull requests on the branch as it was during the run
+  20 pull requests, 20 validations or refusals
+  decisions: 4 conflict; 15 promote; 1 refuse
+  fit on the base: 4 conflict; 16 exact
+  scope: 15/16 validated every member; ignoring files no member owns, 11 would select p50 15 members
+  required check on the same head: 14 promote here, success on GitHub; 1 promote here, unfinished on GitHub; 1 refuse here, success on GitHub
+  prepare: p50 13 s, p95 17 s, max 17 s
+  validate: p50 306 s, p95 390 s, max 390 s
+    of which checks: p50 280 s, p95 359 s, max 359 s
+  pairs changing the same files: 7: #2565/#2588 (1), #2587/#2592 (3), #2589/#2590 (1), #2589/#2591 (1), #2589/#2594 (2), #2590/#2591 (1), #2591/#2594 (1)
+  slot wait: p50 1501 s, p95 4153 s, max 4451 s
+  revalidations: 0 forced by real merges during the run; landing the 15 that would promote would have made each later one stale
+
+== paired: merged pull requests on the tip they were queued against
+  12 pull requests, 12 validations or refusals
+  decisions: 10 promote; 2 refuse
+  fit on the base: 10 exact; 2 needs a rebase
+  scope: 12/12 validated every member; ignoring files no member owns, 2 would select p50 15 members
+  required check on the same head: 10 promote here, success on GitHub; 2 refuse here, success on GitHub
+  prepare: p50 17 s, p95 22 s, max 22 s
+  validate: p50 280 s, p95 419 s, max 419 s
+    of which checks: p50 257 s, p95 397 s, max 397 s
+  latency from the final queue entry, 10 that would promote:
+    Converge, estimated from measured costs, one at a time: p50 369 s, p95 683 s, max 683 s
+    the same with the checks alone (no overhead): p50 321 s, p95 597 s, max 597 s
+    GitHub merge queue, observed: p50 636 s, p95 1099 s, max 1099 s
+    M5 baseline week, from the first queue entry: p50 598 s, p95 18784 s over 208
+  M5 timing criteria on this cohort:
+    overhead (p50 at most 2x the zero-overhead estimate): 369 vs 321: met
+    tail latency (p95 at most the M5 baseline's 18784 s): 683: met
+    redundant work (at most 1.0 per change): NOT MEASURED; one at a time never revalidates, by construction
+
+== records
+  pr     head     base     rd fit      scope   owned  prep s  wait s   run s decision  github
+  #2547  b7750428 fcd53dd7  1 conflict -           -       2       0       0 conflict  success
+  #2558  2c7a3f04 fcd53dd7  1 conflict -           -       2       0       0 conflict  success
+  #2576  8cf17aba fcd53dd7  1 conflict -           -       2       0       0 conflict  success
+  #2578  842e8777 fcd53dd7  1 conflict -           -       2       0       0 conflict  success
+  #2559  0f9e49d2 fcd53dd7  1 exact    all        15      17       1     390 promote   success
+  #2565  a8a9621d fcd53dd7  1 exact    all         -      14     376     373 promote   success
+  #2575  24327469 fcd53dd7  1 exact    15         15      13     737     172 promote   success
+  #2579  75bf8f57 fcd53dd7  1 exact    all        24       8     898     327 promote   success
+  #2580  1b7a7a35 fcd53dd7  1 exact    all         -       9    1216     296 promote   success
+  #2581  e15b41e0 fcd53dd7  1 exact    all         -      11    1501     296 promote   success
+  #2582  1066cc19 fcd53dd7  1 exact    all        15      11    1786     387 promote   success
+  #2586  c377877d fcd53dd7  1 exact    all        15      14    2159     293 promote   success
+  #2587  3cc04629 fcd53dd7  1 exact    all        15      13    2440     261 promote   success
+  #2588  9ee82863 fcd53dd7  1 exact    all         -      14    2686     241 promote   unfinished
+  #2589  c017f4b3 fcd53dd7  1 exact    all        21      13    2915     291 promote   success
+  #2590  33d90a57 fcd53dd7  1 exact    all        16      15    3191     319 promote   success
+  #2591  b3158471 fcd53dd7  1 exact    all        15      14    3495     348 refuse    success
+  #2592  9274125e fcd53dd7  1 exact    all        15      12    3831     335 promote   success
+  #2593  edc1b7e6 fcd53dd7  1 exact    all         -      13    4153     311 promote   success
+  #2594  cbe05082 fcd53dd7  1 exact    all        15      12    4451     306 promote   success
+  #2569  d6445811 ce3cb30d  1 exact    all         -      18       0     218 refuse    success, merged 7841 s after queueing
+  #2546  b19ad7e5 6fb15fee  1 rebased  all         -      18     200     280 promote   success, merged 636 s after queueing
+  #2573  aee4811a 6fb15fee  1 exact    all         -      12     467     116 refuse    success, merged 696 s after queueing
+  #2574  3220e92a 81aba502  1 exact    all         -      17     567     419 promote   success, merged 386 s after queueing
+  #2551  d30c368d 852f9399  1 exact    all        15      19     966     326 promote   success, merged 876 s after queueing
+  #2570  14a63345 852f9399  1 exact    all         -      12    1280     244 promote   success, merged 684 s after queueing
+  #2571  d02d8d3a 852f9399  1 exact    all         -      14    1509     246 promote   success, merged 725 s after queueing
+  #2583  83312063 6710f89d  1 exact    all        15      22    1734     347 promote   success, merged 405 s after queueing
+  #2572  e18e4772 6710f89d  1 rebased  all         -      15    2066     374 promote   success, merged 643 s after queueing
+  #2585  53a8b2be eb3c811f  1 exact    all         -      21    2419     315 promote   success, merged 334 s after queueing
+  #2554  5d1f9d34 f76edac0  1 exact    all         -      22    2712     320 promote   success, merged 543 s after queueing
+  #2577  85c759fd f76edac0  1 exact    all         -      13    3019     270 promote   success, merged 1099 s after queueing
