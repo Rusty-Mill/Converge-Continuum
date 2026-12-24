@@ -2,6 +2,7 @@
 
 use crate::Plan;
 use continuum_authority::Target;
+use continuum_kernel::GitObjectId;
 use continuum_merge::{
     Fetch, FetchError, GitHub, Hold, Hosting, HostingError, Merges, PullNumber, assess,
 };
@@ -14,9 +15,9 @@ const PER_PAGE: usize = 100;
 const MAX_PAGES: usize = 50;
 
 /// GitHub without its write: `PUT`, the native merge, is refused unsent.
-pub struct ReadOnly<F: Fetch>(pub F);
+pub struct ReadOnly<'a, F: Fetch>(pub &'a F);
 
-impl<F: Fetch> Fetch for ReadOnly<F> {
+impl<F: Fetch> Fetch for ReadOnly<'_, F> {
     fn get(&self, path: &str) -> Result<Vec<u8>, FetchError> {
         self.0.get(path)
     }
@@ -39,6 +40,12 @@ pub enum Block {
     MergeQueue,
     /// The branch does not exist.
     NoBranch,
+    /// The head is not one commit on the branch tip, so what was validated
+    /// could not be shown to be what lands.
+    NotOnTip,
+    /// The branch already holds as many commits as the plan names pull
+    /// requests, or never held the plan's starting commit.
+    Spent,
     Held(Hold),
 }
 
@@ -57,6 +64,12 @@ impl fmt::Display for Block {
             Block::Held(Hold::Approvals { have, need }) => {
                 write!(f, "{have} of {need} independent approvals of this head")
             }
+            Block::NotOnTip => f.write_str(
+                "the head's first parent is not the branch tip: update the pull request",
+            ),
+            Block::Spent => f.write_str(
+                "the branch has taken every landing the plan allows, or did not start where it says",
+            ),
             Block::Held(hold) => write!(f, "{hold:?}"),
         }
     }
@@ -71,32 +84,46 @@ pub struct Finding {
 
 /// Check every pull request the plan names, at `now` (Unix seconds). An
 /// unreadable answer is an error, never a pass.
-pub fn preflight<F: Fetch>(plan: &Plan, fetch: F, now: u64) -> Result<Vec<Finding>, HostingError> {
+pub fn preflight<F: Fetch>(plan: &Plan, fetch: &F, now: u64) -> Result<Vec<Finding>, HostingError> {
+    let check = |&pull| {
+        let blocks = blocks(plan, fetch, pull, None, now)?;
+        Ok(Finding { pull, blocks })
+    };
+    plan.pulls.iter().map(check).collect()
+}
+
+/// Everything that holds `pull` at `now`; nothing, if it could land. `head` is
+/// the head it must have, if one was named.
+pub(crate) fn blocks<F: Fetch>(
+    plan: &Plan,
+    fetch: &F,
+    pull: PullNumber,
+    head: Option<&GitObjectId>,
+    now: u64,
+) -> Result<Vec<Block>, HostingError> {
     let fetch = ReadOnly(fetch);
-    let mut shared = Vec::new();
+    let mut out = Vec::new();
     if !(plan.starts..plan.ends).contains(&now) {
-        shared.push(Block::OutsideWindow);
+        out.push(Block::OutsideWindow);
     }
     if has_merge_queue(plan, &fetch)? {
-        shared.push(Block::MergeQueue);
+        out.push(Block::MergeQueue);
     }
+    out.extend(holds(plan, &mut github(plan, fetch)?, pull, head)?);
+    Ok(out)
+}
+
+pub(crate) fn github<F: Fetch>(plan: &Plan, fetch: F) -> Result<GitHub<F>, HostingError> {
     let slug = plan.repository.as_str();
-    let mut github = GitHub::new(plan.repository.clone(), slug, fetch)
-        .ok_or_else(|| HostingError(format!("{slug} is not owner/name")))?;
-    plan.pulls
-        .iter()
-        .map(|&pull| {
-            let mut blocks = shared.clone();
-            blocks.extend(holds(plan, &mut github, pull)?);
-            Ok(Finding { pull, blocks })
-        })
-        .collect()
+    GitHub::new(plan.repository.clone(), slug, fetch)
+        .ok_or_else(|| HostingError(format!("{slug} is not owner/name")))
 }
 
 fn holds(
     plan: &Plan,
     hosting: &mut dyn Hosting,
     pull: PullNumber,
+    head: Option<&GitObjectId>,
 ) -> Result<Vec<Block>, HostingError> {
     let Some(expected_base) = hosting.branch(plan.branch.as_str())? else {
         return Ok(vec![Block::NoBranch]);
@@ -105,15 +132,40 @@ fn holds(
         repository: plan.repository.clone(),
         branch: plan.branch.clone(),
         expected_base,
-        candidate: hosting.pull(pull)?.head,
+        candidate: match head {
+            Some(head) => head.clone(),
+            None => hosting.pull(pull)?.head,
+        },
         group: group(pull)?,
     };
     let seen = Merges::observe(hosting, &target, pull)
         .map_err(|e| HostingError(format!("{pull}: {e}")))?;
-    Ok(match assess(&plan.rules, &target, &seen) {
-        Ok(_) => Vec::new(),
-        Err(holds) => holds.into_iter().map(Block::Held).collect(),
-    })
+    let mut out = Vec::new();
+    if hosting.parents(&target.candidate)?.first() != Some(&target.expected_base) {
+        out.push(Block::NotOnTip);
+    }
+    if spent(plan, hosting, &target.expected_base)? {
+        out.push(Block::Spent);
+    }
+    if let Err(holds) = assess(&plan.rules, &target, &seen) {
+        out.extend(holds.into_iter().map(Block::Held));
+    }
+    Ok(out)
+}
+
+/// Counts the branch's own commits back to where the plan says it started.
+fn spent(plan: &Plan, hosting: &mut dyn Hosting, tip: &GitObjectId) -> Result<bool, HostingError> {
+    let mut at = tip.clone();
+    for _ in &plan.pulls {
+        if at == plan.from {
+            return Ok(false);
+        }
+        match hosting.parents(&at)?.into_iter().next() {
+            Some(parent) => at = parent,
+            None => return Ok(true),
+        }
+    }
+    Ok(true)
 }
 
 /// The gate does not read the group; a landing binds the validated one.

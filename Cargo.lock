@@ -317,8 +317,16 @@ name = "continuum-pilot"
 version = "0.1.0"
 dependencies = [
  "continuum-authority",
+ "continuum-coordinator",
+ "continuum-git",
+ "continuum-group",
+ "continuum-journal",
+ "continuum-kernel",
  "continuum-merge",
  "continuum-ports",
+ "continuum-promotion",
+ "continuum-shadow",
+ "continuum-validation",
  "serde_json",
 ]
 

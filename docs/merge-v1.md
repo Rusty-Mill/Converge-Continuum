@@ -67,7 +67,8 @@ ready only if all of these hold; otherwise every failing reason is a `Hold`:
   hold, and runs on other commits never count;
 - no reviewer's latest decisive review requests changes;
 - at least `min_approvals` reviewers other than the author approved the
-  candidate commit itself. An approval of an earlier head is stale.
+  candidate commit itself. An approval of an earlier head is stale. If the rules
+  name approvers (`Rules::approved_by`), only theirs count.
 
 The gate is a preflight. It never authorizes skipping the provider's merge: the
 merge is the only way the branch moves, and the provider decides it.

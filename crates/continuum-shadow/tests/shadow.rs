@@ -126,6 +126,7 @@ impl Fixture {
             isolation: Isolation::Trusted,
             slots: 1,
             timeout: Duration::from_secs(300),
+            branch: None,
         }
     }
 
