@@ -310,6 +310,7 @@ fn certificates() -> usize {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_pull_request_cannot_reach_out_of_its_sandbox() {
+    use std::io::Write as _;
     let runs = Command::new("bwrap")
         .args([
             "--unshare-all",
@@ -322,9 +323,15 @@ fn a_pull_request_cannot_reach_out_of_its_sandbox() {
         .output()
         .is_ok_and(|out| out.status.success());
     if !runs {
-        println!("SKIPPED: bubblewrap cannot start here");
+        // Past the harness's capture, so a log tells a skip from a pass.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: a_pull_request_cannot_reach_out_of_its_sandbox (no bubblewrap here)"
+        );
         return;
     }
+    let certificates = certificates();
+    assert!(certificates > 0, "no CA certificates here to compare with");
     let f = Fixture::new();
     let secret = f.root.join("secret");
     std::fs::write(&secret, "token").expect("secret");
@@ -336,7 +343,7 @@ fn a_pull_request_cannot_reach_out_of_its_sandbox() {
             &listener.local_addr().expect("addr").to_string(),
         )
         .replace("@PID@", &std::process::id().to_string())
-        .replace("@CERTS@", &certificates().to_string());
+        .replace("@CERTS@", &certificates.to_string());
     let fork = f.git(&["rev-parse", "main"]);
     let subject = f.pull(1, &fork, "tool/src/lib.rs", &format!("{TOOL}{probe}"));
 

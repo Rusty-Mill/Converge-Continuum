@@ -135,3 +135,7 @@ fn write(_: &Path, _: &str) -> Result<(), Error> {
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sandbox_tests.rs"]
+mod tests;
