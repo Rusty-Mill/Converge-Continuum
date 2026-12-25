@@ -34,6 +34,7 @@ use continuum_worker::{
     Workstream, records,
 };
 use continuum_worktree::{BaseCheck, Candidate, check_expected_base};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,7 +52,8 @@ const MAX_ROUNDS: u32 = 3;
 /// the declared folders. Records made under other rules are not comparable.
 pub fn rules(inert: &Inert) -> String {
     let folders: Vec<&str> = inert.folders().collect();
-    format!("{}@{} notes:{}", POLICY.0, POLICY.1, folders.join(","))
+    // As JSON, so that no two declarations read the same.
+    format!("{}@{} notes:{}", POLICY.0, POLICY.1, json!(folders))
 }
 
 /// Whether `record` ends its pull request's run. A stale one does not while

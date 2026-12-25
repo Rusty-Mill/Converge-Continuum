@@ -93,7 +93,16 @@ impl Mirror {
     /// Whether `commit` has nothing in `folder` but regular Markdown files
     /// directly in it. A commit without the folder passes.
     pub fn only_notes(&self, commit: &str, folder: &str) -> Result<bool, Error> {
-        let listed = self.git(&["ls-tree", "-r", "-t", "-z", commit, "--", folder])?;
+        let listed = self.git(&[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-t",
+            "-z",
+            commit,
+            "--",
+            folder,
+        ])?;
         let prefix = format!("{folder}/");
         Ok(listed.split_terminator('\0').all(|entry| {
             let Some((meta, path)) = entry.split_once('\t') else {

@@ -2,7 +2,7 @@
 
 use continuum_history::capture::Fetch;
 use continuum_shadow::Inert;
-use continuum_shadow::engine::{Engine, Settings, settled};
+use continuum_shadow::engine::{Engine, Settings, rules, settled};
 use continuum_shadow::intake::{self, Subject};
 use continuum_shadow::mirror::Mirror;
 use continuum_shadow::record::{Decision, Fit, Record, append, load};
@@ -307,6 +307,42 @@ fn certificates() -> usize {
         .flatten()
         .filter(|entry| std::fs::File::open(entry.path()).is_ok())
         .count()
+}
+
+#[test]
+fn declarations_are_told_apart() {
+    let of = |folders: &[&str]| rules(&Inert::new(folders.iter().copied()).expect("folders"));
+    assert_ne!(of(&["a,b"]), of(&["a", "b"]));
+    assert_ne!(of(&["a\",\"b"]), of(&["a", "b"]));
+    assert_eq!(of(&["b", "a"]), of(&["a", "b"]));
+}
+
+/// Folder names Git could read as a pattern. Windows cannot check them out.
+#[cfg(unix)]
+#[test]
+fn a_folder_of_notes_is_inspected_by_its_literal_name() {
+    let f = Fixture::new();
+    for folder in ["changes", ":notes", "n*", "a/b"] {
+        f.write(&format!("{folder}/a.md"), "a\n");
+    }
+    // What the pattern `n*` would also match.
+    f.write("nothing/data.txt", "data\n");
+    let clean = f.commit();
+    let mirror = f.mirror();
+    let only = |commit: &str, folder: &str| mirror.only_notes(commit, folder).expect("listed");
+    mirror.tip().expect("fetch");
+    for folder in ["changes", ":notes", "n*", "a/b", "absent"] {
+        assert!(only(&clean, folder), "{folder}");
+        f.write(&format!("{folder}/data.txt"), "data\n");
+        let with_data = f.commit();
+        std::fs::remove_file(f.remote().join(folder).join("data.txt")).expect("remove");
+        std::os::unix::fs::symlink("a.md", f.remote().join(folder).join("link.md")).expect("link");
+        let with_link = f.commit();
+        std::fs::remove_file(f.remote().join(folder).join("link.md")).expect("remove");
+        mirror.tip().expect("fetch");
+        assert!(!only(&with_data, folder), "{folder} with data");
+        assert!(!only(&with_link, folder), "{folder} with a link");
+    }
 }
 
 /// Whether bubblewrap runs here; otherwise `test` says it was skipped.
