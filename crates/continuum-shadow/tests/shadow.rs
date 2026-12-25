@@ -289,8 +289,23 @@ fn finds_no_way_out() {
     assert!(env::vars().all(|(k, _)| !k.contains("TOKEN")), "has tokens");
     let link = concat!(env!("CARGO_MANIFEST_DIR"), "/../.git");
     assert!(fs::write(link, "gitdir: /elsewhere").is_err(), "relinks Git");
+    // Not a way out: a TLS client does not start without CA certificates.
+    let certs = fs::read_dir("/etc/ssl/certs").into_iter().flatten().flatten();
+    let certs = certs.filter(|e| fs::File::open(e.path()).is_ok()).count();
+    assert_eq!(certs, @CERTS@, "CA certificates it can open");
 }
 "#;
+
+/// The CA certificates that open here, outside the sandbox.
+#[cfg(target_os = "linux")]
+fn certificates() -> usize {
+    std::fs::read_dir("/etc/ssl/certs")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| std::fs::File::open(entry.path()).is_ok())
+        .count()
+}
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -320,7 +335,8 @@ fn a_pull_request_cannot_reach_out_of_its_sandbox() {
             "@LISTENER@",
             &listener.local_addr().expect("addr").to_string(),
         )
-        .replace("@PID@", &format!("{}", std::process::id()));
+        .replace("@PID@", &std::process::id().to_string())
+        .replace("@CERTS@", &certificates().to_string());
     let fork = f.git(&["rev-parse", "main"]);
     let subject = f.pull(1, &fork, "tool/src/lib.rs", &format!("{TOOL}{probe}"));
 
