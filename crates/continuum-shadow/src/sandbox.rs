@@ -30,7 +30,7 @@ pub(crate) struct View<'a> {
 
 /// The system files a build needs. The rest of `/etc`, `/run`, `/var` and every
 /// home directory stay out of sight.
-const SYSTEM: [&str; 13] = [
+const SYSTEM: [&str; 14] = [
     "/usr",
     "/bin",
     "/sbin",
@@ -43,7 +43,10 @@ const SYSTEM: [&str; 13] = [
     "/etc/ld.so.cache",
     "/etc/localtime",
     "/etc/passwd",
+    // The public CA certificates. On Fedora the first holds only links into
+    // the second; the rest of `/etc/pki` can hold private keys.
     "/etc/ssl/certs",
+    "/etc/pki/ca-trust/extracted",
 ];
 
 /// Write a stand-in for `cargo` to `path` that runs the real one in a sandbox:
@@ -132,3 +135,7 @@ fn write(_: &Path, _: &str) -> Result<(), Error> {
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sandbox_tests.rs"]
+mod tests;

@@ -46,8 +46,8 @@ to write. So that code runs in a bubblewrap sandbox (`src/sandbox.rs`):
 - no network, and no view of the host's processes;
 - only the listed environment, so no tokens;
 - an ordinary user with no capabilities;
-- the system's build tools, the Rust toolchain, the downloaded dependencies and
-  the mirror, read-only. Home directories, the journal and the evidence are not
+- the system's build tools and public CA certificates, the Rust toolchain, the
+  downloaded dependencies and the mirror, read-only. Home directories, the journal and the evidence are not
   visible. Only the checkout and its target directory can be written, and the
   checkout's `.git` link cannot.
 
