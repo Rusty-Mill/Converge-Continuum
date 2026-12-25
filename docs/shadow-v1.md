@@ -71,19 +71,75 @@ worker runs, not a second worker.
    conflicts too, the decision is `conflict` and nothing runs.
 3. **Scope.** `continuum-affected` picks the members to validate. The record
    also holds how many it would pick if files no member owns were ignored. That
-   number is for comparison and changes nothing.
+   number is for comparison and changes nothing. Declared change notes are left
+   out (see [Change notes](#change-notes)).
 4. **Validate.** The production pool and scheduler, one slot, policy
-   `shadow@2`: `cargo fmt --check`, `cargo check --all-targets` on the scope,
+   `shadow@3`: `cargo fmt --check`, `cargo check --all-targets` on the scope,
    and `cargo test` on the members that own a changed file.
 5. **Decide.** The production gate reads the evidence. For a live pull request
    the branch is fetched again: if it moved, the decision is `stale` and the
    change is validated again, up to three times. Otherwise it is `promote`,
    and the run stops there.
 
-`shadow@2` is not Rusty Mill's gate. GitHub's `required-gate` runs clippy and
+`shadow@3` is not Rusty Mill's gate. GitHub's `required-gate` runs clippy and
 nextest with all features, on Linux and Windows, over the crates its own planner
 picks. Shadow mode builds default features on Linux only, compiles more crates
 and tests fewer.
+
+## Change notes
+
+Added after the run below (Mill Board #2000). Nearly every Rusty Mill pull request
+adds a `changes/*.md` note, which no member owns, so nearly every one was validated
+in full. `src/main.rs` now declares that folder for `Rusty-Mill/rusty_mill`, and the
+planner leaves its notes out ([affected-scope-v1.md](affected-scope-v1.md)).
+A landing (`continuum-pilot`) declares nothing and is as strict as before.
+
+**Nothing reads them.** Searched on Rusty Mill at `cc64c84cb` (2026-12-25), and for
+the folder's name in Rust and TOML files at `ce3cb30d` and `fcd53dd7`, the first
+base and the live base of the run:
+
+- No Rust file includes or opens a file there. The name appears only as sample
+  data in the Mill Board runner's code and tests, and as an unrelated JSON key.
+- No build script names it. The one in `rusty_bbp_host` asks Git whether the
+  whole checkout is clean. It does not read the notes.
+- `.github/scripts/changes.py` checks their format. GitHub runs its tests;
+  Converge never did.
+
+**When notes are left out.** Only if the folder holds nothing but regular Markdown
+files, directly in it, at both the base and the candidate, and no target's source.
+Otherwise the folder counts as undeclared for that change and everything is
+validated.
+
+**What the checks see.** A validation of everything sees the exact checkout. One
+that left notes out sees an empty `changes` folder, so a check that needs a note is
+refused there. Its evidence is bound to that view: the plan's digest covers the
+folders left out, and it runs through a sandbox wrapper named by that digest. The
+empty folder makes the checkout look modified to Git, so `rusty_bbp_host` marks its
+build `-dirty`; its 599 tests pass with the folder hidden and with it shown.
+
+**Hiding is not proof that nothing reads the notes.** The claim rests on the search
+above. Hiding does not stop a check that treats a missing note as fine or reads it
+from Git's history. Nor does it show a new reader that arrives in a change
+validated in full. Search again when the declaration is reviewed.
+
+**Records.** Each new record holds the policy and the declared folders it was
+decided under. `open` and `merged` refuse to add to a file with records made under
+other rules, including all those from before the rules were kept.
+
+**Recount.** The real planner, run again on the base and head of all 28 validated
+pull requests, first gave the recorded scope for each one. With the notes left
+out, 10 of 28 are narrowed instead of 1:
+
+| | Before | Now |
+|---|---|---|
+| live | 1 of 16 | 8 of 16: #2559, #2575, #2582, #2587, #2589, #2590, #2591, #2592 |
+| merged | 0 of 12 | 2 of 12: #2551, #2583 |
+
+Each selects 15 to 21 of 331 members. The other 18 still validate everything
+because they also change something else: a lock file, a script or workflow, the
+member list, an agent definition or a document. Documents are not declared, because
+`rusty_bbp_host` compiles `docs/bbp-concurrency-design.md` into its tests. No check
+was run again, so the time saved is not measured.
 
 ## The run of 2026-12-24
 
@@ -160,7 +216,7 @@ of the 12 on GitHub (#2569, 7841 s). With 10 values, p95 is the largest one.
   `changes/*.md` note, a script or a lock file edit. Ignoring files no member
   owns, 13 of the 28 would select a p50 of 15 members. That is not safe
   to assume: scripts and workflows are such files too. It needs a declared list of
-  inert paths.
+  inert paths, which [Change notes](#change-notes) now starts.
 - **Full validation is affordable here, but not in parallel with a moving
   branch.** A validation took p50 306 s live. Landing any of the 15 would have
   made every later one stale. `main` did not move during the live run, so the
@@ -184,7 +240,7 @@ of the 12 on GitHub (#2569, 7841 s). With 10 values, p95 is the largest one.
 Stage 1's timing data now exists. It does not start stage 2, which still needs
 every precondition in [m5-comparison-v1.md](m5-comparison-v1.md) confirmed by a
 person. This run leaves three of them open: redundant work is unmeasured on real
-pull requests, `shadow@2` is not equal to `required-gate`, and Rusty Mill's
+pull requests, `shadow@3` is not equal to `required-gate`, and Rusty Mill's
 ruleset does not require branches to be up to date, so the #916 path would hold
 at `BaseUnenforced`.
 

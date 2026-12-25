@@ -105,6 +105,9 @@ pub struct Record {
     pub queued_at: Option<i64>,
     pub merged_at: Option<i64>,
     pub gate: Option<String>,
+    /// The rules it was decided under ([`crate::engine::rules`]). `None` in
+    /// records from before they were kept.
+    pub rules: Option<String>,
 }
 
 impl Record {
@@ -134,6 +137,7 @@ impl Record {
             "prepare_ms": self.prepare_ms, "queue_ms": self.queue_ms, "run_ms": self.run_ms,
             "decision": self.decision.name(), "detail": self.decision.detail(),
             "queued_at": self.queued_at, "merged_at": self.merged_at, "gate": self.gate,
+            "rules": self.rules,
         })
     }
 
@@ -201,6 +205,7 @@ impl Record {
             queued_at: o.0.get("queued_at").and_then(Value::as_i64),
             merged_at: o.0.get("merged_at").and_then(Value::as_i64),
             gate: o.text("gate").ok(),
+            rules: o.text("rules").ok(),
         })
     }
 

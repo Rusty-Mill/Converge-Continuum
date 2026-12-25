@@ -11,6 +11,8 @@
 //! [`sandbox`], without the operator's credentials or network.
 #![forbid(unsafe_code)]
 
+pub use continuum_affected::Inert;
+
 pub mod engine;
 pub mod intake;
 pub mod mirror;

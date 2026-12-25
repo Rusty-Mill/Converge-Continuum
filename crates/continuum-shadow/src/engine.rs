@@ -7,7 +7,7 @@ use crate::record::{Check as Checked, Decision, Fit, Record, Selection};
 use crate::sandbox::{self, Isolation, View};
 use crate::warm::{TARGET, Warm};
 use crate::{Error, Step, utf8};
-use continuum_affected::{Fallback, Plan, Selection as Members};
+use continuum_affected::{Fallback, Inert, Plan, Selection as Members};
 use continuum_api::{ChangeApi, LocalCommandLog};
 use continuum_application::{Applications, Attempt, Report, Strategy};
 use continuum_coordinator::{Coordinator, JobId, Name, Phase, SystemClock};
@@ -34,6 +34,7 @@ use continuum_worker::{
     Workstream, records,
 };
 use continuum_worktree::{BaseCheck, Candidate, check_expected_base};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,11 +42,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The checks a change must pass, by policy name and version.
-const POLICY: (&str, &str) = ("shadow", "2");
+const POLICY: (&str, &str) = ("shadow", "3");
 const MAX_LOG: u64 = 8 << 20;
 const POLL: Duration = Duration::from_millis(100);
 /// Times one live pull request is validated before a moving branch wins.
 const MAX_ROUNDS: u32 = 3;
+
+/// What decides a record besides the pull request and its base: the policy and
+/// the declared folders. Records made under other rules are not comparable.
+pub fn rules(inert: &Inert) -> String {
+    let folders: Vec<&str> = inert.folders().collect();
+    // As JSON, so that no two declarations read the same.
+    format!("{}@{} notes:{}", POLICY.0, POLICY.1, json!(folders))
+}
 
 /// Whether `record` ends its pull request's run. A stale one does not while
 /// another round is due, so a run stopped in between must take it up again.
@@ -69,6 +78,10 @@ pub struct Settings {
     pub seed: Option<PathBuf>,
     /// How the pull requests' code is run.
     pub isolation: Isolation,
+    /// Folders of notes to leave out when choosing members. A validation that
+    /// relies on one hides it in the sandbox, so [`Isolation::Trusted`] leaves
+    /// nothing out.
+    pub inert: Inert,
     pub slots: u32,
     /// Bound on each check.
     pub timeout: Duration,
@@ -159,7 +172,7 @@ impl<'a> Engine<'a> {
             evidence: EvidenceStore::load(&journal).step("load evidence")?,
             pool: pool(mirror, &settings, &journal)?,
             toolchain: toolchain(&settings)?,
-            cargo: cargo(mirror, &settings)?,
+            cargo: cargo(mirror, &settings, "sandboxed-cargo", &[])?,
             journal,
             snapshots: BTreeMap::new(),
             promoted: BTreeMap::new(),
@@ -253,6 +266,7 @@ impl<'a> Engine<'a> {
             Some(base) => base.clone(),
             None => self.mirror.tip()?,
         };
+        let rules = rules(&self.settings.inert);
         let record = |fit, decision| {
             let decided_ms = started_ms + millis(started.elapsed());
             Box::new(Record {
@@ -274,6 +288,7 @@ impl<'a> Engine<'a> {
                 queued_at: subject.queued_at,
                 merged_at: subject.merged_at,
                 gate: subject.gate.clone(),
+                rules: Some(rules.clone()),
             })
         };
         let (fit, proposal) = match self.fit(&subject, &base) {
@@ -445,7 +460,7 @@ impl<'a> Engine<'a> {
             environment: environment(&self.settings, &tree)?,
             policy: CheckPolicy::new(POLICY.0, POLICY.1).step("policy")?,
             scope: scope.plan.scope(),
-            checks: checks(&self.cargo, self.settings.timeout, &scope)?,
+            checks: checks(&self.cargo_for(&scope.plan)?, self.settings.timeout, &scope)?,
             max_log_bytes: MAX_LOG,
         };
         let inputs = Inputs::bind(&application, &candidate, lock, requirements)
@@ -479,6 +494,36 @@ impl<'a> Engine<'a> {
         Ok((job, bound))
     }
 
+    /// The `cargo` for a plan's checks. A full plan and one that left nothing
+    /// out get the exact checkout. Any other gets a wrapper of its own that
+    /// hides the folders it relies on; its name and the scope hold the plan's
+    /// digest, so its evidence stands for nothing else.
+    fn cargo_for(&self, plan: &Plan) -> Result<PathBuf, Error> {
+        if plan.ignored().is_empty() {
+            return Ok(self.cargo.clone());
+        }
+        let digest: String = plan.digest().iter().map(|b| format!("{b:02x}")).collect();
+        let name = format!("sandboxed-cargo-{digest}");
+        cargo(self.mirror, &self.settings, &name, plan.ignored())
+    }
+
+    /// The declared folders that hold only notes at every one of `commits`.
+    /// Any other counts as undeclared, so a change to it validates everything.
+    fn notes(&self, commits: [&str; 2]) -> Result<Inert, Error> {
+        if self.settings.isolation == Isolation::Trusted {
+            return Ok(Inert::default());
+        }
+        let mut held = BTreeSet::new();
+        for folder in self.settings.inert.folders() {
+            if self.mirror.only_notes(commits[0], folder)?
+                && self.mirror.only_notes(commits[1], folder)?
+            {
+                held.insert(folder);
+            }
+        }
+        Ok(self.settings.inert.filtered(|f| held.contains(f)))
+    }
+
     /// The members to validate, from Cargo metadata at the base and candidate.
     fn scope(
         &mut self,
@@ -493,7 +538,7 @@ impl<'a> Engine<'a> {
         self.snapshots.insert(base.to_owned(), before.clone());
         let after = self.observe(candidate)?;
         let evidence = continuum_deps::attribute(before.clone(), after.clone(), modifications);
-        let plan = continuum_affected::plan(&evidence);
+        let plan = continuum_affected::plan_ignoring(&evidence, &self.notes([base, candidate])?);
 
         let unowned: BTreeSet<_> = evidence
             .paths
@@ -629,6 +674,7 @@ impl<'a> Engine<'a> {
             queued_at: p.subject.queued_at,
             merged_at: p.subject.merged_at,
             gate: p.subject.gate.clone(),
+            rules: Some(rules(&self.settings.inert)),
         })
     }
 
@@ -665,7 +711,7 @@ struct Scope {
     owners: BTreeSet<String>,
 }
 
-/// Policy `shadow@2`: formatting of the workspace, a type check of every
+/// Policy `shadow@3`: formatting of the workspace, a type check of every
 /// target of the selected members, and the tests of the members the change
 /// touches. One Cargo call per check, so a full scope stays affordable.
 fn checks(cargo: &Path, timeout: Duration, scope: &Scope) -> Result<Vec<Check>, Error> {
@@ -763,17 +809,24 @@ fn common(settings: &Settings) -> Result<Vec<(String, String)>, Error> {
     Ok(out)
 }
 
-/// The `cargo` that runs over a pull request's code.
-fn cargo(mirror: &Mirror, settings: &Settings) -> Result<PathBuf, Error> {
+/// The `cargo` that runs over a pull request's code, with `hidden` folders of
+/// the checkout shown empty.
+fn cargo(
+    mirror: &Mirror,
+    settings: &Settings,
+    name: &str,
+    hidden: &[String],
+) -> Result<PathBuf, Error> {
     if settings.isolation == Isolation::Trusted {
         return Ok(settings.toolchain.join("cargo"));
     }
-    let path = settings.work.join("sandboxed-cargo");
+    let path = settings.work.join(name);
     let view = View {
         toolchain: &settings.toolchain,
         mirror: &std::fs::canonicalize(mirror.dir()).step("find the mirror")?,
         home: &settings.home,
         environment: &common(settings)?,
+        hidden,
     };
     sandbox::install(&path, &view)?;
     Ok(path)

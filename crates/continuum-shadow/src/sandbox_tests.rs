@@ -55,6 +55,7 @@ impl Fedora {
             mirror: &self.root.join("mirror"),
             home: &self.root.join("home"),
             environment: &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            hidden: &[],
         })
         .expect("script")
     }

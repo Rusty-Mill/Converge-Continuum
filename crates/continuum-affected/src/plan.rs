@@ -1,7 +1,8 @@
 //! Select the workspace members a change can affect, or fall back to all.
 
+use crate::Inert;
 use continuum_deps::{
-    DepKind, Evidence, Metadata, PathClass, Side, Snapshot, Source, Status, Workspace,
+    DepKind, Evidence, Metadata, PathClass, PathEvidence, Side, Snapshot, Source, Status, Workspace,
 };
 use continuum_kernel::{GitObjectId, GitPath};
 use continuum_validation::Scope;
@@ -9,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Plan encoding schema; bound into every plan digest.
-pub const PLAN_SCHEMA: u16 = 1;
+pub const PLAN_SCHEMA: u16 = 2;
 
 const DOMAIN: &[u8] = b"converge.continuum/affected-plan\0";
 
@@ -25,8 +26,8 @@ pub enum Fallback {
     Unknown(Side, GitPath),
     /// The root manifest, lock file, toolchain file or Cargo configuration.
     WorkspaceInput(Side, GitPath),
-    /// The change modifies no path; a clean application alone is never
-    /// sufficient validation.
+    /// The change modifies no path, or only declared notes; a clean
+    /// application alone is never sufficient validation.
     NoChange,
     /// The caller asked for the periodic full comparison.
     Periodic,
@@ -67,6 +68,8 @@ pub struct Plan {
     /// Result-side members, sorted by name; empty when result metadata is absent.
     members: Vec<String>,
     selection: Selection,
+    /// Declared folders whose changed notes were left out, sorted.
+    ignored: Vec<String>,
 }
 
 impl Plan {
@@ -84,6 +87,12 @@ impl Plan {
         &self.selection
     }
 
+    /// The declared folders this plan relies on: it left out a changed note in
+    /// each. Empty for a full plan, which leaves nothing out.
+    pub fn ignored(&self) -> &[String] {
+        &self.ignored
+    }
+
     /// The members to validate, sorted: all of them for a full plan.
     pub fn selected(&self) -> Vec<&str> {
         match &self.selection {
@@ -96,6 +105,7 @@ impl Plan {
     pub fn widen(self, why: Fallback) -> Self {
         Self {
             selection: Selection::Full(why),
+            ignored: Vec::new(),
             ..self
         }
     }
@@ -112,7 +122,8 @@ impl Plan {
         }
     }
 
-    /// SHA-256 over the revisions, the members and the selected names.
+    /// SHA-256 over the revisions, the members, the selected names and the
+    /// folders left out.
     /// Reasons are explanation, not identity, and are not bound.
     pub fn digest(&self) -> [u8; 32] {
         let mut out = Vec::with_capacity(256);
@@ -128,6 +139,7 @@ impl Plan {
                 names(&mut out, chosen.keys().map(String::as_str));
             }
         }
+        names(&mut out, self.ignored.iter().map(String::as_str));
         Sha256::digest(&out).into()
     }
 }
@@ -141,12 +153,22 @@ impl Plan {
 /// `continuum-deps` propagates them), every member with a build script, and
 /// the reverse dependencies of those.
 pub fn plan(evidence: &Evidence) -> Plan {
+    plan_ignoring(evidence, &Inert::default())
+}
+
+/// [`plan`], leaving out the files `inert` declares. Only a file no member
+/// owns can be left out: an owned path, a target's source, a workspace input
+/// or a path without metadata counts whatever is declared, and so does a
+/// folder that holds a target's source. A change with nothing else in it still
+/// validates every member.
+pub fn plan_ignoring(evidence: &Evidence, inert: &Inert) -> Plan {
     let base = evidence.base.revision.clone();
     let result = evidence.result.revision.clone();
     let members = workspace(&evidence.result)
         .map(|w| w.members.iter().map(|p| p.name.clone()).collect())
         .unwrap_or_default();
-    let selection = match fallback(evidence) {
+    let inert = &unused(evidence, inert);
+    let selection = match fallback(evidence, inert) {
         Some(why) => Selection::Full(why),
         None => select(evidence),
     };
@@ -154,8 +176,40 @@ pub fn plan(evidence: &Evidence) -> Plan {
         base,
         result,
         members,
+        ignored: match selection {
+            Selection::Full(_) => Vec::new(),
+            Selection::Affected(_) => ignored(evidence, inert),
+        },
         selection,
     }
+}
+
+/// `inert` without the folders some target's source is in, at either revision.
+fn unused(evidence: &Evidence, inert: &Inert) -> Inert {
+    let sources: BTreeSet<&str> = [&evidence.base, &evidence.result]
+        .into_iter()
+        .filter_map(workspace)
+        .flat_map(|w| &w.members)
+        .flat_map(|p| &p.targets)
+        .filter_map(|t| Some(t.src.rsplit_once('/')?.0))
+        .collect();
+    inert.filtered(|folder| !sources.contains(folder))
+}
+
+/// The declared folder `path` is left out for, if it is.
+fn left_out<'a>(path: &PathEvidence, inert: &'a Inert) -> Option<&'a str> {
+    (path.class == PathClass::Unowned)
+        .then(|| inert.covering(&path.path))
+        .flatten()
+}
+
+fn ignored(evidence: &Evidence, inert: &Inert) -> Vec<String> {
+    let folders: BTreeSet<&str> = evidence
+        .paths
+        .iter()
+        .filter_map(|p| left_out(p, inert))
+        .collect();
+    folders.into_iter().map(str::to_owned).collect()
 }
 
 fn workspace(snapshot: &Snapshot) -> Option<&Workspace> {
@@ -165,7 +219,7 @@ fn workspace(snapshot: &Snapshot) -> Option<&Workspace> {
     }
 }
 
-fn fallback(evidence: &Evidence) -> Option<Fallback> {
+fn fallback(evidence: &Evidence, inert: &Inert) -> Option<Fallback> {
     let (Some(base), Some(result)) = (workspace(&evidence.base), workspace(&evidence.result))
     else {
         let side = match workspace(&evidence.base) {
@@ -183,16 +237,21 @@ fn fallback(evidence: &Evidence) -> Option<Fallback> {
     if layout(base) != layout(result) {
         return Some(Fallback::MembersChanged);
     }
-    for path in &evidence.paths {
+    let mut counted = evidence
+        .paths
+        .iter()
+        .filter(|p| left_out(p, inert).is_none())
+        .peekable();
+    if counted.peek().is_none() {
+        return Some(Fallback::NoChange);
+    }
+    for path in counted {
         if path.status == Status::Unknown {
             return Some(Fallback::Unknown(path.side, path.path.clone()));
         }
         if path.class == PathClass::WorkspaceInput {
             return Some(Fallback::WorkspaceInput(path.side, path.path.clone()));
         }
-    }
-    if evidence.paths.is_empty() {
-        return Some(Fallback::NoChange);
     }
     None
 }

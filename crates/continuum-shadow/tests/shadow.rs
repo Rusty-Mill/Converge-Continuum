@@ -1,7 +1,8 @@
 //! Shadow runs over a real local repository standing in for GitHub's.
 
 use continuum_history::capture::Fetch;
-use continuum_shadow::engine::{Engine, Settings, settled};
+use continuum_shadow::Inert;
+use continuum_shadow::engine::{Engine, Settings, rules, settled};
 use continuum_shadow::intake::{self, Subject};
 use continuum_shadow::mirror::Mirror;
 use continuum_shadow::record::{Decision, Fit, Record, append, load};
@@ -124,6 +125,7 @@ impl Fixture {
             toolchain: cargo.parent().expect("bin").to_path_buf(),
             seed: None,
             isolation: Isolation::Trusted,
+            inert: Inert::default(),
             slots: 1,
             timeout: Duration::from_secs(300),
             branch: None,
@@ -307,9 +309,45 @@ fn certificates() -> usize {
         .count()
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn a_pull_request_cannot_reach_out_of_its_sandbox() {
+fn declarations_are_told_apart() {
+    let of = |folders: &[&str]| rules(&Inert::new(folders.iter().copied()).expect("folders"));
+    assert_ne!(of(&["a,b"]), of(&["a", "b"]));
+    assert_ne!(of(&["a\",\"b"]), of(&["a", "b"]));
+    assert_eq!(of(&["b", "a"]), of(&["a", "b"]));
+}
+
+/// Folder names Git could read as a pattern. Windows cannot check them out.
+#[cfg(unix)]
+#[test]
+fn a_folder_of_notes_is_inspected_by_its_literal_name() {
+    let f = Fixture::new();
+    for folder in ["changes", ":notes", "n*", "a/b"] {
+        f.write(&format!("{folder}/a.md"), "a\n");
+    }
+    // What the pattern `n*` would also match.
+    f.write("nothing/data.txt", "data\n");
+    let clean = f.commit();
+    let mirror = f.mirror();
+    let only = |commit: &str, folder: &str| mirror.only_notes(commit, folder).expect("listed");
+    mirror.tip().expect("fetch");
+    for folder in ["changes", ":notes", "n*", "a/b", "absent"] {
+        assert!(only(&clean, folder), "{folder}");
+        f.write(&format!("{folder}/data.txt"), "data\n");
+        let with_data = f.commit();
+        std::fs::remove_file(f.remote().join(folder).join("data.txt")).expect("remove");
+        std::os::unix::fs::symlink("a.md", f.remote().join(folder).join("link.md")).expect("link");
+        let with_link = f.commit();
+        std::fs::remove_file(f.remote().join(folder).join("link.md")).expect("remove");
+        mirror.tip().expect("fetch");
+        assert!(!only(&with_data, folder), "{folder} with data");
+        assert!(!only(&with_link, folder), "{folder} with a link");
+    }
+}
+
+/// Whether bubblewrap runs here; otherwise `test` says it was skipped.
+#[cfg(target_os = "linux")]
+fn sandboxed(test: &str) -> bool {
     use std::io::Write as _;
     let runs = Command::new("bwrap")
         .args([
@@ -324,10 +362,75 @@ fn a_pull_request_cannot_reach_out_of_its_sandbox() {
         .is_ok_and(|out| out.status.success());
     if !runs {
         // Past the harness's capture, so a log tells a skip from a pass.
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED: a_pull_request_cannot_reach_out_of_its_sandbox (no bubblewrap here)"
-        );
+        let _ = writeln!(std::io::stderr(), "SKIPPED: {test} (no bubblewrap here)");
+    }
+    runs
+}
+
+/// A declared note does not widen the scope, and a check that needs one is
+/// refused then. Everything validated in full is shown the exact checkout, and
+/// a folder that holds anything but notes is not left out.
+#[cfg(target_os = "linux")]
+#[test]
+fn declared_notes_are_left_out_and_hidden_from_the_checks() {
+    if !sandboxed("declared_notes_are_left_out_and_hidden_from_the_checks") {
+        return;
+    }
+    let f = Fixture::new();
+    f.write("changes/old.md", "old\n");
+    let base = f.commit();
+    let reader = format!(
+        "{TOOL}\n#[test]\nfn reads_a_note() {{\n    assert!(!include_str!(\"../../changes/old.md\").is_empty());\n}}\n"
+    );
+    let with_note = |pr, path: &str, text: &str| {
+        let mut subject = f.pull(pr, &base, path, text);
+        f.git(&["checkout", "--quiet", "--detach", &subject.head]);
+        f.write("changes/new.md", "new\n");
+        subject.head = f.commit();
+        f.git(&["update-ref", &format!("refs/pull/{pr}/head"), &subject.head]);
+        f.git(&["checkout", "--quiet", "main"]);
+        subject
+    };
+    let subjects = vec![
+        with_note(1, "tool/src/lib.rs", &TOOL.replace('7', "8")),
+        with_note(2, "tool/src/lib.rs", &reader),
+        // More than notes in the folder, then notes alone: both in full, and
+        // the reader's check passes because it is shown the note.
+        with_note(3, "changes/data.txt", "data\n"),
+        with_note(4, "changes/deep/more.md", "more\n"),
+        with_note(5, "changes/other.md", "other\n"),
+        {
+            let mut subject = f.pull(6, &base, "tool/src/lib.rs", &reader);
+            f.git(&["checkout", "--quiet", "--detach", &subject.head]);
+            f.write("changes/data.txt", "data\n");
+            subject.head = f.commit();
+            f.git(&["update-ref", "refs/pull/6/head", &subject.head]);
+            f.git(&["checkout", "--quiet", "main"]);
+            subject
+        },
+    ];
+    let settings = Settings {
+        isolation: Isolation::Sandbox,
+        inert: Inert::new(["changes"]).expect("folder"),
+        ..f.settings()
+    };
+    let records = f.run_with(settings, subjects, |_| ());
+    let of = |pr| records.iter().find(|r| r.pr == pr).expect("decided");
+    assert_eq!(of(1).decision, Decision::Promote);
+    assert_eq!((of(1).selection.selected, of(1).selection.members), (1, 2));
+    assert!(matches!(of(2).decision, Decision::Refuse(_)), "{:?}", of(2));
+    let log = std::fs::read_to_string(f.root.join("work/failed/pr-2-1-check.log")).expect("log");
+    assert!(log.contains("changes/old.md"), "{log}");
+    for pr in 3..=6 {
+        assert_eq!(of(pr).decision, Decision::Promote, "{:?}", of(pr));
+        assert!(of(pr).selection.full.is_some(), "{:?}", of(pr));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pull_request_cannot_reach_out_of_its_sandbox() {
+    if !sandboxed("a_pull_request_cannot_reach_out_of_its_sandbox") {
         return;
     }
     let certificates = certificates();
@@ -531,6 +634,7 @@ fn records_survive_a_round_trip_and_bad_lines_are_refused() {
         queued_at: None,
         merged_at: Some(9),
         gate: Some("success".into()),
+        rules: Some("policy@1 notes:changes".into()),
     };
     assert!(!settled(&base), "a stale round with another due is resumed");
     let last = Record {

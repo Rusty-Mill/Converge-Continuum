@@ -1,8 +1,10 @@
 //! Shadow real pull requests, or report on what was recorded.
 
 use continuum_history::gh::GhCli;
-use continuum_shadow::engine::{Engine, Settings, settled};
+use continuum_shadow::Inert;
+use continuum_shadow::engine::{Engine, Settings, rules, settled};
 use continuum_shadow::mirror::Mirror;
+use continuum_shadow::record::Record;
 use continuum_shadow::sandbox::Isolation;
 use continuum_shadow::{intake, record, report};
 use std::error::Error;
@@ -21,6 +23,9 @@ already recorded at the same head is skipped, so a stopped run can be resumed.";
 /// Validations at once. One, so each has the whole machine and its time is
 /// not another's contention.
 const SLOTS: u32 = 1;
+/// Folders of notes that nothing in a repository builds or tests from, by
+/// repository. Add one only after the search in `docs/shadow-v1.md`.
+const NOTES: [(&str, &[&str]); 1] = [("Rusty-Mill/rusty_mill", &["changes"])];
 const CHECK_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
 fn main() -> ExitCode {
@@ -48,11 +53,13 @@ fn main() -> ExitCode {
 fn shadow(merged: Option<usize>, args: &[&str]) -> Result<(), Box<dyn Error>> {
     let (repo, branch, work) = (args[0], args[1], std::path::absolute(args[2])?);
     let records = Path::new(args[4]);
+    let inert = notes(repo)?;
+    let done = record::load(records)?;
+    comparable(&done, &rules(&inert))?;
     let mut subjects = match merged {
         Some(count) => intake::merged(&GhCli, repo, branch, count)?,
         None => intake::open(&GhCli, repo, branch)?,
     };
-    let done = record::load(records)?;
     subjects.retain(|s| {
         !done
             .iter()
@@ -72,6 +79,7 @@ fn shadow(merged: Option<usize>, args: &[&str]) -> Result<(), Box<dyn Error>> {
         toolchain: std::path::absolute(args[3])?,
         seed: args.get(5).map(std::path::absolute).transpose()?,
         isolation: Isolation::Sandbox,
+        inert,
         slots: SLOTS,
         timeout: CHECK_TIMEOUT,
         branch: None,
@@ -86,6 +94,27 @@ fn shadow(merged: Option<usize>, args: &[&str]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Refuse to add to records made under other rules: a pull request in them
+/// would be skipped as if it had been decided under these.
+fn comparable(done: &[Record], rules: &str) -> Result<(), String> {
+    match done.iter().find(|r| r.rules.as_deref() != Some(rules)) {
+        None => Ok(()),
+        Some(r) => Err(format!(
+            "#{} was recorded under other rules ({}, now {rules}): start a new records file",
+            r.pr,
+            r.rules.as_deref().unwrap_or("not recorded"),
+        )),
+    }
+}
+
+/// What is declared for `repo`; nothing for a repository not listed.
+fn notes(repo: &str) -> Result<Inert, Box<dyn Error>> {
+    let listed = NOTES.iter().filter(|(name, _)| *name == repo);
+    Ok(Inert::new(
+        listed.flat_map(|(_, folders)| folders.iter().copied()),
+    )?)
+}
+
 fn summarize(root: &str, files: &[&str]) -> Result<(), Box<dyn Error>> {
     let mut records = Vec::new();
     for file in files {
@@ -98,4 +127,25 @@ fn summarize(root: &str, files: &[&str]) -> Result<(), Box<dyn Error>> {
     let m5 = continuum_report::Report::build(Path::new(root))?;
     print!("{}", report::render(&records, &m5));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_made_under_other_rules_are_not_resumed() {
+        let old = include_str!("../fixtures/2026-12-24/live.jsonl");
+        let line = old.lines().next().expect("a record");
+        let mut record =
+            Record::from_json(&serde_json::from_str(line).expect("JSON")).expect("old");
+        assert_eq!(record.rules, None);
+        let now = rules(&notes("Rusty-Mill/rusty_mill").expect("folders"));
+        assert!(comparable(&[], &now).is_ok());
+        assert!(comparable(&[record.clone()], &now).is_err());
+        record.rules = Some(rules(&notes("o/other").expect("none")));
+        assert!(comparable(&[record.clone()], &now).is_err());
+        record.rules = Some(now.clone());
+        assert!(comparable(&[record], &now).is_ok());
+    }
 }

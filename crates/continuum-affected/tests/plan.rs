@@ -1,5 +1,7 @@
 //! Planning over hand-built workspaces, attributed by `continuum-deps`.
-use continuum_affected::{ChecksError, Fallback, Plan, Selection, Template, Why, checks, plan};
+use continuum_affected::{
+    ChecksError, Fallback, Inert, Plan, Selection, Template, Why, checks, plan, plan_ignoring,
+};
 use continuum_deps::{
     Analyzer, Declared, DepKind, Metadata, Package, Side, Snapshot, Source, Status, Target,
     Workspace, attribute,
@@ -211,6 +213,99 @@ fn unknown_paths_fall_back_to_full() {
         fallback(&plan),
         Fallback::Unknown(Side::Base, path("docs/guide.md"))
     );
+}
+
+fn ignoring(folders: &[&str], paths: &[&str]) -> Plan {
+    let w = workspace();
+    let mods: Vec<_> = paths.iter().map(|p| edit(p)).collect();
+    let evidence = attribute(observed(0xaa, &w), observed(0xbb, &w), &mods);
+    plan_ignoring(
+        &evidence,
+        &Inert::new(folders.iter().copied()).expect("folders"),
+    )
+}
+
+#[test]
+fn declared_notes_do_not_widen_a_change() {
+    let with = ignoring(&["changes"], &["api/src/lib.rs", "changes/a.md"]);
+    let without = planned(&["api/src/lib.rs"]);
+    assert_eq!(affected(&with), affected(&without));
+    assert_eq!(with.ignored(), ["changes"]);
+    assert!(without.ignored().is_empty());
+    assert_ne!(with.scope(), without.scope(), "evidence is not shared");
+    let unused = ignoring(&["changes"], &["api/src/lib.rs"]);
+    assert_eq!(unused, without, "a declaration nothing relied on");
+    assert!(with.widen(Fallback::Periodic).ignored().is_empty());
+    let undeclared = planned(&["api/src/lib.rs", "changes/a.md"]);
+    assert!(matches!(fallback(&undeclared), Fallback::Unknown(..)));
+}
+
+#[test]
+fn only_markdown_directly_in_a_declared_folder_is_left_out() {
+    for other in [
+        "changes/a.rs",
+        "changes/deep/a.md",
+        "changes.md",
+        "changes2/a.md",
+        "docs/changes/a.md",
+        "Changes/a.md",
+        "changes",
+        "README.md",
+    ] {
+        let plan = ignoring(&["changes"], &["api/src/lib.rs", "changes/a.md", other]);
+        let Fallback::Unknown(_, path) = fallback(&plan) else {
+            panic!("{other}: {:?}", plan.selection());
+        };
+        assert_eq!(path.as_bytes(), other.as_bytes());
+    }
+}
+
+#[test]
+fn a_declaration_never_hides_what_a_member_or_the_workspace_uses() {
+    let owned = ignoring(&["api"], &["api/notes.md"]);
+    assert_eq!(owned, planned(&["api/notes.md"]));
+    assert!(names(&owned).contains(&"cli"));
+    let input = ignoring(&["changes"], &["Cargo.lock", "changes/a.md"]);
+    assert!(matches!(fallback(&input), Fallback::WorkspaceInput(..)));
+
+    let evidence = attribute(
+        absent(0xaa),
+        observed(0xbb, &workspace()),
+        &[edit("changes/a.md")],
+    );
+    let inert = Inert::new(["changes"]).expect("folder");
+    let plan = plan_ignoring(&evidence, &inert);
+    assert_eq!(fallback(&plan), Fallback::NoMetadata(Side::Base));
+
+    // A target whose source is in the folder is that member's.
+    let mut w = workspace();
+    let api = w.members.iter_mut().find(|p| p.name == "api").expect("api");
+    api.targets.push(target("odd", "test", "changes/odd.md"));
+    let mods = [edit("changes/odd.md")];
+    let evidence = attribute(observed(0xaa, &w), observed(0xbb, &w), &mods);
+    assert!(names(&plan_ignoring(&evidence, &inert)).contains(&"api"));
+    // Its folder is then no folder of notes.
+    let mods = [edit("tool/src/lib.rs"), edit("changes/a.md")];
+    let evidence = attribute(observed(0xaa, &w), observed(0xbb, &w), &mods);
+    let plan = plan_ignoring(&evidence, &inert);
+    assert!(matches!(fallback(&plan), Fallback::Unknown(..)));
+}
+
+#[test]
+fn notes_alone_are_validated_in_full() {
+    let plan = ignoring(&["changes"], &["changes/a.md", "changes/b.md"]);
+    assert_eq!(fallback(&plan), Fallback::NoChange);
+    assert!(plan.ignored().is_empty());
+}
+
+#[test]
+fn only_plain_folders_can_be_declared() {
+    for bad in [
+        "", ".", "/", "/changes", "changes/", "a//b", "../a", "a/./b", "a\\b",
+    ] {
+        assert!(Inert::new([bad]).is_err(), "{bad:?}");
+    }
+    assert!(Inert::new(["a/b", "changes"]).is_ok());
 }
 
 #[test]

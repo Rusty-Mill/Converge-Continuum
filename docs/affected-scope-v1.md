@@ -47,7 +47,7 @@ order:
 | `MembersChanged` | the members differ by name or directory |
 | `Unknown(side, path)` | a path no member owns (`continuum-deps` `Unknown`), such as a root `README.md` |
 | `WorkspaceInput(side, path)` | root `Cargo.toml`, `Cargo.lock`, `rust-toolchain[.toml]`, `.cargo/config[.toml]` |
-| `NoChange` | the change has no path, or nothing was selected |
+| `NoChange` | the change has no path, only declared notes, or nothing was selected |
 | `Periodic` | the caller widened the plan for the periodic full comparison |
 
 Otherwise it selects (`Selection::Affected`, never empty), keeping every reason
@@ -61,12 +61,30 @@ found per member:
 | `UnanalyzedPath(path)` | every member declaring a path dependency that is not a member (excluded, vendored, or outside the repository: `None`), for every change: its targets and build script are not analyzed |
 | `UnanalyzedPathDependent(member)` | reverse dependencies of those |
 
+### Declared notes
+
+`plan_ignoring(evidence, &Inert)` (Mill Board #2000) is `plan` with some files
+left out. `Inert` lists folders of notes that no build and no test reads, such
+as one change note per pull request. `plan` declares none.
+
+- Only a Markdown file directly in a declared folder is left out, and only if no
+  member owns it. A member's file, a target's source, a workspace input and a
+  revision without metadata count whatever is declared.
+- The operator declares folders, never the change being validated.
+- Notes alone still validate every member (`NoChange`).
+- A folder that holds a target's source, at either revision, is not left out.
+- `Plan::ignored()` names the folders a plan relied on, and the digest binds them.
+  It is empty for a full plan, which leaves nothing out.
+- The declaration is a claim about the repository, and the planner cannot check
+  it. The caller must see that a folder holds only notes, and can hide the ignored
+  folders from the checks, as [shadow-v1.md](shadow-v1.md) does.
+
 Manifest, feature and target edits reach the planner as a member's
 `Cargo.toml` or a target source and select that member and its dependents.
 
 `Plan::digest()` is SHA-256 over domain `converge.continuum/affected-plan\0`,
-schema 1, both revisions, the members and the selected names (reasons are
-explanation, not identity). `Plan::scope()` is `Scope::Full` for a full plan,
+schema 2, both revisions, the members, the selected names and the ignored folders
+(reasons are explanation, not identity). `Plan::scope()` is `Scope::Full` for a full plan,
 so a fallback run is exactly the full run and shares its evidence, and
 `Scope::Affected { plan: digest }` otherwise. The validation key binds the
 scope, so affected evidence never satisfies a full requirement
@@ -125,8 +143,9 @@ used for reuse or readiness.
 
 ## Validation
 
-`tests/plan.rs` (hand-built workspaces through real `continuum-deps`
-attribution): interface changes reaching reverse dependencies, dev edges
+`tests/plan.rs` also covers declared notes: what is and is not left out, that
+nothing owned or shared can be hidden, and notes alone. The rest (hand-built
+workspaces through real `continuum-deps` attribution): interface changes reaching reverse dependencies, dev edges
 stopping at the dependent, manifest, binary-target, test-file and contained
 edits, build-script edits, the build-script rule with and without build
 scripts, consumers of excluded and out-of-repository path dependencies, each

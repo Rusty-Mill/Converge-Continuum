@@ -90,6 +90,35 @@ impl Mirror {
         self.git(&["commit-tree", &tree, "-p", parent, "-m", "shadow"])
     }
 
+    /// Whether `commit` has nothing in `folder` but regular Markdown files
+    /// directly in it. A commit without the folder passes.
+    pub fn only_notes(&self, commit: &str, folder: &str) -> Result<bool, Error> {
+        let listed = self.git(&[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-t",
+            "-z",
+            commit,
+            "--",
+            folder,
+        ])?;
+        let prefix = format!("{folder}/");
+        Ok(listed.split_terminator('\0').all(|entry| {
+            let Some((meta, path)) = entry.split_once('\t') else {
+                return false;
+            };
+            match meta.split(' ').next() {
+                // The folder itself, or one it is in.
+                Some("040000") => prefix.starts_with(&format!("{path}/")),
+                Some("100644" | "100755") => path
+                    .strip_prefix(&prefix)
+                    .is_some_and(|name| name.ends_with(".md") && !name.contains('/')),
+                _ => false,
+            }
+        }))
+    }
+
     /// Point the copy's own ref `name` at `commit`.
     pub fn pin(&self, name: &str, commit: &str) -> Result<(), Error> {
         self.git(&["update-ref", name, commit]).map(drop)
