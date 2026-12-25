@@ -1,6 +1,7 @@
 //! Shadow runs over a real local repository standing in for GitHub's.
 
 use continuum_history::capture::Fetch;
+use continuum_shadow::Inert;
 use continuum_shadow::engine::{Engine, Settings, settled};
 use continuum_shadow::intake::{self, Subject};
 use continuum_shadow::mirror::Mirror;
@@ -124,6 +125,7 @@ impl Fixture {
             toolchain: cargo.parent().expect("bin").to_path_buf(),
             seed: None,
             isolation: Isolation::Trusted,
+            inert: Inert::default(),
             slots: 1,
             timeout: Duration::from_secs(300),
             branch: None,
@@ -307,9 +309,9 @@ fn certificates() -> usize {
         .count()
 }
 
+/// Whether bubblewrap runs here; otherwise `test` says it was skipped.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_pull_request_cannot_reach_out_of_its_sandbox() {
+fn sandboxed(test: &str) -> bool {
     use std::io::Write as _;
     let runs = Command::new("bwrap")
         .args([
@@ -324,10 +326,56 @@ fn a_pull_request_cannot_reach_out_of_its_sandbox() {
         .is_ok_and(|out| out.status.success());
     if !runs {
         // Past the harness's capture, so a log tells a skip from a pass.
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED: a_pull_request_cannot_reach_out_of_its_sandbox (no bubblewrap here)"
-        );
+        let _ = writeln!(std::io::stderr(), "SKIPPED: {test} (no bubblewrap here)");
+    }
+    runs
+}
+
+/// A declared note does not widen the scope, and a test that does read the
+/// folder is refused rather than trusted to have been skipped.
+#[cfg(target_os = "linux")]
+#[test]
+fn declared_notes_are_left_out_and_hidden_from_the_checks() {
+    if !sandboxed("declared_notes_are_left_out_and_hidden_from_the_checks") {
+        return;
+    }
+    let f = Fixture::new();
+    f.write("changes/old.md", "old\n");
+    let base = f.commit();
+    let reader = format!(
+        "{TOOL}\n#[test]\nfn reads_a_note() {{\n    assert!(!include_str!(\"../../changes/old.md\").is_empty());\n}}\n"
+    );
+    let with_note = |pr, path: &str, text: &str| {
+        let mut subject = f.pull(pr, &base, path, text);
+        f.git(&["checkout", "--quiet", "--detach", &subject.head]);
+        f.write("changes/new.md", "new\n");
+        subject.head = f.commit();
+        f.git(&["update-ref", &format!("refs/pull/{pr}/head"), &subject.head]);
+        f.git(&["checkout", "--quiet", "main"]);
+        subject
+    };
+    let subjects = vec![
+        with_note(1, "tool/src/lib.rs", &TOOL.replace('7', "8")),
+        with_note(2, "tool/src/lib.rs", &reader),
+    ];
+    let settings = Settings {
+        isolation: Isolation::Sandbox,
+        inert: Inert::new(["changes"]).expect("folder"),
+        ..f.settings()
+    };
+    let records = f.run_with(settings, subjects, |_| ());
+    let of = |pr| records.iter().find(|r| r.pr == pr).expect("decided");
+    assert_eq!(of(1).decision, Decision::Promote);
+    assert_eq!((of(1).selection.selected, of(1).selection.members), (1, 2));
+    assert!(matches!(of(2).decision, Decision::Refuse(_)), "{:?}", of(2));
+    let log = std::fs::read_to_string(f.root.join("work/failed/pr-2-1-check.log")).expect("log");
+    assert!(log.contains("changes/old.md"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pull_request_cannot_reach_out_of_its_sandbox() {
+    if !sandboxed("a_pull_request_cannot_reach_out_of_its_sandbox") {
         return;
     }
     let certificates = certificates();

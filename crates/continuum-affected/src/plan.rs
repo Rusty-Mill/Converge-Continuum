@@ -1,7 +1,8 @@
 //! Select the workspace members a change can affect, or fall back to all.
 
+use crate::Inert;
 use continuum_deps::{
-    DepKind, Evidence, Metadata, PathClass, Side, Snapshot, Source, Status, Workspace,
+    DepKind, Evidence, Metadata, PathClass, PathEvidence, Side, Snapshot, Source, Status, Workspace,
 };
 use continuum_kernel::{GitObjectId, GitPath};
 use continuum_validation::Scope;
@@ -25,8 +26,8 @@ pub enum Fallback {
     Unknown(Side, GitPath),
     /// The root manifest, lock file, toolchain file or Cargo configuration.
     WorkspaceInput(Side, GitPath),
-    /// The change modifies no path; a clean application alone is never
-    /// sufficient validation.
+    /// The change modifies no path, or only declared notes; a clean
+    /// application alone is never sufficient validation.
     NoChange,
     /// The caller asked for the periodic full comparison.
     Periodic,
@@ -141,12 +142,20 @@ impl Plan {
 /// `continuum-deps` propagates them), every member with a build script, and
 /// the reverse dependencies of those.
 pub fn plan(evidence: &Evidence) -> Plan {
+    plan_ignoring(evidence, &Inert::default())
+}
+
+/// [`plan`], leaving out the files `inert` declares. Only a file no member
+/// owns can be left out: an owned path, a target's source, a workspace input
+/// or a path without metadata counts whatever is declared. A change with
+/// nothing else in it still validates every member.
+pub fn plan_ignoring(evidence: &Evidence, inert: &Inert) -> Plan {
     let base = evidence.base.revision.clone();
     let result = evidence.result.revision.clone();
     let members = workspace(&evidence.result)
         .map(|w| w.members.iter().map(|p| p.name.clone()).collect())
         .unwrap_or_default();
-    let selection = match fallback(evidence) {
+    let selection = match fallback(evidence, inert) {
         Some(why) => Selection::Full(why),
         None => select(evidence),
     };
@@ -165,7 +174,7 @@ fn workspace(snapshot: &Snapshot) -> Option<&Workspace> {
     }
 }
 
-fn fallback(evidence: &Evidence) -> Option<Fallback> {
+fn fallback(evidence: &Evidence, inert: &Inert) -> Option<Fallback> {
     let (Some(base), Some(result)) = (workspace(&evidence.base), workspace(&evidence.result))
     else {
         let side = match workspace(&evidence.base) {
@@ -183,16 +192,18 @@ fn fallback(evidence: &Evidence) -> Option<Fallback> {
     if layout(base) != layout(result) {
         return Some(Fallback::MembersChanged);
     }
-    for path in &evidence.paths {
+    let ignored = |p: &PathEvidence| p.class == PathClass::Unowned && inert.covers(&p.path);
+    let mut counted = evidence.paths.iter().filter(|p| !ignored(p)).peekable();
+    if counted.peek().is_none() {
+        return Some(Fallback::NoChange);
+    }
+    for path in counted {
         if path.status == Status::Unknown {
             return Some(Fallback::Unknown(path.side, path.path.clone()));
         }
         if path.class == PathClass::WorkspaceInput {
             return Some(Fallback::WorkspaceInput(path.side, path.path.clone()));
         }
-    }
-    if evidence.paths.is_empty() {
-        return Some(Fallback::NoChange);
     }
     None
 }

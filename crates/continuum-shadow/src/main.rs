@@ -1,6 +1,7 @@
 //! Shadow real pull requests, or report on what was recorded.
 
 use continuum_history::gh::GhCli;
+use continuum_shadow::Inert;
 use continuum_shadow::engine::{Engine, Settings, settled};
 use continuum_shadow::mirror::Mirror;
 use continuum_shadow::sandbox::Isolation;
@@ -21,6 +22,9 @@ already recorded at the same head is skipped, so a stopped run can be resumed.";
 /// Validations at once. One, so each has the whole machine and its time is
 /// not another's contention.
 const SLOTS: u32 = 1;
+/// Folders of notes that nothing in a repository builds or tests from, by
+/// repository. Add one only after the search in `docs/shadow-v1.md`.
+const NOTES: [(&str, &[&str]); 1] = [("Rusty-Mill/rusty_mill", &["changes"])];
 const CHECK_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
 fn main() -> ExitCode {
@@ -72,6 +76,7 @@ fn shadow(merged: Option<usize>, args: &[&str]) -> Result<(), Box<dyn Error>> {
         toolchain: std::path::absolute(args[3])?,
         seed: args.get(5).map(std::path::absolute).transpose()?,
         isolation: Isolation::Sandbox,
+        inert: notes(repo)?,
         slots: SLOTS,
         timeout: CHECK_TIMEOUT,
         branch: None,
@@ -84,6 +89,14 @@ fn shadow(merged: Option<usize>, args: &[&str]) -> Result<(), Box<dyn Error>> {
         record::append(records, r)
     })?;
     Ok(())
+}
+
+/// What is declared for `repo`; nothing for a repository not listed.
+fn notes(repo: &str) -> Result<Inert, Box<dyn Error>> {
+    let listed = NOTES.iter().filter(|(name, _)| *name == repo);
+    Ok(Inert::new(
+        listed.flat_map(|(_, folders)| folders.iter().copied()),
+    )?)
 }
 
 fn summarize(root: &str, files: &[&str]) -> Result<(), Box<dyn Error>> {

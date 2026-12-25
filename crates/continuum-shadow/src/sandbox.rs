@@ -3,6 +3,7 @@
 //! somebody else wrote.
 
 use crate::{Error, Step};
+use continuum_affected::Inert;
 use std::path::Path;
 use std::process::Command;
 
@@ -26,6 +27,8 @@ pub(crate) struct View<'a> {
     pub home: &'a Path,
     /// The whole environment but the target directory.
     pub environment: &'a [(String, String)],
+    /// Folders of the checkout that no check should need: shown empty.
+    pub hidden: &'a Inert,
 }
 
 /// The system files a build needs. The rest of `/etc`, `/run`, `/var` and every
@@ -93,8 +96,9 @@ fn script(view: &View) -> Result<String, Error> {
     mount("--ro-bind", root)?;
     mount("--ro-bind", view.mirror)?;
     let cargo = quoted(crate::utf8(&view.toolchain.join("cargo"))?);
+    let hidden: String = view.hidden.folders().map(hide).collect();
     Ok(format!(
-        "{HEAD}set -- -- {cargo} \"$@\"\n{CHECKOUT}exec bwrap {FLAGS} {} \"$@\"\n",
+        "{HEAD}set -- -- {cargo} \"$@\"\ncd -P .\n{hidden}{CHECKOUT}exec bwrap {FLAGS} {} \"$@\"\n",
         options.join(" ")
     ))
 }
@@ -109,8 +113,7 @@ const FLAGS: &str = "--unshare-all --unshare-user --uid 1000 --gid 1000 --cap-dr
 
 /// The mounts known only when it runs. A checkout's `.git` names the
 /// repository that Git, outside, reads it through, so it stays read-only.
-const CHECKOUT: &str = r#"cd -P .
-if [ -f "$PWD/.git" ]; then
+const CHECKOUT: &str = r#"if [ -f "$PWD/.git" ]; then
     set -- --bind "$PWD" "$PWD" --ro-bind "$PWD/.git" "$PWD/.git" "$@"
 fi
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
@@ -119,6 +122,15 @@ if [ -n "${CARGO_TARGET_DIR:-}" ]; then
         --bind "$CARGO_TARGET_DIR" "$CARGO_TARGET_DIR" "$@"
 fi
 "#;
+
+/// Cover one folder of the checkout, where it has it as a real folder.
+/// Mounts given later cover earlier ones, and what runs last here comes first.
+fn hide(folder: &str) -> String {
+    let path = format!("\"$PWD\"/{}", quoted(folder));
+    format!(
+        "if [ -f \"$PWD/.git\" ] && [ -d {path} ] && [ ! -L {path} ]; then\n    set -- --tmpfs {path} \"$@\"\nfi\n"
+    )
+}
 
 #[cfg(unix)]
 fn write(path: &Path, text: &str) -> Result<(), Error> {

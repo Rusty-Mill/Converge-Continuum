@@ -1,6 +1,7 @@
 //! What the sandbox shows of Fedora's certificate layout, on any Linux host.
 
 use super::{View, script, write};
+use continuum_affected::Inert;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::symlink;
@@ -55,6 +56,7 @@ impl Fedora {
             mirror: &self.root.join("mirror"),
             home: &self.root.join("home"),
             environment: &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            hidden: &Inert::default(),
         })
         .expect("script")
     }

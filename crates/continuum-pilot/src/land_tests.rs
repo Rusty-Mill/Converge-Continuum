@@ -12,6 +12,7 @@ use continuum_git::GitCli;
 use continuum_kernel::GitObjectId;
 use continuum_merge::{Fetch, FetchError, Hold, PullNumber, Trace};
 use continuum_promotion::Phase;
+use continuum_shadow::Inert;
 use continuum_shadow::engine::{Engine, Passed, Settings};
 use continuum_shadow::intake::Subject;
 use continuum_shadow::mirror::Mirror;
@@ -392,6 +393,7 @@ impl Fixture {
             toolchain: toolchain(),
             seed: None,
             isolation: Isolation::Trusted,
+            inert: Inert::default(),
             slots: 1,
             timeout: Duration::from_secs(300),
             branch: Some("pilot".into()),

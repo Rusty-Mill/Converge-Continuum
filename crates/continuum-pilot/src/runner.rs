@@ -9,6 +9,7 @@ use continuum_git::GitCli;
 use continuum_kernel::GitObjectId;
 use continuum_merge::{Fetch, GhCli, PullNumber};
 use continuum_promotion::Phase;
+use continuum_shadow::Inert;
 use continuum_shadow::engine::{Engine, Passed, Settings};
 use continuum_shadow::intake::Subject;
 use continuum_shadow::mirror::Mirror;
@@ -139,6 +140,8 @@ impl<F: Fetch> Runner<F> {
             toolchain: tools.toolchain.clone(),
             seed: tools.seed.clone(),
             isolation: self.isolation,
+            // A landing leaves nothing out.
+            inert: Inert::default(),
             slots: 1,
             timeout: CHECK_TIMEOUT,
             branch: Some(plan.branch.as_str().to_owned()),

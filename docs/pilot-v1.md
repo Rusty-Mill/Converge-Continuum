@@ -152,8 +152,8 @@ plan: a longer window or other pull requests are refused.
    when GitHub refused it, or when the pull request is closed unmerged, because
    then it cannot merge any more. No request is repeated to find out.
 2. **Check.** Everything above.
-3. **Validate** with the shadow engine and its sandbox (policy `shadow@2`), on
-   the branch tip. GitHub's `required-gate` must also have passed on the same
+3. **Validate** with the shadow engine and its sandbox (policy `shadow@3`,
+   leaving no file out), on the branch tip. GitHub's `required-gate` must also have passed on the same
    head, so a pull request needs both.
 4. **Authorize.** The plan becomes the policy: one branch, Level 2, its approvers.
    Only their reviews count, here and at the merge. Each approver's review of this exact head is recorded as their approval of one

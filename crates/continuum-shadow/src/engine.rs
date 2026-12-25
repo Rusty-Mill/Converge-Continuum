@@ -7,7 +7,7 @@ use crate::record::{Check as Checked, Decision, Fit, Record, Selection};
 use crate::sandbox::{self, Isolation, View};
 use crate::warm::{TARGET, Warm};
 use crate::{Error, Step, utf8};
-use continuum_affected::{Fallback, Plan, Selection as Members};
+use continuum_affected::{Fallback, Inert, Plan, Selection as Members};
 use continuum_api::{ChangeApi, LocalCommandLog};
 use continuum_application::{Applications, Attempt, Report, Strategy};
 use continuum_coordinator::{Coordinator, JobId, Name, Phase, SystemClock};
@@ -41,7 +41,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The checks a change must pass, by policy name and version.
-const POLICY: (&str, &str) = ("shadow", "2");
+const POLICY: (&str, &str) = ("shadow", "3");
 const MAX_LOG: u64 = 8 << 20;
 const POLL: Duration = Duration::from_millis(100);
 /// Times one live pull request is validated before a moving branch wins.
@@ -69,6 +69,9 @@ pub struct Settings {
     pub seed: Option<PathBuf>,
     /// How the pull requests' code is run.
     pub isolation: Isolation,
+    /// Folders of notes to leave out when choosing members. The sandbox hides
+    /// them, so a check that does read one fails.
+    pub inert: Inert,
     pub slots: u32,
     /// Bound on each check.
     pub timeout: Duration,
@@ -493,7 +496,7 @@ impl<'a> Engine<'a> {
         self.snapshots.insert(base.to_owned(), before.clone());
         let after = self.observe(candidate)?;
         let evidence = continuum_deps::attribute(before.clone(), after.clone(), modifications);
-        let plan = continuum_affected::plan(&evidence);
+        let plan = continuum_affected::plan_ignoring(&evidence, &self.settings.inert);
 
         let unowned: BTreeSet<_> = evidence
             .paths
@@ -665,7 +668,7 @@ struct Scope {
     owners: BTreeSet<String>,
 }
 
-/// Policy `shadow@2`: formatting of the workspace, a type check of every
+/// Policy `shadow@3`: formatting of the workspace, a type check of every
 /// target of the selected members, and the tests of the members the change
 /// touches. One Cargo call per check, so a full scope stays affordable.
 fn checks(cargo: &Path, timeout: Duration, scope: &Scope) -> Result<Vec<Check>, Error> {
@@ -774,6 +777,7 @@ fn cargo(mirror: &Mirror, settings: &Settings) -> Result<PathBuf, Error> {
         mirror: &std::fs::canonicalize(mirror.dir()).step("find the mirror")?,
         home: &settings.home,
         environment: &common(settings)?,
+        hidden: &settings.inert,
     };
     sandbox::install(&path, &view)?;
     Ok(path)
