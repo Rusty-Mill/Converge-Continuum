@@ -50,12 +50,22 @@ impl Inert {
         self.folders.iter().map(String::as_str)
     }
 
-    /// Whether `path` is a Markdown file directly in a declared folder.
-    pub fn covers(&self, path: &GitPath) -> bool {
+    /// The declared folders `keep` accepts.
+    pub fn filtered(&self, keep: impl Fn(&str) -> bool) -> Self {
+        Self {
+            folders: self
+                .folders()
+                .filter(|f| keep(f))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// The declared folder that `path` is a Markdown file directly in.
+    pub fn covering(&self, path: &GitPath) -> Option<&str> {
         let path = path.as_bytes();
-        let Some(slash) = path.iter().rposition(|b| *b == b'/') else {
-            return false;
-        };
-        path.ends_with(EXTENSION) && self.folders().any(|f| f.as_bytes() == &path[..slash])
+        let slash = path.iter().rposition(|b| *b == b'/')?;
+        self.folders()
+            .find(|f| path.ends_with(EXTENSION) && f.as_bytes() == &path[..slash])
     }
 }

@@ -229,8 +229,13 @@ fn ignoring(folders: &[&str], paths: &[&str]) -> Plan {
 fn declared_notes_do_not_widen_a_change() {
     let with = ignoring(&["changes"], &["api/src/lib.rs", "changes/a.md"]);
     let without = planned(&["api/src/lib.rs"]);
-    assert_eq!(with, without);
-    affected(&with);
+    assert_eq!(affected(&with), affected(&without));
+    assert_eq!(with.ignored(), ["changes"]);
+    assert!(without.ignored().is_empty());
+    assert_ne!(with.scope(), without.scope(), "evidence is not shared");
+    let unused = ignoring(&["changes"], &["api/src/lib.rs"]);
+    assert_eq!(unused, without, "a declaration nothing relied on");
+    assert!(with.widen(Fallback::Periodic).ignored().is_empty());
     let undeclared = planned(&["api/src/lib.rs", "changes/a.md"]);
     assert!(matches!(fallback(&undeclared), Fallback::Unknown(..)));
 }
@@ -279,12 +284,18 @@ fn a_declaration_never_hides_what_a_member_or_the_workspace_uses() {
     let mods = [edit("changes/odd.md")];
     let evidence = attribute(observed(0xaa, &w), observed(0xbb, &w), &mods);
     assert!(names(&plan_ignoring(&evidence, &inert)).contains(&"api"));
+    // Its folder is then no folder of notes.
+    let mods = [edit("tool/src/lib.rs"), edit("changes/a.md")];
+    let evidence = attribute(observed(0xaa, &w), observed(0xbb, &w), &mods);
+    let plan = plan_ignoring(&evidence, &inert);
+    assert!(matches!(fallback(&plan), Fallback::Unknown(..)));
 }
 
 #[test]
 fn notes_alone_are_validated_in_full() {
     let plan = ignoring(&["changes"], &["changes/a.md", "changes/b.md"]);
     assert_eq!(fallback(&plan), Fallback::NoChange);
+    assert!(plan.ignored().is_empty());
 }
 
 #[test]

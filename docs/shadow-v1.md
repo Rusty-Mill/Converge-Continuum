@@ -105,13 +105,26 @@ base and the live base of the run:
 - `.github/scripts/changes.py` checks their format. GitHub runs its tests;
   Converge never did.
 
-**It stays true, or a check fails.** The sandbox shows the checks an empty
-`changes` folder. A pull request that makes a build or test open a note is refused
-then, not missed later. A test covers this. It also makes the checkout look
-modified to Git inside the sandbox, so `rusty_bbp_host` marks its build `-dirty`;
-its 599 tests pass with the folder hidden and with it shown. Two gaps: a test
-that treats a missing note as fine still passes, and one that reads a note
-from Git's history is not stopped.
+**When notes are left out.** Only if the folder holds nothing but regular Markdown
+files, directly in it, at both the base and the candidate, and no target's source.
+Otherwise the folder counts as undeclared for that change and everything is
+validated.
+
+**What the checks see.** A validation of everything sees the exact checkout. One
+that left notes out sees an empty `changes` folder, so a check that needs a note is
+refused there. Its evidence is bound to that view: the plan's digest covers the
+folders left out, and it runs through a sandbox wrapper named by that digest. The
+empty folder makes the checkout look modified to Git, so `rusty_bbp_host` marks its
+build `-dirty`; its 599 tests pass with the folder hidden and with it shown.
+
+**Hiding is not proof that nothing reads the notes.** The claim rests on the search
+above. Hiding does not stop a check that treats a missing note as fine or reads it
+from Git's history. Nor does it show a new reader that arrives in a change
+validated in full. Search again when the declaration is reviewed.
+
+**Records.** Each new record holds the policy and the declared folders it was
+decided under. `open` and `merged` refuse to add to a file with records made under
+other rules, including all those from before the rules were kept.
 
 **Recount.** The real planner, run again on the base and head of all 28 validated
 pull requests, first gave the recorded scope for each one. With the notes left

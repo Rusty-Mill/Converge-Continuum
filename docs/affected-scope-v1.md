@@ -72,16 +72,19 @@ as one change note per pull request. `plan` declares none.
   revision without metadata count whatever is declared.
 - The operator declares folders, never the change being validated.
 - Notes alone still validate every member (`NoChange`).
+- A folder that holds a target's source, at either revision, is not left out.
+- `Plan::ignored()` names the folders a plan relied on, and the digest binds them.
+  It is empty for a full plan, which leaves nothing out.
 - The declaration is a claim about the repository, and the planner cannot check
-  it. Whoever runs the checks should hide the folders from them, as
-  [shadow-v1.md](shadow-v1.md) does, so that a check that starts to read one fails.
+  it. The caller must see that a folder holds only notes, and can hide the ignored
+  folders from the checks, as [shadow-v1.md](shadow-v1.md) does.
 
 Manifest, feature and target edits reach the planner as a member's
 `Cargo.toml` or a target source and select that member and its dependents.
 
 `Plan::digest()` is SHA-256 over domain `converge.continuum/affected-plan\0`,
-schema 1, both revisions, the members and the selected names (reasons are
-explanation, not identity). `Plan::scope()` is `Scope::Full` for a full plan,
+schema 2, both revisions, the members, the selected names and the ignored folders
+(reasons are explanation, not identity). `Plan::scope()` is `Scope::Full` for a full plan,
 so a fallback run is exactly the full run and shares its evidence, and
 `Scope::Affected { plan: digest }` otherwise. The validation key binds the
 scope, so affected evidence never satisfies a full requirement

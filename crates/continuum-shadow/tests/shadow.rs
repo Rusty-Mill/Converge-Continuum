@@ -331,8 +331,9 @@ fn sandboxed(test: &str) -> bool {
     runs
 }
 
-/// A declared note does not widen the scope, and a test that does read the
-/// folder is refused rather than trusted to have been skipped.
+/// A declared note does not widen the scope, and a check that needs one is
+/// refused then. Everything validated in full is shown the exact checkout, and
+/// a folder that holds anything but notes is not left out.
 #[cfg(target_os = "linux")]
 #[test]
 fn declared_notes_are_left_out_and_hidden_from_the_checks() {
@@ -357,6 +358,20 @@ fn declared_notes_are_left_out_and_hidden_from_the_checks() {
     let subjects = vec![
         with_note(1, "tool/src/lib.rs", &TOOL.replace('7', "8")),
         with_note(2, "tool/src/lib.rs", &reader),
+        // More than notes in the folder, then notes alone: both in full, and
+        // the reader's check passes because it is shown the note.
+        with_note(3, "changes/data.txt", "data\n"),
+        with_note(4, "changes/deep/more.md", "more\n"),
+        with_note(5, "changes/other.md", "other\n"),
+        {
+            let mut subject = f.pull(6, &base, "tool/src/lib.rs", &reader);
+            f.git(&["checkout", "--quiet", "--detach", &subject.head]);
+            f.write("changes/data.txt", "data\n");
+            subject.head = f.commit();
+            f.git(&["update-ref", "refs/pull/6/head", &subject.head]);
+            f.git(&["checkout", "--quiet", "main"]);
+            subject
+        },
     ];
     let settings = Settings {
         isolation: Isolation::Sandbox,
@@ -370,6 +385,10 @@ fn declared_notes_are_left_out_and_hidden_from_the_checks() {
     assert!(matches!(of(2).decision, Decision::Refuse(_)), "{:?}", of(2));
     let log = std::fs::read_to_string(f.root.join("work/failed/pr-2-1-check.log")).expect("log");
     assert!(log.contains("changes/old.md"), "{log}");
+    for pr in 3..=6 {
+        assert_eq!(of(pr).decision, Decision::Promote, "{:?}", of(pr));
+        assert!(of(pr).selection.full.is_some(), "{:?}", of(pr));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -579,6 +598,7 @@ fn records_survive_a_round_trip_and_bad_lines_are_refused() {
         queued_at: None,
         merged_at: Some(9),
         gate: Some("success".into()),
+        rules: Some("policy@1 notes:changes".into()),
     };
     assert!(!settled(&base), "a stale round with another due is resumed");
     let last = Record {

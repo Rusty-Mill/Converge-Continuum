@@ -3,7 +3,6 @@
 //! somebody else wrote.
 
 use crate::{Error, Step};
-use continuum_affected::Inert;
 use std::path::Path;
 use std::process::Command;
 
@@ -28,7 +27,7 @@ pub(crate) struct View<'a> {
     /// The whole environment but the target directory.
     pub environment: &'a [(String, String)],
     /// Folders of the checkout that no check should need: shown empty.
-    pub hidden: &'a Inert,
+    pub hidden: &'a [String],
 }
 
 /// The system files a build needs. The rest of `/etc`, `/run`, `/var` and every
@@ -96,7 +95,7 @@ fn script(view: &View) -> Result<String, Error> {
     mount("--ro-bind", root)?;
     mount("--ro-bind", view.mirror)?;
     let cargo = quoted(crate::utf8(&view.toolchain.join("cargo"))?);
-    let hidden: String = view.hidden.folders().map(hide).collect();
+    let hidden: String = view.hidden.iter().map(|f| hide(f)).collect();
     Ok(format!(
         "{HEAD}set -- -- {cargo} \"$@\"\ncd -P .\n{hidden}{CHECKOUT}exec bwrap {FLAGS} {} \"$@\"\n",
         options.join(" ")
